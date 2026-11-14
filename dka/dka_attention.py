@@ -15,8 +15,9 @@ from .kernels import (rotate, rotation_angles, pairwise_lags, robust_logits, tem
 
 @torch.compiler.disable
 def _graph_break(x):
-    """Identity outside the compiled graph. With qk_norm or flat_precision, inductor's fused row-update kernel returns non-finite
-    gradients (eager and aot_eager are finite); splitting the graph at the residual avoids it."""
+    """Identity outside the compiled graph. With qk_norm, flat_precision or learn_decay, inductor's fused row-update kernel
+    returns non-finite gradients (eager and aot_eager are finite; learn_decay: NaN from the first step); splitting the
+    graph at the residual avoids it."""
     return x
 
 
@@ -305,7 +306,7 @@ class MultiheadIsotropicDKA(nn.Module):
             R_sq = dot_residual(Q[:, i0:i1], K, 1.0)
         else:
             R_sq = dka_residual_norm_sq(Q[:, i0:i1], K, E, h, c_noise)
-        if c.qk_norm or c.flat_precision or c.residual in ("dot", "dot_noE", "polar_obs"):
+        if c.qk_norm or c.flat_precision or c.learn_decay or c.residual in ("dot", "dot_noE", "polar_obs"):
             R_sq = _graph_break(R_sq)
         tau = torch.exp(self.log_tau) if self.log_tau is not None else None
         if c.weight == "mixture":                                               # w = P(relevant | key)
