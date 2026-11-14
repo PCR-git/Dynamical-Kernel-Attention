@@ -1,5 +1,7 @@
 import contextlib
+import copy
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -31,6 +33,9 @@ def single_epoch_lm(model, train_loader, history, optimizer, args, scheduler=Non
     """
     One epoch of next-token language-model training (RFA or baseline backbone).
     args.grad_accum micro-batches (default 1) make one optimizer step; the gradient is their mean.
+    args.train_stop_after: stop after this many micro-batches (the schedule is the full run's). args.train_diagnose:
+    log every step, with the gradient norm and that of the learned decay, and at the first non-finite loss or gradient
+    save the state before the step and the batch to <args.run_dir>/diagnose_dump.pt and stop.
     Appends the loss of every micro-batch to history['loss'], and for RFA/DKA models, every `log_every`
     steps, the per-head parameters of the last block (history['mu'], ['sigma'], ..., [H] arrays as the
     plotting code expects); for DKA also c_h, zeta and the mean step of every block (history['prior_weight'],
@@ -43,15 +48,39 @@ def single_epoch_lm(model, train_loader, history, optimizer, args, scheduler=Non
     pbar = tqdm(train_loader, desc="Training", leave=False, mininterval=5.0)
     optimizer.zero_grad()
     bad = 0                                         # consecutive non-finite losses
+    diagnose = getattr(args, "train_diagnose", False)
+    stop_after = getattr(args, "train_stop_after", None)
+    if diagnose:
+        log_every = 1
+        decay = [p for n, p in model.named_parameters() if n.endswith("decay_beta")]
+        prev = None
     for it, batch in enumerate(pbar):
+        if stop_after is not None and it >= stop_after:
+            break
         input_ids = batch["input_ids"].to(args.device)
         labels = batch["labels"].to(args.device)
+        if diagnose:                                # the state before this step, to replay a failing one
+            prev = ({k: v.detach().clone() for k, v in model.state_dict().items()},
+                    copy.deepcopy(optimizer.state_dict()), scheduler.state_dict() if scheduler else None)
 
         with _autocast(args):
             loss, output_dict = model.loss(input_ids, labels, causal=True)
         (loss / accum).backward()
         if (it + 1) % accum == 0 or it + 1 == len(train_loader):
-            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            if diagnose:
+                g_decay = torch.sqrt(sum(p.grad.float().pow(2).sum() for p in decay if p.grad is not None)).item() \
+                    if decay else float("nan")
+            grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            if diagnose:
+                history.setdefault("grad_norm", []).append(grad_norm.item())
+                history.setdefault("grad_norm_decay", []).append(g_decay)
+                if not (math.isfinite(loss.item()) and math.isfinite(grad_norm.item())):
+                    path = os.path.join(getattr(args, "run_dir", "."), "diagnose_dump.pt")
+                    torch.save({"step": it, "model": prev[0], "optimizer": prev[1], "scheduler": prev[2],
+                                "batch": {k: v.cpu() for k, v in batch.items()}, "history": history,
+                                "loss": loss.item(), "grad_norm": grad_norm.item()}, path)
+                    raise FloatingPointError(f"non-finite loss {loss.item()} / gradient norm {grad_norm.item()} at "
+                                             f"step {it}; the state before it is in {path}")
             optimizer.step()
             optimizer.zero_grad()
             if scheduler:

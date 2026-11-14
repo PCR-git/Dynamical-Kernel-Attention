@@ -303,6 +303,15 @@ for _name, _rb in (("r1500", 1500.0), ("r1e4", 1e4), ("r5e4", 5e4)):
     PRESETS.setdefault(f"D3.b1.{_name}.L1024", dict(_p, seq_len=1024, train_batch_size=8))
 PRESETS.setdefault("B1.L1024", dict(PRESETS["B1"], seq_len=1024, train_batch_size=8))   # RoPE at 1024, the reference
 
+# Learned-decay diagnostics (D3.b1.r1e4.lmu went NaN by step 99): 5000 steps on the full run's schedule, logging the
+# decay and gradient norms every step and dumping the state before the first non-finite step; .eager without
+# torch.compile (inductor returned non-finite gradients for qk_norm / flat precision before), .lr01 with the decay at
+# 0.1 x the learning rate (Adam moves each parameter by ~lr per step whatever its gradient, so clipping cannot slow it)
+_DIAG = dict(PRESETS["D3.b1.r1e4.lmu"], train_stop_after=5000, train_diagnose=True)
+PRESETS.setdefault("D3.b1.r1e4.lmu.diag", _DIAG)
+PRESETS.setdefault("D3.b1.r1e4.lmu.diag.eager", dict(_DIAG, train_compile=False))
+PRESETS.setdefault("D3.b1.r1e4.lmu.diag.lr01", dict(_DIAG, train_decay_lr_scale=0.1))
+
 # The scale-up on PG-19: 12 layers x 768, 12 heads (153M, embedding tied to the output head; about 20 tokens per
 # parameter for one pass), fused kernels (DKA:
 # the lean variant, flat precision and the exponential weight, through dka/fused.py; the others: dka_kernel="flex") and

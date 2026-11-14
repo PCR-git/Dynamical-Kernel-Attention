@@ -382,6 +382,42 @@ def test_nan_guard():
         tu.NAN_PATIENCE = patience
 
 
+def test_diagnose_and_stop():
+    """train_stop_after stops the epoch after that many micro-batches; train_diagnose logs every step (the learned
+    decay's b and the gradient norms) and, at the first non-finite loss, saves the state before the step and the batch,
+    from which the step can be replayed."""
+    import tempfile
+    import dka.training.train_utils_lm as tu
+    torch.manual_seed(0)
+    args = small("D3.b1.r1e4.lmu")
+    lm = build_language_model(args)
+    batches = [{"input_ids": b, "labels": b} for b in torch.randint(0, 100, (6, 2, 64))]
+    with tempfile.TemporaryDirectory() as d:
+        args.train_stop_after, args.train_diagnose, args.run_dir = 4, True, d
+        opt = torch.optim.SGD(lm.parameters(), lr=1e-3)
+        _, hist = tu.single_epoch_lm(lm, batches, {"loss": []}, opt, args)
+        assert len(hist["loss"]) == 4 and len(hist["grad_norm"]) == 4 and len(hist["grad_norm_decay"]) == 4
+        assert len(hist["b_all"]) == 4 and all(math.isfinite(g) and g > 0 for g in hist["grad_norm_decay"])
+        with torch.no_grad():                       # make the third step's loss non-finite
+            calls = {"n": 0}
+            loss = lm.loss
+
+            def bad_loss(*a, **k):
+                calls["n"] += 1
+                out, info = loss(*a, **k)
+                return (out * float("nan"), info) if calls["n"] == 3 else (out, info)
+        lm.loss = bad_loss
+        try:
+            tu.single_epoch_lm(lm, batches, {"loss": []}, opt, args)
+            raise AssertionError("the non-finite step was not caught")
+        except FloatingPointError:
+            pass
+        dump = torch.load(os.path.join(d, "diagnose_dump.pt"), weights_only=False)
+        assert dump["step"] == 2 and set(dump["batch"]) == {"input_ids", "labels"}
+        replay = build_language_model(args)
+        replay.load_state_dict(dump["model"])        # the state before the failing step loads back
+
+
 def test_chunked_loss_and_checkpointing_are_exact():
     """LanguageModel.loss (chunked CE) and block checkpointing give the plain path's loss and gradients."""
     torch.manual_seed(0)

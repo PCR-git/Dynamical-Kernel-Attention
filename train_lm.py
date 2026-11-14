@@ -161,12 +161,19 @@ def main():
         if unexpected:
             raise ValueError(f"--init-from {path}: parameters not in this model: {unexpected}")
         print(f"Initialized from {path}; new parameters: {missing}")
-    if cli.compile:
+    if cli.compile and getattr(args, "train_compile", True):        # a preset can turn compilation off
         model.backbone.compile()  # in place, so checkpoint keys are unchanged (first steps include compile time)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr, betas=(0.9, 0.999), eps=1e-8)
+    decay_scale = getattr(args, "train_decay_lr_scale", None)          # the learned decay at a smaller learning rate
+    if decay_scale:
+        decay = [p for n, p in model.named_parameters() if n.endswith("decay_beta")]
+        rest = [p for n, p in model.named_parameters() if not n.endswith("decay_beta")]
+        groups, max_lr = [{"params": rest}, {"params": decay, "lr": lr * decay_scale}], [lr, lr * decay_scale]
+    else:
+        groups, max_lr = model.parameters(), lr
+    optimizer = torch.optim.Adam(groups, lr=lr, betas=(0.9, 0.999), eps=1e-8)
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer, max_lr=lr, epochs=epochs, steps_per_epoch=-(-len(loaders["train"]) // args.grad_accum) + 2,
+        optimizer, max_lr=max_lr, epochs=epochs, steps_per_epoch=-(-len(loaders["train"]) // args.grad_accum) + 2,
         pct_start=0.05, anneal_strategy="cos", div_factor=25.0, final_div_factor=1000.0)
 
     history = {"loss": [], "train_loss": [], "val_loss": [], "val_ppl": [], "epoch_times": []}
@@ -192,6 +199,7 @@ def main():
         name = cli.name or f"{type(model.backbone).__name__}__{cli.preset}"
         run_dir = os.path.join(cli.out_dir, cli.dataset, f"{name}__{datetime.date.today()}")
     os.makedirs(run_dir, exist_ok=True)
+    args.run_dir = run_dir
     metrics_path = os.path.join(run_dir, "metrics.txt")
     resume_path = os.path.join(run_dir, "resume.pt")
     header = f"{cli.dataset} {cli.preset} | python train_lm.py {' '.join(sys.argv[1:])}"
@@ -223,6 +231,8 @@ def main():
             os.remove(resume_path)
         plot_training_progress_lm(history, epoch, run_dir)
         write_metrics(metrics_path, header, history)
+        if getattr(args, "train_stop_after", None):                    # a short (diagnostic) run: one partial epoch
+            break
 
     test_loss, test_ppl = evaluate_lm(model, loaders["test"], args)
     print(f"Test | avg NLL {test_loss:.4f} | PPL {test_ppl:.2f}")
