@@ -290,6 +290,9 @@ for _tag, _b in (("b1", 1.0), ("b05", 0.5)):
 for _base in ("B1", "B2", "M3.b1.r1e4", "D3.b1.r1e4"):
     for _k, _seed in (("s2", 2026), ("s3", 2027)):
         PRESETS.setdefault(f"{_base}.{_k}", dict(PRESETS[_base], train_seed=_seed))
+    # embedding initialized from N(0, 0.02^2) (with tied embeddings, N(0, 1) gives initial logits of spread ~sqrt(d));
+    # for future runs: the published 20M runs, and any ablation compared with them, keep N(0, 1)
+    PRESETS.setdefault(f"{_base}.e02", dict(PRESETS[_base], train_embed_init_std=0.02))
     # the production settings: fused kernels (FlexAttention / flash attention) and bf16 autocast in training
     PRESETS.setdefault(f"{_base}.fx", dict(PRESETS[_base], dka_kernel="flex", train_bf16=True))
 
