@@ -24,6 +24,9 @@ def _autocast(args):
     return contextlib.nullcontext()
 
 
+NAN_PATIENCE = 200          # single_epoch_lm stops after this many consecutive non-finite training losses
+
+
 def single_epoch_lm(model, train_loader, history, optimizer, args, scheduler=None, log_every=100):
     """
     One epoch of next-token language-model training (RFA or baseline backbone).
@@ -39,6 +42,7 @@ def single_epoch_lm(model, train_loader, history, optimizer, args, scheduler=Non
 
     pbar = tqdm(train_loader, desc="Training", leave=False, mininterval=5.0)
     optimizer.zero_grad()
+    bad = 0                                         # consecutive non-finite losses
     for it, batch in enumerate(pbar):
         input_ids = batch["input_ids"].to(args.device)
         labels = batch["labels"].to(args.device)
@@ -54,6 +58,9 @@ def single_epoch_lm(model, train_loader, history, optimizer, args, scheduler=Non
                 scheduler.step()
 
         history['loss'].append(loss.item())
+        bad = bad + 1 if not math.isfinite(history['loss'][-1]) else 0
+        if bad >= NAN_PATIENCE:                     # a diverged run: stop instead of training on NaN for hours
+            raise FloatingPointError(f"training loss non-finite for {bad} consecutive steps (step {it})")
         if it % 100 == 0:
             pbar.set_postfix({"loss": f"{history['loss'][-1]:.4f}"})
 

@@ -357,6 +357,31 @@ def test_grad_accum():
     assert err < 1e-12, err
 
 
+def test_nan_guard():
+    """single_epoch_lm stops a diverged run: after NAN_PATIENCE consecutive non-finite losses it raises."""
+    import dka.training.train_utils_lm as tu
+
+    class NanModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.zeros(1))
+
+        def loss(self, ids, labels, causal=True):
+            return self.w * float("nan"), {}
+    model, patience = NanModel(), tu.NAN_PATIENCE
+    tu.NAN_PATIENCE = 3
+    try:
+        args = small("D3.b1.r1e4")
+        batches = [{"input_ids": torch.zeros(1, 4, dtype=torch.long), "labels": torch.zeros(1, 4, dtype=torch.long)}] * 5
+        try:
+            tu.single_epoch_lm(model, batches, {"loss": []}, torch.optim.SGD(model.parameters(), lr=0.1), args)
+            raise AssertionError("a run with non-finite losses was not stopped")
+        except FloatingPointError:
+            pass
+    finally:
+        tu.NAN_PATIENCE = patience
+
+
 def test_chunked_loss_and_checkpointing_are_exact():
     """LanguageModel.loss (chunked CE) and block checkpointing give the plain path's loss and gradients."""
     torch.manual_seed(0)
