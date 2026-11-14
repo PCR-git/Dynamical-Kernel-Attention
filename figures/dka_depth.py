@@ -65,7 +65,7 @@ def main():
     upd = {"DKA": relative_updates(model, blocks)}
     rope, _ = load_model(ROPE_RUN, torch.device("cpu"))
     upd["RoPE"] = relative_updates(rope, blocks)
-    layers = np.arange(c_h.shape[0])
+    layers = np.arange(1, c_h.shape[0] + 1)                     # numbered from 1, as in the paper
     colors = [RAMP(x) for x in np.linspace(0, 1, c_h.shape[1])]
 
     out_dir = os.path.join(IMAGES, "dka_depth")
