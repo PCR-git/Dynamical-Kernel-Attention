@@ -234,6 +234,15 @@ def polar_residual_norm_sq(Q_rot, K_rot, E, eps=1e-5):
     return (2 * E * E * (k_sq - k_sq.add(eps).sqrt() * dot / q_norm)).clamp_min(0)
 
 
+def cosine_distance(Q_rot, K_rot, eps=1e-5):
+    """1 - cos(Q~_i, K~_j), the directional disagreement alone (no magnitudes). Shapes as polar_residual_norm_sq;
+    returns [B, Nq, N, H], clamped at 0."""
+    dot = cross_dot(Q_rot, K_rot)
+    q_norm = Q_rot.pow(2).sum(dim=(-1, -2)).add(eps).sqrt()[:, :, None, :]
+    k_norm = K_rot.pow(2).sum(dim=(-1, -2)).add(eps).sqrt()[:, None, :, :]
+    return (1 - dot / (q_norm * k_norm)).clamp_min(0)
+
+
 def calibrated_evidence(mu, sigma_sq, eta_sq, length, theta=None):
     """
     S_bar: the evidence S_i a head gathers with unit robust weights when every token of a context of

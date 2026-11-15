@@ -10,7 +10,7 @@ from .init import (inv_softplus_exact as inv_softplus, init_complex_matrix, init
 from .flex import flex_update, two_pass_update
 from .fused_reference import blocked_update
 from .kernels import (rotate, rotation_angles, pairwise_lags, robust_logits, temper_content, mixture_logits, inflation_terms, dka_covariance,
-                      dka_residual_norm_sq, polar_residual_norm_sq, dot_residual, calibrated_evidence, forcing_variance)
+                      dka_residual_norm_sq, polar_residual_norm_sq, cosine_distance, dot_residual, calibrated_evidence, forcing_variance)
 
 
 @torch.compiler.disable
@@ -110,6 +110,9 @@ class MultiheadIsotropicDKA(nn.Module):
         # rho^2: measurement noise in proportion to the magnitude (polar_obs), sigma_t^2 = eta^2 + rho^2 m^2
         self.rho_raw = (nn.Parameter(inv_softplus(torch.full((H,), c.init_rho_sq)))
                         if c.residual == "polar_obs" else None)
+        # polar_magnitude='constant': a learned m_h^2 per head in place of each key's m_j^2
+        self.log_m_sq = (nn.Parameter(torch.full((H,), math.log(c.head_dim)))
+                         if c.residual == "polar_obs" and c.polar_magnitude == "constant" else None)
 
         # --- Proximal prior ---
         if c.prior in ("tokens", "window"):
@@ -288,18 +291,25 @@ class MultiheadIsotropicDKA(nn.Module):
             Sigma = Sigma + d_eta
 
         if c.residual == "polar_obs":            # tangential noise Sigma_{n,t} = eta^2 + rho^2 m_j^2 + forcing
-            k_sq = K.pow(2).sum(dim=(-1, -2))[:, None]                          # m_j^2 [B, 1, N, H]
+            if self.log_m_sq is None:
+                k_sq = K.pow(2).sum(dim=(-1, -2))[:, None]                      # m_j^2 [B, 1, N, H]
+            else:                                                               # learned m_h^2 [H]
+                k_sq = torch.exp(self.log_m_sq)
             if c.polar_forcing == "magnitude":                                  # m_j^2 (1 - E^2) / 2d
                 forcing = k_sq * (1 - E * E) / (2 * c.head_dim)
             else:                                                               # v_inf (1 - E^2)
                 forcing = forcing_variance(p["mu"], p["sigma_sq"], lags)
-            Sigma = p["eta_sq"] + p["rho_sq"] * k_sq + forcing
+            sigma_t = p["eta_sq"] + p["rho_sq"] * k_sq                          # measurement noise sigma_t^2
+            Sigma = sigma_t + forcing
 
         # --- Robust logits L = -log Sigma_n - kappa log(1 + d^2 / nu) ---
         if c.residual == "polar":                                                # direction vs direction
             R_sq = polar_residual_norm_sq(Q[:, i0:i1], K, E, c.epsilon)
         elif c.residual == "polar_obs":          # 2 m_j^2 (1 - c): the test in the key's own units, no E
-            R_sq = polar_residual_norm_sq(Q[:, i0:i1], K, 1.0, c.epsilon)
+            if self.log_m_sq is None:
+                R_sq = polar_residual_norm_sq(Q[:, i0:i1], K, 1.0, c.epsilon)
+            else:                                # 2 m_h^2 (1 - c): the direction alone
+                R_sq = 2 * k_sq * cosine_distance(Q[:, i0:i1], K, c.epsilon)
         elif c.residual == "dot":                                                # cross term only
             R_sq = dot_residual(Q[:, i0:i1], K, E)
         elif c.residual == "dot_noE":                                            # cross term, not attenuated
@@ -322,6 +332,13 @@ class MultiheadIsotropicDKA(nn.Module):
                 Sigma_test = Sigma_test + d_eta
             content = robust_logits(R_sq, Sigma_test, p["nu"], c.head_dim, c.robust_weight) + torch.log(Sigma_test)
             logits = (content if tau is None else tau * content) - torch.log(Sigma)
+        elif c.residual == "polar_obs" and c.polar_test == "measurement":
+            # the test at the measurement scale sigma_t^2, the information from Sigma_{n,t}: swap the -log sigma_t^2
+            # of the test's logits for -log Sigma_{n,t}
+            logits = robust_logits(R_sq, sigma_t, p["nu"], c.head_dim, c.robust_weight)
+            if tau is not None:
+                logits = temper_content(logits, sigma_t, tau)
+            logits = logits + torch.log(sigma_t) - torch.log(Sigma)
         else:
             logits = robust_logits(R_sq, Sigma, p["nu"], c.head_dim, c.robust_weight)
             if tau is not None:                                                 # content term only (Pearson VII)
@@ -337,7 +354,8 @@ class MultiheadIsotropicDKA(nn.Module):
         # --- Stabilized weights: subtract the max over the keys and the null slot (logit -log gamma^2) ---
         null_logit = p["log_prior_precision"]                                  # [H]
         if c.residual == "polar_obs" and c.prior == "tokens":   # gamma_i^-2 = c_h kappa_ii, the token's own precision
-            kq = K[:, i0:i1].pow(2).sum(dim=(-1, -2))                           # m_i^2 [B, nq, H]
+            kq = (K[:, i0:i1].pow(2).sum(dim=(-1, -2)) if self.log_m_sq is None   # m_i^2 [B, nq, H]
+                  else torch.exp(self.log_m_sq))
             null_logit = self.log_c + torch.log(kq + c.epsilon) - torch.log(p["eta_sq"] + p["rho_sq"] * kq)
         m = torch.maximum(logits.amax(dim=2), null_logit)                       # [B, nq, H]
         A = torch.exp(logits - m[:, :, None, :])

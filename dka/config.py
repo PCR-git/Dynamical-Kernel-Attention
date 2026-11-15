@@ -255,6 +255,14 @@ class DKAConfig:
     # polar_obs forcing in Sigma_{n,t}: "constant" v_inf (1 - E^2) as in DKA, or "magnitude" m_j^2 (1 - E^2) / 2d
     polar_forcing: Literal["constant", "magnitude"] = "constant"
     init_rho_sq: float = 1e-3        # polar_obs: initial rho^2 (measurement noise rho^2 m^2 next to eta^2)
+    # polar_obs magnitude: "token" m_j^2 = |K_j|^2 (magnitude as confidence), or "constant" a learned m_h^2 per head
+    # (initialized at head_dim, |K|^2 at initialization) in place of every m_j^2: the keys' magnitudes then enter
+    # only through their directions (the ablation of the magnitude-dependent precision)
+    polar_magnitude: Literal["token", "constant"] = "token"
+    # polar_obs test scale: "total" Sigma_{n,t} (the appendix), or "measurement" sigma_t^2 = eta^2 + rho^2 m_j^2 alone,
+    # so the test does not relax with lag and the forcing enters only the information E^2 m_j^2 / Sigma_{n,t}
+    # (candidate A of notes/polar_notes.tex: each key's weight is then non-increasing in the lag for every key)
+    polar_test: Literal["total", "measurement"] = "total"
     # Flat precision (as RFA's flat-prior ablation): Sigma_n = eta^2 at every lag, no accumulated forcing, so the
     # -log Sigma_n bias is constant and the residual is scaled the same at every lag; decay still enters through E
     flat_precision: bool = False
@@ -325,6 +333,8 @@ class DKAConfig:
         if self.residual == "polar_obs" and (self.inflation is not None or self.weight != "robust"
                                              or self.prior not in ("tokens", "none")):
             raise ValueError("residual='polar_obs' needs no inflation, weight='robust' and prior 'tokens' or 'none'")
+        if (self.polar_magnitude != "token" or self.polar_test != "total") and self.residual != "polar_obs":
+            raise ValueError("polar_magnitude and polar_test apply to residual='polar_obs' only")
         if self.residual in ("dot", "dot_noE") and (self.inflation is not None or self.weight != "robust" or self.robust_weight):
             raise ValueError(f"residual={self.residual!r} needs no inflation and the exponential weight (robust_weight=False)")
         if self.flat_precision and (self.inflation is not None or self.weight != "robust"):
@@ -379,6 +389,8 @@ class DKAConfig:
             decay_cap=getattr(args, "dka_decay_cap", None),
             residual=getattr(args, "dka_residual", "euclidean"),
             polar_forcing=getattr(args, "dka_polar_forcing", "constant"),
+            polar_magnitude=getattr(args, "dka_polar_magnitude", "token"),
+            polar_test=getattr(args, "dka_polar_test", "total"),
             flat_precision=getattr(args, "dka_flat_precision", False),
             zero_decay=getattr(args, "dka_zero_decay", False),
             plain_values=getattr(args, "dka_plain_values", False),

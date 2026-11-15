@@ -234,6 +234,10 @@ PRESETS = {
 #   .polar.const / .polar.mag  polar appendix with the test and the information separated (residual polar_obs):
 #           d^2 = 2 kappa^obs (1 - cos), kappa^obs = m^2 / Sigma_{n,t} (no E), information E^2 kappa^obs, null
 #           c_h kappa_ii, sigma_t^2 = eta^2 + rho^2 m^2; forcing v_inf (1 - E^2) (.const) or m^2 (1 - E^2) / 2d (.mag)
+#   .polar.const.nomag  .polar.const with a learned m_h^2 per head in place of every key magnitude m_j^2 (the
+#           ablation of the magnitude-dependent precision: magnitudes enter only through the directions)
+#   .polar.const.mt / .polar.mag.mt  the test at the measurement scale sigma_t^2 (no forcing), the forcing only in
+#           the information (candidate A of notes/polar_notes.tex): weights non-increasing in the lag for every key
 #   .dot    dot-product content: .exp with the residual's |K|^2 and E^2 |Q|^2 terms dropped, logit
 #           -log Sigma_n + 2 E Re<Q~, K~> / (nu Sigma_n); everything else as DKA (compare with .exp)
 #   .dot.noE  .dot without the attenuation on the content term: -log Sigma_n + 2 Re<Q~, K~> / (nu Sigma_n)
@@ -261,7 +265,13 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
               "lean": dict(dka_flat_precision=True, use_robust_weight=False),
               "plain.dot.noE": dict(use_robust_weight=False, dka_residual="dot_noE", dka_plain_values=True),
               "polar.const": dict(dka_residual="polar_obs", dka_polar_forcing="constant"),
-              "polar.mag": dict(dka_residual="polar_obs", dka_polar_forcing="magnitude")}
+              "polar.mag": dict(dka_residual="polar_obs", dka_polar_forcing="magnitude"),
+              "polar.const.nomag": dict(dka_residual="polar_obs", dka_polar_forcing="constant",
+                                        dka_polar_magnitude="constant"),
+              "polar.const.mt": dict(dka_residual="polar_obs", dka_polar_forcing="constant",
+                                     dka_polar_test="measurement"),
+              "polar.mag.mt": dict(dka_residual="polar_obs", dka_polar_forcing="magnitude",
+                                   dka_polar_test="measurement")}
 for _tag, _b in (("b1", 1.0), ("b05", 0.5)):
     _full = dict(_DKA, **_SC, damping=_b, target_ss_process_var=0.5, dka_temperature=True)
     for _name, _change in _ABLATIONS.items():
@@ -302,6 +312,24 @@ for _name, _rb in (("r1500", 1500.0), ("r1e4", 1e4), ("r5e4", 5e4)):
         PRESETS.setdefault(f"D3.b1.{_name}", _p)
     PRESETS.setdefault(f"D3.b1.{_name}.L1024", dict(_p, seq_len=1024, train_batch_size=8))
 PRESETS.setdefault("B1.L1024", dict(PRESETS["B1"], seq_len=1024, train_batch_size=8))   # RoPE at 1024, the reference
+# The lean DKA (D6) through the Triton kernel in bf16, as the scaled runs compute it: the check of the fused training
+# path against the explicit D3.b1.r1e4.lean (WikiText-103, 512), before the base sweep on PG-19
+PRESETS.setdefault("D3.b1.r1e4.lean.tr", dict(PRESETS["D3.b1.r1e4.lean"], dka_kernel="triton", train_bf16=True))
+
+# The base sweep (20M, PG-19): the rule for the RoPE base against the training length, before the scaled runs. The
+# lean DKA through Triton in bf16 at b = 1, trained at L = 512 / 1024 / 2048 / 4096 on 1.76B tokens of PG-19 (a fixed
+# random subset, one pass, as many tokens as the WikiText-103 runs, in 15 parts), 8192 tokens per step. At b = 1 the
+# slowest head's horizon is base^(7/8); D3.b1.lean.p<L>.h<3|6|12> set it to 3.1 / 6.2 / 12.4 L (half, once and twice
+# the 6.2 L of base 10^4 at 512), i.e. base = 10^4 (f L / 512)^(8/7) with f = 1/2, 1, 2. B1.p<L>: RoPE (base 10^4)
+# through its fused kernel, the reference at each length. Run with train_lm --dataset pg19.
+_PGS = dict(train_bf16=True, train_max_tokens=1.76e9, train_epochs=15)
+for _L in (512, 1024, 2048, 4096):
+    for _tag, _f in (("h3", 0.5), ("h6", 1.0), ("h12", 2.0)):
+        PRESETS.setdefault(f"D3.b1.lean.p{_L}.{_tag}",
+                           dict(PRESETS["D3.b1.r1e4.lean"], **_PGS, dka_kernel="triton", seq_len=_L,
+                                train_batch_size=8192 // _L, rope_base=1e4 * (_f * _L / 512) ** (8 / 7)))
+    PRESETS.setdefault(f"B1.p{_L}", dict(PRESETS["B1"], **_PGS, dka_kernel="flex", seq_len=_L,
+                                         train_batch_size=8192 // _L))
 
 # Learned-decay diagnostics (D3.b1.r1e4.lmu went NaN by step 99): 5000 steps on the full run's schedule, logging the
 # decay and gradient norms every step and dumping the state before the first non-finite step; .eager without

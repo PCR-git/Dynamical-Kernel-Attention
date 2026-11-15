@@ -63,8 +63,8 @@ def load(run_dir, device, fused, query_chunk):
     args.device = device
     kernel = getattr(args, "dka_kernel", "explicit")
     model = None
-    if fused:
-        args.dka_kernel = "flex"
+    if fused:                       # the lean DKA keeps its Triton kernel (flat precision has no FlexAttention path)
+        args.dka_kernel = "triton" if kernel == "triton" else "flex"
         try:
             model = build_language_model(args)
         except ValueError as e:                          # a configuration the fused path does not cover
