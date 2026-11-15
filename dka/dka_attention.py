@@ -90,6 +90,9 @@ class MultiheadIsotropicDKA(nn.Module):
             covered = 2 * math.pi / w_min <= c.calibration_length       # every phase of the head seen in training
             b0 = mu / w_max
             floor = torch.where(covered, 1 / (c.calibration_length * w_max), 0.999 * b0)
+            if c.learn_decay_cap is not None:   # the others may slow down to horizon cap * L, if not already slower
+                floor = torch.where(covered, floor,
+                                    torch.minimum(floor, 1 / (c.learn_decay_cap * c.calibration_length * w_max)))
             self.register_buffer("decay_w_max", w_max)
             self.register_buffer("decay_b_floor", floor)
             self.decay_beta = nn.Parameter(10 * inv_softplus(b0 - floor))

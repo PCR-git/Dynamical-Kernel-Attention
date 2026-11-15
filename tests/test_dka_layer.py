@@ -1008,6 +1008,41 @@ def test_learn_decay():
     assert torch.isfinite(lrn.decay_beta.grad).all() and (lrn.decay_beta.grad != 0).any()
 
 
+def test_learn_decay_cap():
+    """learn_decay_cap: starts at the coupled decay; uncovered heads with horizon below cap * L may slow down to
+    horizon cap * L, those already slower keep b >= its initial value, covered heads still reach horizon L; the
+    heads allowed to slow start away from their floor, where beta is not in softplus's flat tail."""
+    cfg = dict(d_model=D_MODEL, n_heads=8, head_dim=16, damping=1.0, calibration_length=512)
+    torch.manual_seed(0)
+    ref = MultiheadIsotropicDKA(DKAConfig(**cfg)).double()
+    torch.manual_seed(0)
+    lrn = MultiheadIsotropicDKA(DKAConfig(**cfg, learn_decay=True, learn_decay_cap=0.5)).double()
+    close(lrn.sde_params()["mu"] / ref.sde_params()["mu"], 1.0, 1e-6)
+    x = torch.randn(2, 12, D_MODEL, dtype=F64, generator=torch.Generator().manual_seed(3))
+    close(lrn(x)[0], ref(x)[0], 1e-6)
+    horizon = (1 / ref.mu).tolist()
+    covered = (2 * math.pi / lrn.omega.abs().min(-1).values <= 512).tolist()
+    slows = [not cov and h < 256 for h, cov in zip(horizon, covered)]
+    assert any(slows) and not all(slows), (horizon, covered)
+    responsive = torch.sigmoid(lrn.decay_beta / 10)                     # d softplus(beta / 10) / d(beta / 10)
+    assert (responsive[torch.tensor(slows)] > 0.1).all(), responsive
+    with torch.no_grad():
+        lrn.decay_beta.fill_(-1e3)                                      # at the floors
+    mu = lrn.sde_params()["mu"]
+    for k in range(8):
+        if covered[k]:
+            close(512.0 * mu[k], 1.0, 1e-6)                             # covered: horizon up to L
+        elif slows[k]:
+            close(256.0 * mu[k], 1.0, 1e-6)                             # capped: horizon up to cap * L
+        else:
+            close(mu[k] / ref.mu[k], 0.999, 1e-6)                       # already slower: as without the cap
+    try:
+        DKAConfig(**cfg, learn_decay_cap=0.5)                           # the cap needs learn_decay
+        raise AssertionError("learn_decay_cap without learn_decay accepted")
+    except ValueError:
+        pass
+
+
 def test_split_test_scale():
     """test_scale='split': the test's own forcing starts equal to the influence's, so the layer starts as DKA; with
     no test forcing it is test_scale='measurement'; in general the logits are -log Sigma_n - tau kappa

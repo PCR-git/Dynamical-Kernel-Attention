@@ -287,6 +287,10 @@ class DKAConfig:
     # the others may only decay faster than the coupling (b >= its initial value), since slower decay helps in the
     # window at a cost beyond it that training cannot see. The /10 slows beta's steps under Adam
     learn_decay: bool = False
+    # learn_decay with a horizon cap for the heads whose phases the window does not cover: they may also slow down,
+    # until their horizon reaches learn_decay_cap * calibration_length (their weight at lag L then still decays to
+    # E(L) <= e^(-1/cap)); heads already slower than the cap keep b >= its initial value. None: no slowing (above)
+    learn_decay_cap: Optional[float] = None
     # How the update is computed: "explicit" materializes every pair's weight (the reference, with diagnostics);
     # "two_pass" writes it as two softmax passes (dka/flex.py), the form a fused kernel computes; "flex" computes
     # those passes with FlexAttention (GPU; memory linear in the length; no per-pair diagnostics); "blocked" is the
@@ -324,6 +328,8 @@ class DKAConfig:
                              "flat precision only with 'blocked' and 'triton' (so far)")
         if self.learn_decay and (self.zero_decay or self.zero_rotations or self.decay_init != "spectral"):
             raise ValueError("learn_decay needs the coupled decay (no zero_decay, zero_rotations or log-linear init)")
+        if self.learn_decay_cap is not None and (not self.learn_decay or self.learn_decay_cap <= 0):
+            raise ValueError("learn_decay_cap needs learn_decay and a positive cap")
         if self.test_scale != "sigma_n" and (self.weight != "robust" or self.residual in ("polar", "polar_obs")
                                              or self.inflation is not None or self.flat_precision):
             raise ValueError(f"test_scale={self.test_scale!r} needs weight='robust', a Euclidean or dot-product "
@@ -397,6 +403,7 @@ class DKAConfig:
             key_evidence=getattr(args, "dka_key_evidence", False),
             test_scale=getattr(args, "dka_test_scale", "sigma_n"),
             learn_decay=getattr(args, "dka_learn_decay", False),
+            learn_decay_cap=getattr(args, "dka_learn_decay_cap", None),
             kernel=getattr(args, "dka_kernel", "explicit"),
             epsilon=args.epsilon,
         )
