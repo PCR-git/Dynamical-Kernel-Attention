@@ -82,7 +82,8 @@ class MultiheadIsotropicDKA(nn.Module):
         else:
             self.register_buffer("omega", omega)
         self.register_buffer("mu", mu)
-        # --- Learned decay (learn_decay): mu_h = omega_max,h (b_floor,h + softplus(beta_h / 10)), starting at mu ---
+        # --- Learned decay (learn_decay): mu_h = omega_max,h (b_floor,h + softplus(beta_h / 10)), or + exp(beta_h) with
+        # learn_decay_param='log'; starting at mu (covered heads at b = learn_decay_init if given) ---
         if c.learn_decay:
             w = (c.omega_rescale * omega).abs()
             w_max = w.max(-1).values
@@ -93,9 +94,15 @@ class MultiheadIsotropicDKA(nn.Module):
             if c.learn_decay_cap is not None:   # the others may slow down to horizon cap * L, if not already slower
                 floor = torch.where(covered, floor,
                                     torch.minimum(floor, 1 / (c.learn_decay_cap * c.calibration_length * w_max)))
+            if c.learn_decay_init is not None:  # covered heads start at b = learn_decay_init (inside their range)
+                b0 = torch.where(covered, torch.full_like(b0, c.learn_decay_init), b0)
+                if (b0 <= floor).any():
+                    raise ValueError(f"learn_decay_init={c.learn_decay_init} is at or below a covered head's floor "
+                                     f"(horizon {c.calibration_length}): floors {floor.tolist()}")
             self.register_buffer("decay_w_max", w_max)
             self.register_buffer("decay_b_floor", floor)
-            self.decay_beta = nn.Parameter(10 * inv_softplus(b0 - floor))
+            self.decay_beta = nn.Parameter(torch.log(b0 - floor) if c.learn_decay_param == "log"
+                                           else 10 * inv_softplus(b0 - floor))
         else:
             self.decay_beta = None
 
@@ -174,8 +181,12 @@ class MultiheadIsotropicDKA(nn.Module):
         log_saturation is log S_max (None without saturation).
         """
         c = self.config
-        mu = self.mu if self.decay_beta is None else self.decay_w_max * (self.decay_b_floor
-                                                                         + F.softplus(self.decay_beta / 10))
+        if self.decay_beta is None:
+            mu = self.mu
+        else:
+            above = (torch.exp(self.decay_beta) if c.learn_decay_param == "log"
+                     else F.softplus(self.decay_beta / 10))
+            mu = self.decay_w_max * (self.decay_b_floor + above)
         omega = c.omega_rescale * torch.stack([self.omega, -self.omega], dim=-1).flatten(-2)
         forcing = lambda raw: (F.softplus(raw) if c.process_noise == "variance"
                                else torch.where(mu > 0, 2 * mu * F.softplus(raw), F.softplus(raw)))

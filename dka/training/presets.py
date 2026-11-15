@@ -247,7 +247,8 @@ PRESETS = {
 #   .stest    the match tested against its own Sigma_test with a separate forcing, starting equal to DKA's
 #   .lmu      learned decay per head, from the coupling b = 1: fully covered heads free (horizon <= L), others b >= 1
 #   .lmu.mid  .lmu with the uncovered heads also free to slow down to horizon L / 2 (E(L) <= e^-2), if not already
-#             slower: at b = 1 the middle heads (horizons 100, 32) may slow, the slow ones (3162, 1000, 316) may not
+#             slower: at b = 1 the middle heads (horizons 100, 32) may slow, the slow ones (3162, 1000, 316) may not;
+#             the covered (fast) heads start 10x weaker, at b = 0.1 (do they strengthen back?); b moves in log space
 #   .lean     flat precision and the exponential weight (.flat + .exp): the logit log E - tau R^2 / (nu eta^2), the
 #             cheapest form for a fused kernel
 # plus the RFA twin with the null slot (M3.<b>.r1e4.null) and the endpoints without the noise model: B5 (rotations
@@ -264,7 +265,8 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
               "plain": dict(dka_plain_values=True),
               "mtest": dict(dka_test_scale="measurement"), "stest": dict(dka_test_scale="split"),
               "lmu": dict(dka_learn_decay=True),
-              "lmu.mid": dict(dka_learn_decay=True, dka_learn_decay_cap=0.5),
+              "lmu.mid": dict(dka_learn_decay=True, dka_learn_decay_cap=0.5, dka_learn_decay_param="log",
+                              dka_learn_decay_init=0.1),
               "lean": dict(dka_flat_precision=True, use_robust_weight=False),
               "plain.dot.noE": dict(use_robust_weight=False, dka_residual="dot_noE", dka_plain_values=True),
               "polar.const": dict(dka_residual="polar_obs", dka_polar_forcing="constant"),

@@ -1043,6 +1043,35 @@ def test_learn_decay_cap():
         pass
 
 
+def test_learn_decay_log_init():
+    """learn_decay_param='log' (b = floor + exp(beta)) with learn_decay_init: the covered heads start at b =
+    learn_decay_init, the others at the coupling; a change of beta moves b - floor by the same ratio at any level;
+    the floors are unchanged; an init at or below a covered floor is rejected; beta gets a finite gradient."""
+    cfg = dict(d_model=D_MODEL, n_heads=8, head_dim=16, damping=1.0, calibration_length=512, learn_decay=True,
+               learn_decay_cap=0.5)
+    torch.manual_seed(0)
+    soft = MultiheadIsotropicDKA(DKAConfig(**cfg)).double()
+    torch.manual_seed(0)
+    lrn = MultiheadIsotropicDKA(DKAConfig(**cfg, learn_decay_param="log", learn_decay_init=0.1)).double()
+    covered = (2 * math.pi / lrn.omega.abs().min(-1).values <= 512)
+    b = lrn.sde_params()["mu"] / lrn.decay_w_max
+    close(b[covered], 0.1, 1e-6)                                        # covered heads start weak
+    close(lrn.sde_params()["mu"][~covered], lrn.mu[~covered], 1e-6)     # the others at the coupling
+    close(lrn.decay_b_floor, soft.decay_b_floor, 1e-12)                 # same floors as the softplus form
+    with torch.no_grad():
+        above = b - lrn.decay_b_floor
+        lrn.decay_beta.add_(math.log(2.0))                              # +log 2 doubles b - floor in every head
+        close((lrn.sde_params()["mu"] / lrn.decay_w_max - lrn.decay_b_floor) / above, 2.0, 1e-9)
+    x = torch.randn(2, 12, D_MODEL, dtype=F64, generator=torch.Generator().manual_seed(3))
+    lrn(x)[0].square().mean().backward()
+    assert torch.isfinite(lrn.decay_beta.grad).all() and (lrn.decay_beta.grad != 0).any()
+    try:
+        MultiheadIsotropicDKA(DKAConfig(**cfg, learn_decay_init=1e-4))   # below the covered heads' floor
+        raise AssertionError("learn_decay_init below a covered floor accepted")
+    except ValueError:
+        pass
+
+
 def test_split_test_scale():
     """test_scale='split': the test's own forcing starts equal to the influence's, so the layer starts as DKA; with
     no test forcing it is test_scale='measurement'; in general the logits are -log Sigma_n - tau kappa

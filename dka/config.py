@@ -291,6 +291,13 @@ class DKAConfig:
     # until their horizon reaches learn_decay_cap * calibration_length (their weight at lag L then still decays to
     # E(L) <= e^(-1/cap)); heads already slower than the cap keep b >= its initial value. None: no slowing (above)
     learn_decay_cap: Optional[float] = None
+    # learn_decay's parameterization of b above its floor: "softplus" softplus(beta / 10) (.lmu), or "log" exp(beta),
+    # so each Adam step changes it by about the same ratio at any level (softplus responds ~8x less at b = 0.1 than
+    # at 1, and barely at all on its flat tail, where .lmu's uncovered heads started)
+    learn_decay_param: Literal["softplus", "log"] = "softplus"
+    # learn_decay: the covered heads' starting b (default: the coupled value), e.g. 0.1 to start them weak and see
+    # whether they strengthen
+    learn_decay_init: Optional[float] = None
     # How the update is computed: "explicit" materializes every pair's weight (the reference, with diagnostics);
     # "two_pass" writes it as two softmax passes (dka/flex.py), the form a fused kernel computes; "flex" computes
     # those passes with FlexAttention (GPU; memory linear in the length; no per-pair diagnostics); "blocked" is the
@@ -330,6 +337,8 @@ class DKAConfig:
             raise ValueError("learn_decay needs the coupled decay (no zero_decay, zero_rotations or log-linear init)")
         if self.learn_decay_cap is not None and (not self.learn_decay or self.learn_decay_cap <= 0):
             raise ValueError("learn_decay_cap needs learn_decay and a positive cap")
+        if (self.learn_decay_param != "softplus" or self.learn_decay_init is not None) and not self.learn_decay:
+            raise ValueError("learn_decay_param and learn_decay_init need learn_decay")
         if self.test_scale != "sigma_n" and (self.weight != "robust" or self.residual in ("polar", "polar_obs")
                                              or self.inflation is not None or self.flat_precision):
             raise ValueError(f"test_scale={self.test_scale!r} needs weight='robust', a Euclidean or dot-product "
@@ -404,6 +413,8 @@ class DKAConfig:
             test_scale=getattr(args, "dka_test_scale", "sigma_n"),
             learn_decay=getattr(args, "dka_learn_decay", False),
             learn_decay_cap=getattr(args, "dka_learn_decay_cap", None),
+            learn_decay_param=getattr(args, "dka_learn_decay_param", "softplus"),
+            learn_decay_init=getattr(args, "dka_learn_decay_init", None),
             kernel=getattr(args, "dka_kernel", "explicit"),
             epsilon=args.epsilon,
         )
