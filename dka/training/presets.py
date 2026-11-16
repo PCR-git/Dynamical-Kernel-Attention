@@ -248,6 +248,8 @@ PRESETS = {
 #   .plain.dot.noE  .dot.noE with plain values
 #   .mtest    the match tested against the measurement noise eta^2 alone, influence 1/Sigma_n (test_scale)
 #   .stest    the match tested against its own Sigma_test with a separate forcing, starting equal to DKA's
+#   .kgain    a capped gain per key (at most 10 nats), log g_j = 10 sigmoid(u_h . K_j + b_h) from the unrotated key,
+#             on its information only: strong keys can rise above the null slot (far recall), the test unchanged
 #   .lmu      learned decay per head, from the coupling b = 1: fully covered heads free (horizon <= L), others b >= 1
 #   .lmu.mid  .lmu with the uncovered heads also free to slow down to horizon L / 2 (E(L) <= e^-2), if not already
 #             slower: at b = 1 the middle heads (horizons 100, 32) may slow, the slow ones (3162, 1000, 316) may not;
@@ -269,6 +271,7 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
               "plain": dict(dka_plain_values=True),
               "mtest": dict(dka_test_scale="measurement"), "stest": dict(dka_test_scale="split"),
               "lmu": dict(dka_learn_decay=True),
+              "kgain": dict(dka_key_gain_cap=10.0),
               "lmu.mid": dict(dka_learn_decay=True, dka_learn_decay_cap=0.5, dka_learn_decay_param="log",
                               dka_learn_decay_init=0.1, train_decay_lr_scale=0.1),
               "lean": dict(dka_flat_precision=True, use_robust_weight=False),

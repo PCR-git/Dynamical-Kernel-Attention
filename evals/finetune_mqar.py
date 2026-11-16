@@ -73,16 +73,23 @@ def train_batch(stream, keys, vals, train_pairs, batch_size, g):
     return torch.stack(xs), torch.stack(ys)
 
 
+def eval_gaps(n):
+    """Gaps evaluated at n pairs: every gap for n <= 32 (beyond 512 is extrapolation); for more pairs only the gaps
+    whose sequence fits in the training length (the within-window test at high load)."""
+    return [gap for gap in GAPS if n <= 32 or PREFIX + 4 * n + gap <= SEQ_LEN]
+
+
 @torch.no_grad()
 def evaluate(model, stream, keys, vals, eval_pairs, trials, swa, dev, max_tokens=4096):
-    """{(n_pairs, gap): (accuracy, mean probability of the value)} on the query values."""
+    """{(n_pairs, gap): (accuracy, mean probability of the value, mean cross-entropy of the value in nats)} on the
+    query values."""
     model.eval()
     ev.CUT.update(policy="uniform" if swa else None, W=512, kept=[])
     out = {}
     for n in eval_pairs:
-        for gap in GAPS:
+        for gap in eval_gaps(n):
             g = torch.Generator().manual_seed(1000 + 7 * n + gap)    # the same sequences for every model
-            correct = prob = count = 0
+            correct = prob = nll = count = 0
             batch = max(1, max_tokens // (PREFIX + gap + 4 * n))      # full-vocabulary logits dominate memory
             for b0 in range(0, trials, batch):
                 xs, ys = zip(*(make_sequence(stream, keys, vals, n, gap, PREFIX, g)
@@ -92,18 +99,22 @@ def evaluate(model, stream, keys, vals, eval_pairs, trials, swa, dev, max_tokens
                 pred_pos = (y[:, 1:] != -100)                        # logits at t predict token t + 1
                 lg, tgt = logits[:, :-1][pred_pos].float(), y[:, 1:][pred_pos]
                 correct += int((lg.argmax(-1) == tgt).sum())
-                prob += float(lg.softmax(-1).gather(1, tgt[:, None]).sum())
+                logp = lg.log_softmax(-1).gather(1, tgt[:, None])
+                prob += float(logp.exp().sum())
+                nll -= float(logp.sum())
                 count += tgt.numel()
-            out[n, gap] = (correct / count, prob / count)
+            out[n, gap] = (correct / count, prob / count, nll / count)
     ev.CUT.update(policy=None)
     model.train()
     return out
 
 
-def format_table(name, stage, res, eval_pairs):
+def format_table(name, stage, res, eval_pairs, scale=100.0, fmt=".1f"):
+    """One row per n; cells not evaluated (eval_gaps) shown as --."""
     lines = []
     for n in eval_pairs:
-        lines.append(f"{name:<12}{stage:<8}N={n:<4}" + "".join(f"{100 * res[n, gap]:>7.1f}" for gap in GAPS))
+        lines.append(f"{name:<12}{stage:<8}N={n:<4}" + "".join(
+            f"{scale * res[n, gap]:>7{fmt}}" if (n, gap) in res else f"{'--':>7}" for gap in GAPS))
     return lines
 
 
@@ -136,6 +147,8 @@ def main():
              f"{trials} test sequences per cell", hdr]
     print("\n".join(lines), flush=True)
     prob_lines = ["", "mean probability of the correct value (final)", hdr]
+    nll_lines = ["", "mean cross-entropy of the correct value, nats (final; before fine-tuning in the 'before' rows)",
+                 hdr]
     for name, path in runs:
         swa = path.endswith(":swa")
         path = path[:-4] if swa else path
@@ -153,6 +166,7 @@ def main():
         res0 = evaluate(model, test_stream, keys, vals, eval_pairs, trials, swa, dev)
         rows = format_table(name, "before", {k: v[0] for k, v in res0.items()}, eval_pairs)
         lines += rows
+        nll_lines += format_table(name, "before", {k: v[2] for k, v in res0.items()}, eval_pairs, 1.0, ".3f")
         print("\n".join(rows), flush=True)
 
         opt_ = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
@@ -181,8 +195,8 @@ def main():
         res = evaluate(model, test_stream, keys, vals, eval_pairs, trials, swa, dev)
         rows = format_table(name, "after", {k: v[0] for k, v in res.items()}, eval_pairs)
         lines += rows
-        prob_lines += [f"{name:<12}{'after':<8}N={n:<4}" + "".join(f"{res[n, gap][1]:>7.3f}" for gap in GAPS)
-                       for n in eval_pairs]
+        prob_lines += format_table(name, "after", {k: v[1] for k, v in res.items()}, eval_pairs, 1.0, ".3f")
+        nll_lines += format_table(name, "after", {k: v[2] for k, v in res.items()}, eval_pairs, 1.0, ".3f")
         print("\n".join(rows), flush=True)
         if flags["--save"]:
             torch.save({"model_state_dict": model.state_dict(), "args": args},
@@ -190,7 +204,7 @@ def main():
         del model, opt_
         torch.cuda.empty_cache()
         with open(out_path, "w") as f:                                # rewritten after every model
-            f.write("\n".join(lines + prob_lines) + "\n")
+            f.write("\n".join(lines + prob_lines + nll_lines) + "\n")
 
 
 if __name__ == "__main__":

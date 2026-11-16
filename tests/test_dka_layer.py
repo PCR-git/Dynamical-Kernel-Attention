@@ -1074,6 +1074,40 @@ def test_learn_decay_log_init():
         pass
 
 
+def test_key_gain():
+    """key_gain_cap: log g_j = cap * sigmoid(u_h . K_j + b_h) from the unrotated key. With b -> -inf the layer is DKA;
+    with u = 0 and b -> +inf every key's log gain is the cap, which equals DKA with log c_h lowered by the cap (the
+    gain multiplies the keys' information against the null slot); the gain does not depend on position (shifting t
+    leaves it unchanged); u and b get finite gradients."""
+    x, t = inputs(N=6)
+    ref = make_layer(temperature=True)
+    gain = make_layer(temperature=True, key_gain_cap=3.0)
+    with torch.no_grad():
+        gain.log_tau.copy_(ref.log_tau)
+        gain.gain_b.fill_(-1e4)
+    close(gain(x, t_measure=t)[0], ref(x, t_measure=t)[0], 1e-12)            # no gain: DKA
+    with torch.no_grad():
+        gain.gain_b.fill_(1e4)
+        lowered = make_layer(temperature=True)
+        lowered.log_tau.copy_(ref.log_tau)
+        lowered.log_c.sub_(3.0)
+    close(gain(x, t_measure=t)[0], lowered(x, t_measure=t)[0], 1e-10)        # constant gain = a lighter null slot
+    captured = []
+    with torch.no_grad():
+        gain.gain_b.zero_()
+        gain.gain_u.normal_(generator=torch.Generator().manual_seed(5))
+    orig = gain._rows
+    gain._rows = lambda *a, **k: (captured.append(a[12].clone()), orig(*a, **k))[1]
+    gain(x, t_measure=t)
+    gain(x, t_measure=t + 37.0)
+    close(captured[0], captured[1], 1e-12)                                   # content, not position
+    assert captured[0].std() > 0 and (captured[0] <= 3.0).all()
+    gain._rows = orig
+    out = gain(x, t_measure=t)[0]
+    out.square().mean().backward()
+    assert torch.isfinite(gain.gain_u.grad).all() and (gain.gain_u.grad != 0).any() and torch.isfinite(gain.gain_b.grad).all()
+
+
 def test_split_test_scale():
     """test_scale='split': the test's own forcing starts equal to the influence's, so the layer starts as DKA; with
     no test forcing it is test_scale='measurement'; in general the logits are -log Sigma_n - tau kappa

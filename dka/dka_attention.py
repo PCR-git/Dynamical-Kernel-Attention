@@ -157,6 +157,12 @@ class MultiheadIsotropicDKA(nn.Module):
 
         # --- Key evidence: a_h = e^{alpha_h} - 1 scales the previous layer's evidence share into each key's noise ---
         self.key_evidence_alpha = nn.Parameter(torch.zeros(H)) if c.key_evidence else None
+        # --- Key gain (key_gain_cap): log g_j = cap * sigmoid(u_h . K_j + b_h), starting near zero (b = -6) ---
+        if c.key_gain_cap is not None:
+            self.gain_u = nn.Parameter(torch.zeros(H, c.head_dim, 2))
+            self.gain_b = nn.Parameter(torch.full((H,), -6.0))
+        else:
+            self.gain_u = self.gain_b = None
 
         # --- Contamination model: beta_h = logit of the prior probability of relevance ---
         self.beta = nn.Parameter(torch.full((H,), c.init_relevance_logit)) if c.weight == "mixture" else None
@@ -249,6 +255,12 @@ class MultiheadIsotropicDKA(nn.Module):
         V = self._project_in(self.W_v, Z_v)          # current estimate, in its own frame
         V_rot = rotate(V, cos, -sin) if c.rotate_values else V
 
+        # --- Key gain: log g_j = cap * sigmoid(u_h . K_j + b_h), from the unrotated key (content, not position) ---
+        log_gain = None
+        if self.gain_u is not None:
+            z = torch.einsum("bnhdc,hdc->bnh", self._project_in(self.W_k, Z_k), self.gain_u) + self.gain_b
+            log_gain = (c.key_gain_cap * torch.sigmoid(z))[:, None]          # [B, 1, N, H]
+
         # --- Key evidence: eta_j^2 = eta^2 / (1 + a_h s_j), added to Sigma_n as its change from eta^2 ---
         d_eta = None
         if self.key_evidence_alpha is not None and key_share is not None:
@@ -268,7 +280,7 @@ class MultiheadIsotropicDKA(nn.Module):
         else:
             # --- Update, over blocks of queries when query_chunk is set (rows are independent; same result) ---
             chunk = self.query_chunk if self.query_chunk and not return_metadata and N > self.query_chunk else N
-            rows = [self._rows(p, t, Q, K, V, V_rot, cos, sin, i0, min(i0 + chunk, N), causal, d_eta)
+            rows = [self._rows(p, t, Q, K, V, V_rot, cos, sin, i0, min(i0 + chunk, N), causal, d_eta, log_gain)
                     for i0 in range(0, N, chunk)]
             dV = torch.cat([r[0] for r in rows], dim=1)
             S_eff = torch.cat([r[4] for r in rows], dim=1)
@@ -287,9 +299,10 @@ class MultiheadIsotropicDKA(nn.Module):
             info.update(self._metadata(p, A_hat, null, S, S_eff, m, denom, dV))
         return out, info
 
-    def _rows(self, p, t, Q, K, V, V_rot, cos, sin, i0, i1, causal, d_eta=None):
+    def _rows(self, p, t, Q, K, V, V_rot, cos, sin, i0, i1, causal, d_eta=None, log_gain=None):
         """The update of queries i0..i1-1 against all keys: (dV, A_hat, null, S, S_eff, m, denom), rows i0..i1-1.
-        d_eta [B, 1, N, H]: each key's change of measurement noise (key_evidence), or None."""
+        d_eta [B, 1, N, H]: each key's change of measurement noise (key_evidence), or None.
+        log_gain [B, 1, N, H]: each key's log gain (key_gain_cap), added to its logit, or None."""
         c = self.config
         N = K.shape[1]
 
@@ -372,6 +385,8 @@ class MultiheadIsotropicDKA(nn.Module):
             logits = logits + torch.log(K.pow(2).mean(dim=(-1, -2)) + c.epsilon)[:, None]
         elif c.residual == "polar_obs":      # log kappa^obs + log w, kappa^obs = m_j^2 / Sigma_{n,t} (E^2 enters via h)
             logits = logits + torch.log(k_sq + c.epsilon)
+        if log_gain is not None:             # the key's gain multiplies its information (numerator and S), not the test
+            logits = logits + log_gain
         if causal:
             mask = torch.arange(N, device=K.device)[None, :] <= torch.arange(i0, i1, device=K.device)[:, None]
             logits = logits.masked_fill(~mask[None, :, :, None], float("-inf"))

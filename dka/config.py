@@ -278,6 +278,11 @@ class DKAConfig:
     # S_j) of the head with the same index (same horizon), eta_j^2 = eta^2 / (1 + a_h s_j), a_h = e^{alpha_h} - 1
     # learned from alpha_h = 0 (exactly DKA at the start; a_h > -1 keeps the noise positive). First layer: s = 0
     key_evidence: bool = False
+    # Key gain: each key's information is multiplied by g_j, log g_j = key_gain_cap * sigmoid(u_h . K_j + b_h) (nats),
+    # computed from the unrotated key when it is written; the robust test and the null slot are unchanged. A capped
+    # case weight of the M-estimator (notes/mm_derivation.tex): a strong key can raise its own evidence above the null
+    # slot (far recall), and the eviction bound still holds with a <= g_max / Sigma_n per key. None: no gain
+    key_gain_cap: Optional[float] = None
     # Test scale: "sigma_n" tests the residual against its full variance Sigma_n (the paper); "measurement" tests it
     # against the measurement noise eta^2 alone, w(R^2 / (nu eta^2)), while the influence keeps 1/Sigma_n; "split"
     # tests it against Sigma_test = v_inf,test (1 - E^2) + eta^2 with its own forcing, initialized equal to the
@@ -337,6 +342,8 @@ class DKAConfig:
                              "flat precision only with 'blocked' and 'triton' (so far)")
         if self.learn_decay and (self.zero_decay or self.zero_rotations or self.decay_init != "spectral"):
             raise ValueError("learn_decay needs the coupled decay (no zero_decay, zero_rotations or log-linear init)")
+        if self.key_gain_cap is not None and (self.key_gain_cap <= 0 or self.kernel != "explicit"):
+            raise ValueError("key_gain_cap needs a positive cap and kernel='explicit' (the fused kernels have no gain)")
         if self.learn_decay_cap is not None and (not self.learn_decay or self.learn_decay_cap <= 0):
             raise ValueError("learn_decay_cap needs learn_decay and a positive cap")
         if (self.learn_decay_param != "softplus" or self.learn_decay_init is not None) and not self.learn_decay:
@@ -412,6 +419,7 @@ class DKAConfig:
             zero_decay=getattr(args, "dka_zero_decay", False),
             plain_values=getattr(args, "dka_plain_values", False),
             key_evidence=getattr(args, "dka_key_evidence", False),
+            key_gain_cap=getattr(args, "dka_key_gain_cap", None),
             test_scale=getattr(args, "dka_test_scale", "sigma_n"),
             learn_decay=getattr(args, "dka_learn_decay", False),
             learn_decay_cap=getattr(args, "dka_learn_decay_cap", None),
