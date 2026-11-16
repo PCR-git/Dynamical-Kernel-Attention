@@ -236,6 +236,9 @@ PRESETS = {
 #           c_h kappa_ii, sigma_t^2 = eta^2 + rho^2 m^2; forcing v_inf (1 - E^2) (.const) or m^2 (1 - E^2) / 2d (.mag)
 #   .polar.const.nomag  .polar.const with a learned m_h^2 per head in place of every key magnitude m_j^2 (the
 #           ablation of the magnitude-dependent precision: magnitudes enter only through the directions)
+#   .polar.const.minfo  the key magnitude m_j^2 in the information and the null slot only; the test at a common,
+#           learned scale per head (case weights and a common scale, notes/mm_derivation.tex): magnitude can only
+#           raise a key's weight, whereas in .polar.const it mostly lowered it
 #   .polar.const.mt / .polar.mag.mt  the test at the measurement scale sigma_t^2 (no forcing), the forcing only in
 #           the information (candidate A of notes/polar_notes.tex): weights non-increasing in the lag for every key
 #   .dot    dot-product content: .exp with the residual's |K|^2 and E^2 |Q|^2 terms dropped, logit
@@ -274,6 +277,8 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
               "polar.mag": dict(dka_residual="polar_obs", dka_polar_forcing="magnitude"),
               "polar.const.nomag": dict(dka_residual="polar_obs", dka_polar_forcing="constant",
                                         dka_polar_magnitude="constant"),
+              "polar.const.minfo": dict(dka_residual="polar_obs", dka_polar_forcing="constant",
+                                        dka_polar_magnitude="information"),
               "polar.const.mt": dict(dka_residual="polar_obs", dka_polar_forcing="constant",
                                      dka_polar_test="measurement"),
               "polar.mag.mt": dict(dka_residual="polar_obs", dka_polar_forcing="magnitude",

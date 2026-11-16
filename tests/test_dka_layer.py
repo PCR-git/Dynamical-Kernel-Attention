@@ -417,25 +417,27 @@ def test_polar_obs():
 
 def test_polar_obs_variants():
     """polar_obs with polar_magnitude='constant' (a learned m_h^2 in place of every m_j^2, in the test, the noise,
-    the forcing, the information and the null slot) and polar_test='measurement' (the test at sigma_t^2 = eta^2 +
+    the forcing, the information and the null slot), polar_magnitude='information' (m_h^2 in the test only, the key's
+    m_j^2 in the information and the null slot) and polar_test='measurement' (the test at sigma_t^2 = eta^2 +
     rho^2 m^2, the information E^2 m^2 / Sigma_{n,t}): each key's weight is E^2 kappa w(2 (1 - cos) m^2 / S_test),
     checked against the formula for both forcings; with the test at the measurement scale every key's weight is
     non-increasing in the lag."""
     x, t = inputs(N=6)
     for forcing in ("constant", "magnitude"):
-        for magnitude, test in (("constant", "total"), ("token", "measurement"), ("constant", "measurement")):
+        for magnitude, test in (("constant", "total"), ("token", "measurement"), ("constant", "measurement"),
+                                ("information", "total"), ("information", "measurement")):
             layer = make_layer(residual="polar_obs", polar_forcing=forcing, polar_magnitude=magnitude,
                                polar_test=test, temperature=True, epsilon=1e-14)
             with torch.no_grad():
                 layer.rho_raw.copy_(torch.tensor([-3.0, -1.0, 0.5], dtype=F64))
                 layer.log_tau.copy_(torch.tensor([0.3, -0.2, 0.6], dtype=F64))
-                if magnitude == "constant":
+                if magnitude != "token":
                     layer.log_m_sq.copy_(torch.tensor([1.0, 2.5, 0.2], dtype=F64))
             out, meta = layer(x, t_measure=t, return_metadata=True)
             out.square().mean().backward()
             assert torch.isfinite(out).all() and all(p.grad is None or torch.isfinite(p.grad).all()
                                                      for p in layer.parameters())
-            if magnitude == "constant":
+            if magnitude != "token":
                 assert layer.log_m_sq.grad is not None and layer.log_m_sq.grad.abs().sum() > 0
             with torch.no_grad():
                 p = layer.sde_params()
@@ -446,16 +448,16 @@ def test_polar_obs_variants():
                 cosine = torch.einsum("bihdc,bjhdc->bijh", Q, K) / (q_sq[:, :, None] * k_sq[:, None]).sqrt()
                 lags = (t[:, :, None] - t[:, None, :]).abs()[..., None]
                 E2 = torch.exp(-2 * p["mu"] * lags)
-                m2 = k_sq[:, None] if magnitude == "token" else torch.exp(layer.log_m_sq)
-                force = (m2 * (1 - E2) / (2 * D) if forcing == "magnitude"
-                         else p["sigma_sq"] / (2 * p["mu"]) * (1 - E2))
-                s_t = p["eta_sq"] + p["rho_sq"] * m2
-                total = s_t + force
-                s_test = total if test == "total" else s_t
+                m2 = torch.exp(layer.log_m_sq) if magnitude == "constant" else k_sq[:, None]   # the information's
+                mt = k_sq[:, None] if magnitude == "token" else torch.exp(layer.log_m_sq)       # the test's
+                force = lambda m: (m * (1 - E2) / (2 * D) if forcing == "magnitude"
+                                   else p["sigma_sq"] / (2 * p["mu"]) * (1 - E2))
+                total = p["eta_sq"] + p["rho_sq"] * m2 + force(m2)
+                s_test = p["eta_sq"] + p["rho_sq"] * mt + (force(mt) if test == "total" else 0)
                 kappa = (p["nu"] + D) / D * torch.exp(layer.log_tau)
-                w = (1 + 2 * m2 * (1 - cosine) / (p["nu"] * s_test)).pow(-kappa)
+                w = (1 + 2 * mt * (1 - cosine) / (p["nu"] * s_test)).pow(-kappa)
                 weight = (E2 * m2 / total * w).masked_fill(~torch.ones(6, 6, dtype=torch.bool).tril()[None, :, :, None], 0)
-                mi2 = k_sq if magnitude == "token" else torch.exp(layer.log_m_sq)
+                mi2 = torch.exp(layer.log_m_sq) if magnitude == "constant" else k_sq
                 null = (torch.exp(layer.log_c) * mi2 / (p["eta_sq"] + p["rho_sq"] * mi2)).expand_as(k_sq)
                 close(meta["attn_mat"], weight / (null[:, :, None] + weight.sum(2, keepdim=True)), 1e-10)
     # measurement-scale test: the weight of a fixed (m, cos) is non-increasing in the lag, for strongly sharpened w
