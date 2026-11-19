@@ -51,7 +51,7 @@ def plot(A, null, horizon, start, end, path):
         side = make_axes_locatable(ax).append_axes("right", size="12%", pad=0.08)
         side.plot(null[k, start:end], q, color="#0072B2", lw=0.6)
         side.set_ylim(end, start)
-        side.set_xlim(0, 1)
+        side.set_xlim(-0.05, 1.05)                  # a pad, so a share pinned at 0 or 1 stays visible
         side.set_xticks([0, 1])
         side.set_yticks([])
         side.tick_params(labelsize=10)
