@@ -20,7 +20,10 @@ Policies (every head, every layer; lag 0 is always kept):
                  (E / Sigma from the numerator, E^2 / Sigma from S V, and K E^2 / Sigma from the denominator change
                  times the update, whose norm is at most 1 + K since sum a E can exceed gamma^-2 + S).
                  T_h = min T with B(T) <= eps. Uses only the learned mu, sigma^2, eta^2, c of each head.
-  boundcap / calcap eps   the same windows capped at the training length (512), so no head keeps more than a
+  horizon k      DKA only: head h keeps lags < k / mu_h, k of its horizons (thresh with eps = e^{-k}). Content-
+                 independent per key: a key beyond the window has weight on the values a E <= e^{-mu lag} / eta^2,
+                 at most e^{-k} times the largest weight any key can have, whatever the input.
+  boundcap / calcap / horizoncap   the bound / calibrated / horizon windows capped at the training length (512), so no head keeps more than a
                  sliding window of the training length.
 
 The cache size reported is measured: kept keys per head, averaged over heads, layers and queries in 2048-4096.
@@ -62,6 +65,8 @@ CUT = {"policy": None, "T": {}, "W": None, "layer": None, "kept": [], "prof": {}
 CAL_EPS = (0.1, 0.03, 0.01, 3e-3, 1e-3)
 BOUND_EPS = tuple(float(x) for x in os.environ.get("SWEEP_BOUND_EPS", "0.3,0.1,0.03,0.01,3e-3").split(","))
 BOUNDCAP_EPS = tuple(float(x) for x in os.environ.get("SWEEP_BOUNDCAP_EPS", "0.1,0.03,0.01").split(","))
+HORIZON_K = tuple(float(x) for x in os.environ.get("SWEEP_HORIZON_K", "1,1.5,2,3,4,5,7").split(","))
+HORIZONCAP_K = tuple(float(x) for x in os.environ.get("SWEEP_HORIZONCAP_K", "1,2,3,5").split(","))
 POLICIES = os.environ.get("SWEEP_POLICIES")    # e.g. "bound,boundcap,cal,calcap"; None = all (full context always)
 CAP = 512
 GRID = sorted({int(round(1.25 ** k)) for k in range(60)})
@@ -142,7 +147,7 @@ def keep_mask(X, key_dim, head_dim, log_w=None):
         keep = per_head((lag < W).expand(H, N, N))
     elif pol == "stream":
         keep = per_head(((lag < W - N_SINKS) | (i[None, :] < N_SINKS)).expand(H, N, N))
-    elif pol in ("thresh", "cal", "bound", "calcap", "boundcap"):
+    elif pol in ("thresh", "cal", "bound", "calcap", "boundcap", "horizon", "horizoncap"):
         T = CUT["T"][CUT["layer"]].to(X.device)                       # [H]
         keep = per_head(lag[None] < T[:, None, None])
     elif pol == "h2o":
@@ -282,6 +287,7 @@ def main():
         settings += [("cal", e) for e in CAL_EPS] + [("calcap", e) for e in (0.03, 0.01)]
         if isinstance(attn[0], MultiheadIsotropicDKA):
             settings += [("bound", e) for e in BOUND_EPS] + [("boundcap", e) for e in BOUNDCAP_EPS]
+            settings += [("horizon", k) for k in HORIZON_K] + [("horizoncap", k) for k in HORIZONCAP_K]
             for m in attn:
                 print(f"   bound T at eps=0.01: {bound_T(m, 0.01, N).tolist()}", flush=True)
         if POLICIES:
@@ -297,6 +303,8 @@ def main():
                 CUT["T"] = {m: (math.log(1 / val) / slopes(m)).ceil().clamp(min=1, max=N).long() for m in attn}
             if pol in ("bound", "boundcap"):
                 CUT["T"] = {m: bound_T(m, val, N) for m in attn}
+            if pol in ("horizon", "horizoncap"):                     # k horizons: lags < k / mu_h
+                CUT["T"] = {m: (val / slopes(m)).ceil().clamp(min=1, max=N).long() for m in attn}
             if pol in ("cal", "calcap"):
                 CUT["T"] = calibrated_T(val, N, len(cal_blocks))
             if pol.endswith("cap") if pol else False:

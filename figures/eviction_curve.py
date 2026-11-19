@@ -7,8 +7,9 @@ images/eviction/eviction_curve.pdf (and .png):
 Reads the eviction_*.txt / .log sweeps written by eval_eviction.py (rows "model policy [param] cache ppl ...") and
 plots perplexity on positions 2048-4096 against kept keys per head: lines for sliding windows (RoPE, ALiBi, RFA,
 DKA; DKA's also at the per-head policies' cache sizes), calibrated windows (eps sweep, fitted on validation blocks)
-for ALiBi and DKA, ALiBi's slope windows, DKA's bound windows and its calibrated and bound windows capped at the
-training length, and dotted horizontal lines at each model's full-context perplexity. No GPU needed.
+for ALiBi and DKA, ALiBi's slope windows, DKA's windows of k horizons (lags < k / mu_h, from the decay rates
+alone; also capped at the training length), the worst-case bound of Proposition 2 at eps = 0.01 as one point, and
+dotted horizontal lines at each model's full-context perplexity. No GPU needed.
 """
 import argparse
 import os
@@ -26,14 +27,16 @@ SOURCES = {
     "eviction_b1_matched.txt": {("DKA", "uniform")},                                # W at the per-head cache sizes
     "eviction_b1_val_part1.log": {("DKA", "cal"), ("RFA", "cal"), ("DKA", "calcap")},
     "eviction_b1_val2.txt": {("ALiBi", "cal")},
+    "eviction_horizon.txt": {("DKA", "horizon"), ("DKA", "horizoncap")},              # k horizons, lags < k / mu_h
 }
 NAMES = {"B1": "RoPE", "B2": "ALiBi", "ALiBi": "ALiBi", "RFA": "RFA", "DKA": "DKA"}
 COLORS = {"RoPE": "#E69F00", "ALiBi": "#0072B2", "RFA": "#CC79A7", "DKA": "#000000"}
-ROW = re.compile(r"^(\w+)\s+(?:(full)|(uniform|calcap|cal|boundcap|bound|thresh)\s+[\d.e-]+)\s+([\d.]+)\s+([\d.]+)\s")
+ROW = re.compile(r"^(\w+)\s+(?:(full)|(uniform|calcap|cal|boundcap|bound|thresh|horizoncap|horizon)\s+([\d.e-]+))"
+                 r"\s+([\d.]+)\s+([\d.]+)\s")
 
 
 def read_rows(directory):
-    """{(model, policy): [(cache, ppl), ...]} with model names mapped to the paper's."""
+    """{(model, policy): [(cache, ppl, param), ...]} with model names mapped to the paper's."""
     out = {}
     for fname, wanted in SOURCES.items():
         with open(os.path.join(directory, fname), encoding="utf-8") as f:
@@ -41,7 +44,8 @@ def read_rows(directory):
                 m = ROW.match(line)
                 policy = m and (m[2] or m[3])
                 if m and (m[1], policy) in wanted:
-                    out.setdefault((NAMES[m[1]], policy), []).append((float(m[4]), float(m[5])))
+                    param = float(m[4]) if m[4] else None
+                    out.setdefault((NAMES[m[1]], policy), []).append((float(m[5]), float(m[6]), param))
     return {k: sorted(set(v)) for k, v in out.items()}
 
 
@@ -52,24 +56,36 @@ def main():
     rows = read_rows(cli.dir)
 
     fig, ax = plt.subplots(figsize=(5.5, 3.6))
+    xy = lambda pts: tuple(zip(*[(c, p) for c, p, _ in pts]))
     for model in ("RoPE", "ALiBi", "RFA", "DKA"):
         c = COLORS[model]
-        x, y = zip(*rows[(model, "uniform")])
+        x, y = xy(rows[(model, "uniform")])
         ax.plot(x, y, "-o", color=c, ms=3.5, lw=1.4, label=f"{model}, sliding window")
         if (model, "full") in rows and rows[(model, "full")][0][1] < 26.0:     # RoPE's full context is off the axis
             y_full = rows[(model, "full")][0][1]
             ax.axhline(y_full, color=c, ls=":", lw=1.0)
             ax.text(3200, y_full + 0.05, f"{model}, full context", color=c, fontsize=6.5, ha="right", va="bottom")
     for model, marker in (("ALiBi", "^"), ("DKA", "s")):
-        x, y = zip(*rows[(model, "cal")])
+        x, y = xy(rows[(model, "cal")])
         ax.plot(x, y, marker, color=COLORS[model], mfc="white", ms=6, mew=1.3, ls="--", lw=0.8,
                 label=f"{model}, calibrated")
-    x, y = zip(*rows[("DKA", "bound")])
-    ax.plot(x, y, "D", color=COLORS["DKA"], ms=5.5, ls="none", label="DKA, bound")
-    x, y = zip(*rows[("ALiBi", "thresh")])
+    hz = [pt for pt in rows[("DKA", "horizon")] if pt[1] < 26.0]       # k horizons per head; k = 1 is off the axis
+    x, y = xy(hz)
+    ax.plot(x, y, "-D", color=COLORS["DKA"], ms=5, lw=1.0, label="DKA, $k$ horizons")
+    offsets = {1.5: (5, 2), 2: (5, 2), 3: (-4, -11), 5: (-2, 6)}
+    for cache, ppl, k in hz:
+        if k in offsets:
+            ax.annotate(f"$k$={k:g}", (cache, ppl), textcoords="offset points", xytext=offsets[k], fontsize=6)
+    bound = [pt for pt in rows[("DKA", "bound")] if abs(pt[2] - 0.01) < 1e-9]       # the worst-case bound, eps = 0.01
+    x, y = xy(bound)
+    ax.plot(x, y, "*", color=COLORS["DKA"], ms=9, ls="none", label=r"DKA, worst-case bound ($\varepsilon$=0.01)")
+    x, y = xy(rows[("ALiBi", "thresh")])
     ax.plot(x, y, "v", color=COLORS["ALiBi"], ms=5.5, ls="none", label="ALiBi, slope windows")
-    x, y = zip(*(rows[("DKA", "calcap")] + rows[("DKA", "boundcap")]))
-    ax.plot(x, y, "P", color=COLORS["DKA"], ms=6, ls="none", label="DKA, capped at 512")
+    cap = [pt for pt in rows[("DKA", "horizoncap")] if pt[1] < 26.0]
+    x, y = xy(cap)
+    ax.plot(x, y, "P", color=COLORS["DKA"], ms=6, ls="none", label="DKA, $k$ horizons capped at 512")
+    for cache, ppl, k in cap:
+        ax.annotate(f"{k:g}", (cache, ppl), textcoords="offset points", xytext=(-3, -10), fontsize=6)
 
     ax.set_xscale("log")
     ax.set_xlim(48, 3300)
@@ -87,7 +103,7 @@ def main():
     for ext in ("pdf", "png"):
         fig.savefig(os.path.join(out_dir, f"eviction_curve.{ext}"), dpi=200)
     print("wrote", os.path.join(out_dir, "eviction_curve.pdf"))
-    off = {f"{m} {pol}": [(round(k), v) for k, v in pts if v > 26.0 or k < 48] for (m, pol), pts in rows.items()}
+    off = {f"{m} {pol}": [(round(k), v) for k, v, _ in pts if v > 26.0 or k < 48] for (m, pol), pts in rows.items()}
     print("off-axis:", {m: v for m, v in off.items() if v})
 
 
