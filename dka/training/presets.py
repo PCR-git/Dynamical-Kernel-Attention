@@ -308,6 +308,9 @@ for _tag, _b in (("b1", 1.0), ("b05", 0.5)):
     # for every key) and the polar slope mu_h (E, not the Euclidean E^2: bias_slope_scale 0.5 of B5's 2 mu_h)
     PRESETS.setdefault(f"B10.{_tag}.r1e4.I.qkn", dict(_b5, baseline_output="innovation", baseline_null=True,
                                                       baseline_qk_norm=True, bias_slope_scale=0.5))
+    # the same with the Euclidean slope 2 mu_h (B5's): separates the normalization from the slope
+    PRESETS.setdefault(f"B10.{_tag}.r1e4.I.qkn.x2", dict(_b5, baseline_output="innovation", baseline_null=True,
+                                                         baseline_qk_norm=True))
     for _x, _s in (("x05", 0.5), ("x2", 2.0)):
         PRESETS.setdefault(f"B10.{_tag}.r1e4.{_x}", dict(_b5, use_softmax_one=True, bias_slope_scale=_s))
     # Spectral coupling in RoPE with DKA's innovation output (against B1.I, RoPE + innovation): B5.<b>.r1e4.nobias.I has the
