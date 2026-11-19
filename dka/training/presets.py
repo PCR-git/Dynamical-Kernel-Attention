@@ -63,6 +63,7 @@ BASE_ARGS = dict(
     use_kerple_log=False, use_xpos=False, use_softmax_one=False,
     baseline_output="estimate",       # "innovation" = W_o (sum_j w_j V_j - V_i), DKA's output form
     baseline_null=False,              # innovation only: null slot with value V_i and a learned logit per head
+    baseline_qk_norm=False,           # unit-normalized queries and keys, score g_h cos(q, k) (polar DKA's test)
     yarn_original_length=None,        # inference: e.g. --set yarn_original_length=512 applies YaRN to RoPE models
 )
 
@@ -303,6 +304,10 @@ for _tag, _b in (("b1", 1.0), ("b05", 0.5)):
     PRESETS.setdefault(f"B5.{_tag}.r1e4", _b5)
     PRESETS.setdefault(f"B10.{_tag}.r1e4", dict(_b5, use_softmax_one=True))
     PRESETS.setdefault(f"B10.{_tag}.r1e4.I", dict(_b5, baseline_output="innovation", baseline_null=True))  # B5 + null V_i
+    # Polar DKA's prediction in standard attention: B10.<b>.r1e4.I with QK normalization (score g_h cos(q, k), bounded
+    # for every key) and the polar slope mu_h (E, not the Euclidean E^2: bias_slope_scale 0.5 of B5's 2 mu_h)
+    PRESETS.setdefault(f"B10.{_tag}.r1e4.I.qkn", dict(_b5, baseline_output="innovation", baseline_null=True,
+                                                      baseline_qk_norm=True, bias_slope_scale=0.5))
     for _x, _s in (("x05", 0.5), ("x2", 2.0)):
         PRESETS.setdefault(f"B10.{_tag}.r1e4.{_x}", dict(_b5, use_softmax_one=True, bias_slope_scale=_s))
     # Spectral coupling in RoPE with DKA's innovation output (against B1.I, RoPE + innovation): B5.<b>.r1e4.nobias.I has the

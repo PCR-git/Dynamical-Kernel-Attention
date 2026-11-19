@@ -48,6 +48,7 @@ def attention_config_from_args(args, d_model, n_heads, width):
                            bias_slope_scale=getattr(args, "bias_slope_scale", 1.0),
                            output=getattr(args, "baseline_output", "estimate"),
                            learned_null=getattr(args, "baseline_null", False),
+                           qk_norm=getattr(args, "baseline_qk_norm", False),
                            kernel="fused" if getattr(args, "dka_kernel", "explicit") in ("flex", "triton")
                            else "explicit")
 

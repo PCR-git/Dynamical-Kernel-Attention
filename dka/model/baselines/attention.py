@@ -70,6 +70,9 @@ class MultiHeadAttentionLayer(nn.Module):
         if c.learned_null:
             self.null_logit = nn.Parameter(torch.zeros(1, c.n_heads, 1, 1))   # b_h: the null slot holds V_i
 
+        if c.qk_norm:                # g_h of the score g_h cos(q, k)
+            self.log_qk_gain = nn.Parameter(torch.full((1, c.n_heads, 1, 1), 0.5 * math.log(self.head_dim)))
+
     def forward(self, x, t_measure=None, causal=True, return_metadata=False):
         """
         Self-attention over regular positions. x: [B, L, d_model].
@@ -91,6 +94,10 @@ class MultiHeadAttentionLayer(nn.Module):
 
         # [B, H, L, D_head]
         Q, K, V = Q.transpose(1, 2), K.transpose(1, 2), V.transpose(1, 2)
+        if c.qk_norm:                # rotations preserve the norm; sqrt(head_dim) cancels the score's 1 / sqrt(d)
+            g = torch.exp(self.log_qk_gain) * math.sqrt(self.head_dim)
+            Q = g * Q / Q.pow(2).sum(-1, keepdim=True).add(1e-6).sqrt()
+            K = K / K.pow(2).sum(-1, keepdim=True).add(1e-6).sqrt()
         if c.kernel == "fused":
             context = self._fused(Q, K, V, causal).transpose(1, 2).reshape(B, L, c.width)
             return self.output_projection(context), {"attn_mat": None}

@@ -27,6 +27,9 @@ class AttentionConfig:
         learned_null:  innovation only: a null slot with value V_i and a learned logit b_h per head (init 0), so
                        the output is sum_j w_j (V_j - V_i) with sum_j w_j = 1 - w_null (DKA's null: the current
                        estimate, against softmax_plus_one's zero)
+        qk_norm:       unit-normalize queries and keys after the rotation; the score is g_h cos(q, k) with a learned
+                       gain per head (log-parameterized, init sqrt(head_dim)): the directional test of polar DKA,
+                       bounded for every key
         yarn_original_length: training length; if set, RoPE / SC-RoPE apply YaRN zero-shot beyond it (inference)
         rope_base:     base of the RoPE / SC-RoPE spectrum (and of the coupled decays and bias slopes)
         bias_slope_scale: multiplies the coupled bias slopes 2 mu_h (1 = DKA's prediction; tests whether it is best)
@@ -53,6 +56,7 @@ class AttentionConfig:
     bias_slope_scale: float = 1.0
     output: Literal["estimate", "innovation"] = "estimate"
     learned_null: bool = False
+    qk_norm: bool = False
     kernel: Literal["explicit", "fused"] = "explicit"
 
     def __post_init__(self):
