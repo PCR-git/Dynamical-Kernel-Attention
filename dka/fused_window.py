@@ -1,9 +1,13 @@
 """
 Fused DKA kernel with per-head windows (Triton): a separate copy of the lean DKA kernel of dka/fused.py,
 to which per-head key windows are added stage by stage (key j is kept for query i iff i - j < W_h; each
-program skips the key blocks entirely outside its window). Stage 0: an exact copy, with renamed entry points
+program skips the key blocks entirely outside its window). Stage 0: a copy, with renamed entry points
 (window_forward, window_backward, FusedLeanWindow, triton_window_update), so it never shares a name or a tuning
-cache with dka/fused.py. The text below describes the copied kernel.
+cache with dka/fused.py. Stage 2: window_forward takes per-head windows (window=, [H]): with regular positions each
+program starts at the key block holding its first query's window start, runs the blocks wholly inside every query's
+window unmasked and masks only the window's boundary blocks and the diagonal; without a window it is the copied
+kernel unchanged. The backward pass (window_backward, FusedLeanWindow) is not windowed yet. The text below describes
+the copied kernel.
 
 The one-pass update specified in dka/fused_reference.py.
 
@@ -27,12 +31,13 @@ from triton.runtime.errors import OutOfResources
 
 @triton.jit
 def _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base, v_base, kn_base, t_base,
-              skn, svn, N, mu, v_inf, s_inf, inv_nu, coef,
+              skn, svn, N, mu, v_inf, s_inf, inv_nu, coef, win,
               D2: tl.constexpr, DV: tl.constexpr, BLOCK_N: tl.constexpr, CAUSAL: tl.constexpr,
               MASK: tl.constexpr, ROBUST: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr = False,
-              APPROX: tl.constexpr = True, FLAT: tl.constexpr = False):
+              APPROX: tl.constexpr = True, FLAT: tl.constexpr = False, WMASK: tl.constexpr = False):
     """One key block: the pair logits and the update of the running maximum and sums. MASK: causal and column masks
-    (diagonal blocks, and every block if not causal)."""
+    (diagonal blocks, window-boundary blocks, and every block if not causal). WMASK (with MASK): also drop the pairs at
+    lag >= win, the head's window."""
     FACTOR: tl.constexpr = CAUSAL and APPROX and not MASK and not PLAIN       # E as an outer product
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, D2)
@@ -109,11 +114,20 @@ def _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
         keep = col_ok[None, :]
         if CAUSAL:
             keep = keep & (offs_m[:, None] >= offs_n[None, :])
+        if WMASK:                                    # the head's window: keep the pairs at lag < win
+            lag_w = t_q[:, None] - t_k[None, :]
+            if not CAUSAL:
+                lag_w = tl.abs(lag_w)
+            keep = keep & (lag_w < win)
         w = tl.where(keep, w, float("-inf"))
 
     m_new = tl.maximum(m_i, tl.max(w, 1))
-    alpha = tl.exp2(m_i - m_new)
-    p = tl.exp2(w - m_new[:, None])
+    if WMASK:            # a query may have no kept key yet (all masked so far): its maximum is still -inf, so take 0
+        m_ref = tl.where(m_new == float("-inf"), 0.0, m_new)     # as the reference (else exp2(-inf + inf) = NaN)
+    else:
+        m_ref = m_new
+    alpha = tl.exp2(m_i - m_ref)
+    p = tl.exp2(w - m_ref[:, None])
     l1 = l1 * alpha + tl.sum(p, 1)
     if FACTOR:
         l2 = l2 * alpha + a * tl.sum(p * bk[None, :], 1)      # sum_j p E = a_i sum_j p b_j
@@ -127,11 +141,15 @@ def _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
 
 
 @triton.jit
-def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, SINF, INVNU, COEF, O, LSE1, LSE2,
+def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, SINF, INVNU, COEF, WIN, O, LSE1, LSE2,
                     sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sob, soh, son, stb, H, N,
                     D2: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                     CAUSAL: tl.constexpr, ROBUST: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr,
-                    APPROX: tl.constexpr, FLAT: tl.constexpr):
+                    APPROX: tl.constexpr, FLAT: tl.constexpr, WINDOW: tl.constexpr, SKIP: tl.constexpr):
+    """WINDOW: per-head windows WIN [H] (int32): pair (i, j) kept iff lag < WIN[h]. SKIP (regular positions only,
+    t = 0..N-1, so lag = i - j): the key blocks wholly outside every query's window are skipped, the blocks wholly inside
+    run unmasked, and only the blocks on the window's boundary are masked; without SKIP (irregular positions) every
+    block is masked by lag."""
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -156,21 +174,53 @@ def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, SINF, INVNU, COEF, O, LSE1, 
     l2 = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, DV], dtype=tl.float32)
 
+    if WINDOW:
+        win_i = tl.load(WIN + h)                     # the head's window (int32), and as float32 for the lag mask
+        win = win_i.to(tl.float32)
+    else:
+        win_i = N
+        win = 0.0
+    m0 = pid_m * BLOCK_M
     if CAUSAL:
-        diag = pid_m * BLOCK_M                       # key blocks before the diagonal: every pair visible, no masks
-        for start_n in range(0, diag, BLOCK_N):
+        diag = m0                                    # key blocks before the diagonal
+        if WINDOW and SKIP:
+            # keys from m0 - win + 1 (the first query's window); the blocks starting at or after m0 + BLOCK_M - win
+            # are inside every query's window (unmasked), the ones before it are on the window's boundary (masked)
+            lo = tl.maximum(m0 - win_i + 1, 0)
+            lo = (lo // BLOCK_N) * BLOCK_N
+            inside = tl.maximum(m0 + BLOCK_M - win_i, 0)
+            inside = (inside + BLOCK_N - 1) // BLOCK_N * BLOCK_N
+            mid = tl.minimum(tl.maximum(inside, lo), diag)
+        elif WINDOW:                                 # irregular positions: every block before the diagonal masked
+            lo = 0
+            mid = diag
+        else:                                        # no window: every block before the diagonal unmasked
+            lo = 0
+            mid = 0
+        for start_n in range(lo, mid, BLOCK_N):
             acc, l1, l2, m_i = _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base,
-                                         v_base, kn_base, t_base, skn, svn, N, mu, v_inf, s_inf, inv_nu, coef,
-                                         D2, DV, BLOCK_N, CAUSAL, False, ROBUST, IEEE, PLAIN, APPROX, FLAT)
+                                         v_base, kn_base, t_base, skn, svn, N, mu, v_inf, s_inf, inv_nu, coef, win,
+                                         D2, DV, BLOCK_N, CAUSAL, True, ROBUST, IEEE, PLAIN, APPROX, FLAT, True)
+        for start_n in range(mid, diag, BLOCK_N):
+            acc, l1, l2, m_i = _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base,
+                                         v_base, kn_base, t_base, skn, svn, N, mu, v_inf, s_inf, inv_nu, coef, win,
+                                         D2, DV, BLOCK_N, CAUSAL, False, ROBUST, IEEE, PLAIN, APPROX, FLAT, False)
         for start_n in range(diag, tl.minimum(diag + BLOCK_M, N), BLOCK_N):
             acc, l1, l2, m_i = _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base,
-                                         v_base, kn_base, t_base, skn, svn, N, mu, v_inf, s_inf, inv_nu, coef,
-                                         D2, DV, BLOCK_N, CAUSAL, True, ROBUST, IEEE, PLAIN, APPROX, FLAT)
+                                         v_base, kn_base, t_base, skn, svn, N, mu, v_inf, s_inf, inv_nu, coef, win,
+                                         D2, DV, BLOCK_N, CAUSAL, True, ROBUST, IEEE, PLAIN, APPROX, FLAT, WINDOW)
     else:
-        for start_n in range(0, N, BLOCK_N):
+        if WINDOW and SKIP:                          # keys within win of some query of the block, on either side
+            lo = tl.maximum(m0 - win_i + 1, 0)
+            lo = (lo // BLOCK_N) * BLOCK_N
+            hi = tl.minimum(m0 + BLOCK_M - 1 + win_i, N)
+        else:
+            lo = 0
+            hi = N
+        for start_n in range(lo, hi, BLOCK_N):
             acc, l1, l2, m_i = _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base,
-                                         v_base, kn_base, t_base, skn, svn, N, mu, v_inf, s_inf, inv_nu, coef,
-                                         D2, DV, BLOCK_N, CAUSAL, True, ROBUST, IEEE, PLAIN, APPROX, FLAT)
+                                         v_base, kn_base, t_base, skn, svn, N, mu, v_inf, s_inf, inv_nu, coef, win,
+                                         D2, DV, BLOCK_N, CAUSAL, True, ROBUST, IEEE, PLAIN, APPROX, FLAT, WINDOW)
 
     acc = acc / l1[:, None]
     tl.store(O + b * sob + h * soh + offs_m[:, None] * son + offs_v[None, :], acc.to(O.dtype.element_ty),
@@ -218,14 +268,29 @@ def _tune(key, args, N, BH, meta):
     return best
 
 
+_WIN_DEVICE = {}            # (windows, device) -> the windows as an int32 device tensor, so repeated calls copy nothing
+
+
+def _windows_on(windows, device):
+    key = (windows, str(device))
+    if key not in _WIN_DEVICE:
+        _WIN_DEVICE[key] = torch.tensor(windows, dtype=torch.int32, device=device)
+    return _WIN_DEVICE[key]
+
+
 def window_forward(q, k, v, t, q_sq, k_sq, consts, robust, causal, config=None, plain=False, approx=True,
-                  flat=False):
+                   flat=False, window=None, regular=None):
     """
     (o1, lse1, lse2) of the fused forward pass. q, k: [B, H, N, 2D]; v: [B, H, N, Dv] (same dtype); t: [B|1, N];
     q_sq, k_sq: [B, H, N] float32; consts: (mu, v_inf, s_inf, inv_nu, coef), each [H] float32. o1 has v's dtype.
     config: (BLOCK_M, BLOCK_N, num_warps, num_stages), else tuned per shape on first use. flat=True: Sigma_n = eta^2
     at every lag (flat precision), with eta^2 passed as s_inf (v_inf unused). plain=True (benchmarking
     only): plain softmax attention with scale consts[4] in the same kernel, to separate DKA's cost from the kernel's.
+    window: per-head windows [H] (integers >= 1; pair kept iff lag < window[h], dka/fused_window_reference.py), or
+    None for the full update; a CPU tensor or a sequence (a CUDA tensor costs a device synchronization). regular:
+    whether t = 0..N-1 in every row; then the blocks outside every window are skipped, else every block is masked by
+    lag (correct, not faster). regular=None checks t on the device, which synchronizes: callers that know their
+    positions should pass it.
     """
     B, H, N, D2 = q.shape
     DV = v.shape[-1]
@@ -233,16 +298,28 @@ def window_forward(q, k, v, t, q_sq, k_sq, consts, robust, causal, config=None, 
     t = t.to(torch.float32).expand(B, N).contiguous()
     q_sq, k_sq = (x.to(torch.float32).contiguous() for x in (q_sq, k_sq))
     consts = [c.to(torch.float32).contiguous() for c in consts]
+    if window is not None:
+        windows = tuple(int(x) for x in (window.tolist() if torch.is_tensor(window) else window))
+        if len(windows) != H or min(windows) < 1:
+            raise ValueError(f"window must hold H = {H} integers >= 1, got {windows}")
+        win = _windows_on(windows, q.device)
+        if regular is None:
+            regular = bool(torch.equal(t, torch.arange(N, device=t.device, dtype=t.dtype).expand(B, N)))
+        skip = bool(regular)
+        win_key = (windows, skip)
+    else:
+        win, skip, win_key = torch.zeros(1, device=q.device, dtype=torch.int32), False, None
     o = torch.empty(B, H, N, DV, device=q.device, dtype=v.dtype)
     lse1 = torch.empty(B, H, N, device=q.device, dtype=torch.float32)
     lse2 = torch.empty_like(lse1)
-    args = (q, k, v, t, q_sq, k_sq, *consts, o, lse1, lse2,
+    args = (q, k, v, t, q_sq, k_sq, *consts, win, o, lse1, lse2,
             q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
             v.stride(0), v.stride(1), v.stride(2), o.stride(0), o.stride(1), o.stride(2), t.stride(0), H, N)
     meta = dict(D2=D2, DV=DV, CAUSAL=causal, ROBUST=robust, IEEE=q.dtype == torch.float32, PLAIN=plain,
-                APPROX=approx or flat, FLAT=flat)
+                APPROX=approx or flat, FLAT=flat, WINDOW=window is not None, SKIP=skip)
     if config is None:
-        key = (N, D2, DV, q.dtype, causal, robust, B * H, torch.cuda.get_device_name(q.device), plain, approx, flat)
+        key = (N, D2, DV, q.dtype, causal, robust, B * H, torch.cuda.get_device_name(q.device), plain, approx, flat,
+               win_key)
         config = _TUNED.get(key) or _tune(key, args, N, B * H, meta)
     _launch(config, args, N, B * H, meta)
     return o, lse1, lse2

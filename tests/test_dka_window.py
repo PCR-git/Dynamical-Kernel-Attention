@@ -159,6 +159,45 @@ def test_copy_equals_fused_gpu():
                     close(a.double() / b.abs().max(), b / b.abs().max(), 1e-5)
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Stage 2: the windowed forward pass (GPU)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def test_forward_windows_gpu():
+    """window_forward with per-head windows against window_reference: windows of 1 (only the token itself), short,
+    not dividing the block sizes, longer than a block, and full (>= N), mixed across heads; N = 500 (not a multiple of
+    any block); explicit block configurations (BLOCK_M 64 / 128, BLOCK_N 16 / 32 / 64) and the tuned one; regular
+    positions (block skipping) and positions perturbed off the integers (masking without skipping); causal and not;
+    float32 (1e-5 of the largest value) and bf16. Without a window it is the full update."""
+    if not gpu_available():
+        print("        (skipped: no GPU or Triton)")
+        return
+    from dka.fused_window import window_forward
+    N = 500
+    q, k, v, t, mu, kappa = lean_inputs(N=N)
+    H = mu.shape[0]
+    one, zero = torch.ones(H), torch.zeros(H)
+    consts = (mu.float().cuda(), zero.cuda(), one.cuda(), kappa.float().cuda(), one.cuda())
+    # not regular: offsets that are multiples of 1/1024, exact in float32, so the kernel's float32 lags equal the
+    # reference's and a pair at the window's edge is kept or dropped by both alike
+    t_shift = t + torch.randint(1, 256, (1, N), generator=torch.Generator().manual_seed(2)).to(F64) / 1024
+    windows = [None, [1, 7, 64], [300, 10 ** 6, 5], [513, 37, 128], [13, 13, 13]]
+    configs = [(64, 64, 4, 2), (64, 32, 4, 2), (128, 64, 4, 2), (128, 16, 4, 2), None]
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 3e-2)):
+        qd, kd, vd = (x.to(dtype).cuda() for x in (q, k, v))
+        q_sq, k_sq = qd.float().pow(2).sum(-1), kd.float().pow(2).sum(-1)
+        for tt in (t, t_shift):
+            for causal in (True, False):
+                for W in windows:
+                    Wt = torch.full((H,), 10 ** 6) if W is None else torch.tensor(W)
+                    ref = window_reference(q, k, v, tt, mu, kappa, Wt, causal)
+                    for cfg in configs if dtype == torch.float32 else [None]:
+                        out = window_forward(qd, kd, vd, tt.float().cuda(), q_sq, k_sq, consts, False, causal,
+                                             config=cfg, flat=True, window=None if W is None else Wt)
+                        for a, b in zip(out, ref):
+                            close(a.double().cpu() / b.abs().max(), b / b.abs().max(), tol)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):
