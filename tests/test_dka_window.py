@@ -348,6 +348,68 @@ def test_window_layer_gpu():
         compare(a, b, o_a, o_b, 2e-5, 1e-4)
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Stage 6: decoding (dka/decode.py)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def test_decode_attention_gpu():
+    """decode_attention on packed ring buffers against decode_reference (float64, from the whole history): windows
+    of 1, shorter and longer than a chunk (64), and longer than the history; query positions before, at and after the
+    rings wrap (n + 1 < W, = W, > W, several times W); one program per head and split over programs of 64 slots
+    (some splits empty for the short rings); float32 (1e-5 relative)."""
+    if not gpu_available():
+        print("        (skipped: no GPU or Triton)")
+        return
+    from dka.decode import LayerCache, decode_attention, decode_reference
+    B, H, D2 = 2, 4, 32
+    windows = [1, 37, 130, 10 ** 6]
+    mu = torch.tensor([0.5, 0.1, 0.02, 0.003], dtype=F64)
+    kappa = torch.tensor([0.05, 0.2, 0.1, 0.02], dtype=F64)
+    g = torch.Generator().manual_seed(4)
+    hist = 400
+    K, V = (0.4 * torch.randn(B, H, hist, D2, generator=g, dtype=F64) for _ in range(2))
+    q_all = 0.4 * torch.randn(B, H, hist, D2, generator=g, dtype=F64)
+    for n in (0, 5, 36, 37, 64, 129, 130, 131, 399):
+        cache = LayerCache(windows, hist, B, D2, D2, torch.float32, "cuda")
+        cache.fill(K[:, :, :n + 1].float().cuda(), V[:, :, :n + 1].float().cuda())
+        ref = decode_reference(q_all[:, :, n], K[:, :, :n + 1], V[:, :, :n + 1], torch.tensor(windows), mu, kappa)
+        for per in (1024, 64):                   # one program per head; split over programs of 64 slots
+            out = decode_attention(q_all[:, :, n].float().cuda(), cache.k, cache.v, cache.offsets, cache.windows, n,
+                                   mu.float().cuda(), kappa.float().cuda(), cache.ring_max, per=per)
+            for a, b in zip(out, ref):
+                close(a.double().cpu() / b.abs().max(), b / b.abs().max(), 1e-5)
+
+
+def test_decoder_matches_forward_gpu():
+    """A small lean DKA language model (kernel="triton_window", windows of 1 horizon capped at 48, so the slow heads'
+    rings wrap) decoded token by token equals its windowed forward pass: the prefill logits on the prompt and each
+    step's logits for the next 150 positions (float32, 1e-4 of the largest logit). Also with no cap (rings of
+    max_len)."""
+    if not gpu_available():
+        print("        (skipped: no GPU or Triton)")
+        return
+    from dka.decode import Decoder
+    from dka.training.presets import make_args, build_language_model
+    N, P = 200, 50
+    ids = torch.randint(0, 100, (2, N), generator=torch.Generator().manual_seed(5)).cuda()
+    for cap in (48, None):
+        args = make_args("D3.b1.r1e4.lean", d_e=64, d_k_total=64, d_v_total=64, n_heads=4, num_blocks=2, seq_len=64,
+                         vocab_size=100, device="cuda", dka_kernel="triton_window", dka_window_horizons=1.0,
+                         dka_window_cap=cap)
+        torch.manual_seed(0)
+        lm = build_language_model(args).cuda().eval()
+        with torch.no_grad():
+            full, _ = lm(ids)
+        scale = full.abs().max()
+        dec = Decoder(lm, B=2, max_len=N)
+        if cap is not None:
+            rings = dec.caches[0].ring
+            assert min(rings) < cap and max(rings) == cap and len(set(rings)) > 1, rings
+        close(dec.prefill(ids[:, :P]).double() / scale, full[:, :P].double() / scale, 1e-4)
+        for n in range(P, N):
+            close(dec.step(ids[:, n]).double() / scale, full[:, n].double() / scale, 1e-4)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

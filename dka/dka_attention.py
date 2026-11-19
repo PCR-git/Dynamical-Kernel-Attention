@@ -221,6 +221,21 @@ class MultiheadIsotropicDKA(nn.Module):
         B, N, _ = Z.shape
         return W(Z).view(B, N, 2, self.config.n_heads, self.config.head_dim).permute(0, 1, 3, 4, 2)
 
+    def _frame(self, p, Z_q, Z_k, Z_v, t):
+        """Project and rotate into the stationary frame (Phi^-): (cos, sin, Q, K, V, V_rot), shared by forward and
+        the decoding step (dka/decode.py). t: [B|1, N] positions in p's dtype."""
+        c = self.config
+        cos, sin = rotation_angles(p["omega"], t)
+        Q = rotate(self._project_in(self.W_q, Z_q), cos, -sin)
+        K = rotate(self._project_in(self.W_k, Z_k), cos, -sin)
+        if self.log_qk_scale is not None:            # rotations preserve the norm
+            s = torch.exp(self.log_qk_scale)[:, None, None]
+            Q = s * Q / Q.pow(2).sum(dim=(-1, -2), keepdim=True).add(c.epsilon).sqrt()
+            K = s * K / K.pow(2).sum(dim=(-1, -2), keepdim=True).add(c.epsilon).sqrt()
+        V = self._project_in(self.W_v, Z_v)          # current estimate, in its own frame
+        V_rot = rotate(V, cos, -sin) if c.rotate_values else V
+        return cos, sin, Q, K, V, V_rot
+
     def _windows(self, p, N):
         """kernel="triton_window": per-head windows (a tuple of H ints), ceil(window_horizons / mu_h) capped at
         window_cap (dka/fused_window_reference.py, horizon_windows). With a fixed decay (a buffer) they are
@@ -259,16 +274,7 @@ class MultiheadIsotropicDKA(nn.Module):
         else:
             t = t_measure.to(p["mu"].dtype)
 
-        # --- Project and rotate into the stationary frame (Phi^-) ---
-        cos, sin = rotation_angles(p["omega"], t)
-        Q = rotate(self._project_in(self.W_q, Z_q), cos, -sin)
-        K = rotate(self._project_in(self.W_k, Z_k), cos, -sin)
-        if self.log_qk_scale is not None:            # rotations preserve the norm
-            s = torch.exp(self.log_qk_scale)[:, None, None]
-            Q = s * Q / Q.pow(2).sum(dim=(-1, -2), keepdim=True).add(c.epsilon).sqrt()
-            K = s * K / K.pow(2).sum(dim=(-1, -2), keepdim=True).add(c.epsilon).sqrt()
-        V = self._project_in(self.W_v, Z_v)          # current estimate, in its own frame
-        V_rot = rotate(V, cos, -sin) if c.rotate_values else V
+        cos, sin, Q, K, V, V_rot = self._frame(p, Z_q, Z_k, Z_v, t)
 
         # --- Key gain: log g_j = cap * sigmoid(u_h . K_j + b_h), from the unrotated key (content, not position) ---
         log_gain = None
