@@ -270,6 +270,84 @@ def test_backward_windows_gpu():
         close(x.grad.double().cpu() / b.abs().max(), b / b.abs().max(), 2e-5)
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Stage 5: the layer (kernel="triton_window")
+# ---------------------------------------------------------------------------------------------------------------------
+
+def test_window_layer_gpu():
+    """The layer with kernel="triton_window" (lean: flat precision, exponential weight), float32: (1) windows longer
+    than the context give the explicit layer's output and gradients; (2) its windows are ceil(window_horizons / mu_h)
+    capped at window_cap; (3) with those windows it equals the same layer with the kernel call replaced by
+    window_reference (float64), outputs and every parameter gradient, causal with regular positions (block skipping)
+    and with irregular positions (masking), and non-causal."""
+    if not gpu_available():
+        print("        (skipped: no GPU or Triton)")
+        return
+    import math
+    import dka.fused_window as fw
+    lean = dict(d_model=48, n_heads=3, head_dim=16, flat_precision=True, robust_weight=False, temperature=True)
+    N = 300
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(2, N, 48, generator=g).cuda()
+    t_irr = torch.cumsum(0.5 + torch.rand(2, N, generator=g), 1).cuda()
+
+    def pair(**kw):
+        torch.manual_seed(0)
+        ref = MultiheadIsotropicDKA(DKAConfig(**lean)).cuda()
+        win = MultiheadIsotropicDKA(DKAConfig(**lean, kernel="triton_window", **kw)).cuda()
+        win.load_state_dict(ref.state_dict())
+        with torch.no_grad():
+            for m in (ref, win):
+                m.sigma_raw.add_(1.0)
+                m.log_tau.copy_(torch.tensor([0.3, -0.2, 0.5]))
+        return ref, win
+
+    def grads(m):
+        return {n: q.grad.double().clone() for n, q in m.named_parameters() if q.grad is not None}
+
+    def compare(m_a, m_b, o_a, o_b, tol_o, tol_g):
+        close(o_b.double(), o_a.double(), tol_o)
+        o_a.square().mean().backward()
+        o_b.square().mean().backward()
+        ga, gb = grads(m_a), grads(m_b)
+        assert ga.keys() == gb.keys()
+        for n in ga:
+            sc = ga[n].abs().max().clamp_min(1e-12)
+            close(gb[n] / sc, ga[n] / sc, tol_g)
+
+    # (1) full windows: the explicit layer
+    ref, win = pair(window_horizons=1e6)
+    for t_m, causal in ((None, True), (t_irr, True), (t_irr, False)):
+        ref.zero_grad(); win.zero_grad()
+        compare(ref, win, ref(x, t_measure=t_m, causal=causal)[0], win(x, t_measure=t_m, causal=causal)[0], 2e-5, 1e-4)
+
+    # (2) the windows
+    _, win = pair(window_horizons=0.2, window_cap=100)
+    mu = win.sde_params()["mu"].detach().double().cpu()
+    W = win._windows(win.sde_params(), N)
+    # horizons 9283 / 431 / 20 at this init: windows 100 (capped) / 87 / 4
+    assert W == tuple(min(100, max(1, math.ceil(0.2 / m))) for m in mu.tolist()), (W, mu)
+    assert len(set(W)) == 3 and min(W) < 100, W         # three different windows, two below the cap
+
+    # (3) against the layer through window_reference
+    def ref_call(q, k, v, t, mu, kappa, causal, window=None, regular=None):
+        Wt = torch.tensor(window)
+        out = window_reference(q.double().cpu(), k.double().cpu(), v.double().cpu(), t.double().cpu(),
+                               mu.double().cpu(), kappa.double().cpu(), Wt, causal)
+        return tuple(o.to(q.device, torch.float32) for o in out)
+
+    real = fw._window_call
+    for t_m, causal in ((None, True), (t_irr, True), (t_irr, False)):
+        (_, a), (_, b) = pair(window_horizons=0.2, window_cap=100), pair(window_horizons=0.2, window_cap=100)
+        fw._window_call = ref_call
+        try:
+            o_a = a(x, t_measure=t_m, causal=causal)[0]
+        finally:
+            fw._window_call = real
+        o_b = b(x, t_measure=t_m, causal=causal)[0]
+        compare(a, b, o_a, o_b, 2e-5, 1e-4)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

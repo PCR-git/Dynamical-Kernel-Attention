@@ -169,6 +169,7 @@ class MultiheadIsotropicDKA(nn.Module):
 
         # --- Evaluation memory: process the queries in blocks of this size (None = all at once) ---
         self.query_chunk = None
+        self._window_cache = {}      # kernel="triton_window": N -> per-head windows (fixed decay only)
 
         # --- QK normalization: |Q_i| = |K_j| = s_h ---
         self.log_qk_scale = (nn.Parameter(torch.full((H,), 0.5 * math.log(c.init_qk_scale_sq * D)))
@@ -219,6 +220,20 @@ class MultiheadIsotropicDKA(nn.Module):
     def _project_in(self, W, Z):
         B, N, _ = Z.shape
         return W(Z).view(B, N, 2, self.config.n_heads, self.config.head_dim).permute(0, 1, 3, 4, 2)
+
+    def _windows(self, p, N):
+        """kernel="triton_window": per-head windows (a tuple of H ints), ceil(window_horizons / mu_h) capped at
+        window_cap (dka/fused_window_reference.py, horizon_windows). With a fixed decay (a buffer) they are
+        computed once per length; a learned decay is read back every call (a device synchronization)."""
+        from .fused_window_reference import horizon_windows
+        c = self.config
+        top = 2 ** 30               # not N: with irregular positions a lag (in time units) can exceed N
+        if self.decay_beta is not None:
+            return tuple(horizon_windows(p["mu"], c.window_horizons, top, cap=c.window_cap).tolist())
+        if N not in self._window_cache:
+            self._window_cache[N] = tuple(horizon_windows(p["mu"], c.window_horizons, top,
+                                                          cap=c.window_cap).tolist())
+        return self._window_cache[N]
 
     def forward(self, Z_q, Z_k=None, Z_v=None, t_measure=None, causal=True, return_metadata=False, key_share=None):
         """
@@ -274,6 +289,10 @@ class MultiheadIsotropicDKA(nn.Module):
             if c.kernel == "triton":
                 from .fused import triton_update                    # imports Triton only when used
                 update = triton_update
+            elif c.kernel == "triton_window":
+                from functools import partial
+                from .fused_window import triton_window_update
+                update = partial(triton_window_update, window=self._windows(p, N), regular=t_measure is None)
             else:
                 update = {"flex": flex_update, "blocked": blocked_update}.get(c.kernel, two_pass_update)
             dV, step = update(p, t, Q, K, V, V_rot, cos, sin, c, tau, causal)

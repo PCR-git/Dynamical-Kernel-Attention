@@ -309,8 +309,14 @@ class DKAConfig:
     # "two_pass" writes it as two softmax passes (dka/flex.py), the form a fused kernel computes; "flex" computes
     # those passes with FlexAttention (GPU; memory linear in the length; no per-pair diagnostics); "blocked" is the
     # fused kernel's reference (dka/fused_reference.py: one pass, tile by tile, hand-written backward; slow);
-    # "triton" is the fused kernel (dka/fused.py; so far the lean variant: flat precision and the exponential weight)
-    kernel: Literal["explicit", "two_pass", "flex", "blocked", "triton"] = "explicit"
+    # "triton" is the fused kernel (dka/fused.py; so far the lean variant: flat precision and the exponential weight);
+    # "triton_window" is its per-head windowed copy (dka/fused_window.py): head h keeps the lags below its window
+    kernel: Literal["explicit", "two_pass", "flex", "blocked", "triton", "triton_window"] = "explicit"
+    # kernel="triton_window": each head keeps the lags below ceil(window_horizons / mu_h), window_horizons of its
+    # horizons (a dropped key weighs at most e^{-window_horizons} times an agreeing key at lag 0, for any input),
+    # capped at window_cap keys (e.g. the training length; None: no cap)
+    window_horizons: float = 5.0
+    window_cap: Optional[int] = None
 
     # --- Numerics ---
     epsilon: float = 1e-5
@@ -326,15 +332,21 @@ class DKAConfig:
             raise ValueError(f"inflation must be in [0, 1), got {self.inflation}")
         if self.residual == "polar" and (self.inflation is not None or self.weight != "robust"):
             raise ValueError("residual='polar' needs h = E^2 (no inflation) and weight='robust'")
-        if self.kernel == "triton" and (not self.flat_precision or self.robust_weight):
-            raise ValueError("kernel='triton' supports the lean variant so far: flat_precision=True, robust_weight=False")
+        if self.kernel in ("triton", "triton_window") and (not self.flat_precision or self.robust_weight):
+            raise ValueError(f"kernel={self.kernel!r} supports the lean variant so far: flat_precision=True, "
+                             "robust_weight=False")
+        if self.kernel == "triton_window" and (not self.window_horizons > 0 or (self.window_cap is not None
+                                                                              and self.window_cap < 1)):
+            raise ValueError(f"window_horizons must be positive and window_cap >= 1, got {self.window_horizons}, "
+                             f"{self.window_cap}")
         if (self.kernel in ("flex", "blocked") and not self.flat_precision
                 and (self.zero_decay or self.zero_decay_frac > 0)):
             raise ValueError(f"kernel={self.kernel!r} needs mu > 0 in every head (it uses Sigma_n = v_inf (1 - E^2) "
                              "+ eta^2)")
         if self.kernel != "explicit" and (self.weight != "robust" or self.residual != "euclidean"
                                           or self.inflation is not None or self.saturation is not None
-                                          or (self.flat_precision and self.kernel not in ("blocked", "triton"))
+                                          or (self.flat_precision
+                                              and self.kernel not in ("blocked", "triton", "triton_window"))
                                           or self.test_scale != "sigma_n"
                                           or self.key_evidence or self.plain_values):
             raise ValueError(f"kernel={self.kernel!r} supports the Student-t or exponential weight with the Euclidean "
@@ -426,6 +438,8 @@ class DKAConfig:
             learn_decay_param=getattr(args, "dka_learn_decay_param", "softplus"),
             learn_decay_init=getattr(args, "dka_learn_decay_init", None),
             kernel=getattr(args, "dka_kernel", "explicit"),
+            window_horizons=getattr(args, "dka_window_horizons", 5.0),
+            window_cap=getattr(args, "dka_window_cap", None),
             epsilon=args.epsilon,
         )
 

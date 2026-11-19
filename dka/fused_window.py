@@ -779,12 +779,13 @@ def _window_call(q, k, v, t, mu, kappa, causal, window=None, regular=None):
     return FusedLeanWindow.apply(q, k, v, t, mu, kappa, causal, window, regular)
 
 
-def triton_window_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
+def triton_window_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True, window=None, regular=None):
     """
     The layer's dV (and step) through the fused kernel, lean variant (flat precision, exponential weight): the logit
     -log eta^2 + log E - tau R^2 / (nu eta^2), i.e. kappa = tau / (nu eta^2) in the kernel and -log eta^2 added to both
     log-sum-exps before the null slot is combined. flex_update's interface; q, k, v enter the kernel in the autocast
-    dtype (bf16 under autocast), everything else is float32.
+    dtype (bf16 under autocast), everything else is float32. window: per-head windows (a tuple of H ints; None: full
+    context), regular: whether t = 0..N-1 (window_forward).
     """
     from .flex import combine
     B, N, H, D, _ = Q.shape
@@ -797,7 +798,7 @@ def triton_window_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=Tru
     q, k, v = flat(Q), flat(K), flat(V_rot)
     eta, nu = p["eta_sq"].to(f32), p["nu"].to(f32)
     kappa = (tau.to(f32) if tau is not None else torch.ones_like(nu)) / (nu * eta)
-    o1, lse1, lse2 = _window_call(q, k, v, t.to(torch.float32), p["mu"].to(f32), kappa, causal)
+    o1, lse1, lse2 = _window_call(q, k, v, t.to(torch.float32), p["mu"].to(f32), kappa, causal, window, regular)
     shift = -torch.log(eta)                                                          # [H]
     o1 = o1.to(f32).transpose(1, 2).reshape(B, N, H, D, 2)
     lse1, lse2 = lse1.transpose(1, 2) + shift, lse2.transpose(1, 2) + shift          # [B, N, H]
