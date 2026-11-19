@@ -1,0 +1,173 @@
+"""
+Checks of the per-head windowed DKA kernel (dka/fused_window.py) and its reference and window policy
+(dka/fused_window_reference.py). GPU tests are skipped without a GPU.
+
+    python tests/test_dka_window.py
+"""
+
+import os
+import sys
+
+import torch
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [REPO, os.path.join(REPO, "evals")]
+
+from dka import DKAConfig, MultiheadIsotropicDKA
+from dka.fused_reference import blocked_forward
+from dka.fused_window_reference import window_reference, window_sizes
+
+F64 = torch.float64
+
+
+def close(a, b, tol):
+    a, b = (x if torch.is_tensor(x) else torch.tensor(x, dtype=F64) for x in (a, b))
+    err = (a - b).abs().max().item()
+    assert err <= tol, f"max abs error {err:.3e} > {tol:.1e}"
+
+
+def gpu_available():
+    try:
+        import triton  # noqa: F401
+        return torch.cuda.device_count() > 0
+    except Exception:
+        return False
+
+
+def lean_inputs(B=2, H=3, N=150, D2=32, seed=0, irregular=False):
+    g = torch.Generator().manual_seed(seed)
+    q, k, v = (0.4 * torch.randn(B, H, N, D2, generator=g, dtype=F64) for _ in range(3))
+    t = (torch.cumsum(0.4 + torch.rand(B, N, generator=g, dtype=F64), 1) if irregular
+         else torch.arange(N, dtype=F64)[None])
+    mu, kappa = torch.tensor([0.1, 0.4, 0.7], dtype=F64)[:H], torch.tensor([0.05, 0.2, 0.1], dtype=F64)[:H]
+    return q, k, v, t, mu, kappa
+
+
+def lean_consts(mu, kappa):
+    """dka/fused_reference.py's constants for the lean update (Sigma_n = 1, exponential weight, coef = 1), shaped
+    [1, H, 1, 1] as blocked_forward expects them."""
+    H = mu.shape[0]
+    consts = mu, torch.zeros(H, dtype=F64), torch.ones(H, dtype=F64), kappa, torch.ones(H, dtype=F64)
+    return tuple(c.view(1, -1, 1, 1) for c in consts)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Stage 1: the reference and the window policy (CPU)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def test_reference_full_window():
+    """With every window at least the largest lag, the windowed reference equals the full lean update of
+    dka/fused_reference.py (blocked_forward), causal and not, regular and irregular positions."""
+    for irregular in (False, True):
+        q, k, v, t, mu, kappa = lean_inputs(irregular=irregular)
+        W = torch.full((3,), 10 ** 6, dtype=torch.long)
+        for causal in (True, False):
+            ref = blocked_forward(q, k, v, t, lean_consts(mu, kappa), False, causal, 32, 32)
+            out = window_reference(q, k, v, t, mu, kappa, W, causal)
+            for a, b in zip(out, ref):
+                close(a, b, 1e-10)
+
+
+def test_reference_window_is_truncation():
+    """With regular positions, a query's windowed output equals the full update on the sequence cut to the last W_h
+    tokens before it (keys at lag >= W_h removed), for every head and several windows, including W_h = 1 (only the
+    token itself) and windows that do not divide the length."""
+    q, k, v, t, mu, kappa = lean_inputs(N=97)
+    for W in ([1, 7, 30], [64, 13, 97], [5, 5, 5]):
+        Wt = torch.tensor(W)
+        out = window_reference(q, k, v, t, mu, kappa, Wt, causal=True)
+        for h, w in enumerate(W):
+            for i in (0, w - 1, 50, 96):
+                if i >= 97:
+                    continue
+                j0 = max(0, i - w + 1)
+                sl = slice(j0, i + 1)
+                full = window_reference(q[:, h:h + 1, sl], k[:, h:h + 1, sl], v[:, h:h + 1, sl], t[:, sl] - t[:, j0:j0 + 1],
+                                        mu[h:h + 1], kappa[h:h + 1], torch.tensor([10 ** 6]), causal=True)
+                for a, b in zip(out, full):
+                    close(a[:, h, i], b[:, 0, -1], 1e-10)
+
+
+def test_reference_gradients():
+    """The reference is differentiable in q, k, v, mu and kappa (finite, nonzero gradients), and keys outside every
+    window get no gradient."""
+    q, k, v, t, mu, kappa = lean_inputs(N=40)
+    ins = [x.clone().requires_grad_() for x in (q, k, v, mu, kappa)]
+    W = torch.tensor([4, 9, 40])
+    o1, lse1, lse2 = window_reference(ins[0], ins[1], ins[2], t, ins[3], ins[4], W, causal=True)
+    (o1.square().sum() + lse1.sum() + lse2.sum()).backward()
+    for x in ins:
+        assert torch.isfinite(x.grad).all() and x.grad.abs().sum() > 0
+    # head 0 has W = 4: the last query's output does not depend on key 0
+    ins2 = [x.clone().requires_grad_() for x in (q, k, v)]
+    o1, _, _ = window_reference(ins2[0], ins2[1], ins2[2], t, mu, kappa, W, causal=True)
+    o1[:, 0, -1].sum().backward()
+    assert ins2[1].grad[:, 0, :36].abs().max() == 0 and ins2[2].grad[:, 0, :36].abs().max() == 0
+
+
+def test_window_sizes_match_bound():
+    """window_sizes equals evals/eval_eviction.py's bound_T for the same layer, eps and length; the cap clamps it;
+    windows grow as eps falls and are at least 1."""
+    from eval_eviction import bound_T
+    torch.manual_seed(0)
+    layer = MultiheadIsotropicDKA(DKAConfig(d_model=64, n_heads=8, head_dim=16, frequency_init="spectral", damping=1.0))
+    with torch.no_grad():
+        layer.log_c.copy_(torch.linspace(-5, -1, 8))
+    p = layer.sde_params()
+    for N in (512, 4096):
+        for eps in (0.1, 0.01, 0.001):
+            close(window_sizes(p, eps, N).double(), bound_T(layer, eps, N).double(), 0)
+        W = window_sizes(p, 0.01, N)
+        close(window_sizes(p, 0.01, N, cap=512).double(), W.clamp(max=512).double(), 0)
+        assert (W >= 1).all() and (window_sizes(p, 0.001, N) >= W).all()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Stage 0: the copy equals dka/fused.py (GPU)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def test_copy_equals_fused_gpu():
+    """FusedLeanWindow (dka/fused_window.py, stage 0) equals FusedLean (dka/fused.py): outputs and the gradients of
+    q, k, v, mu and kappa through o1, lse1 and lse2, float32 and bf16, causal and not, irregular positions, a length
+    that is not a multiple of the block size. Both are also checked against the full reference."""
+    if not gpu_available():
+        print("        (skipped: no GPU or Triton)")
+        return
+    from dka.fused import FusedLean
+    from dka.fused_window import FusedLeanWindow
+    q, k, v, t, mu, kappa = lean_inputs(N=150, irregular=True)
+    g = torch.Generator().manual_seed(1)
+    wts = [torch.randn(2, 3, 150, 32, generator=g), torch.randn(2, 3, 150, generator=g), torch.randn(2, 3, 150, generator=g)]
+    W = torch.full((3,), 10 ** 6, dtype=torch.long)
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 3e-2)):
+        for causal in (True, False):
+            grads, outs = [], []
+            for Fn in (FusedLean, FusedLeanWindow):
+                ins = [x.to(dtype).cuda().clone().requires_grad_() for x in (q, k, v)]
+                ins += [x.float().cuda().clone().requires_grad_() for x in (mu, kappa)]
+                out = Fn.apply(*ins[:3], t.float().cuda(), ins[3], ins[4], causal)
+                sum((o.float() * w.cuda()).sum() for o, w in zip(out, wts)).backward()
+                outs.append([o.float().cpu() for o in out])
+                grads.append([x.grad.float().cpu() for x in ins])
+            for a, b in zip(*outs):
+                close(a / b.abs().max(), b / b.abs().max(), tol)
+            for a, b in zip(*grads):
+                close(a / b.abs().max(), b / b.abs().max(), tol)
+            if dtype == torch.float32:                                      # and both against the reference
+                ref = window_reference(q, k, v, t, mu, kappa, W, causal)
+                for a, b in zip(outs[1], ref):
+                    close(a.double() / b.abs().max(), b / b.abs().max(), 1e-5)
+
+
+if __name__ == "__main__":
+    failed = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print(f"[pass]  {name}")
+            except Exception as e:
+                failed += 1
+                print(f"[FAIL]  {name}: {type(e).__name__}: {e}")
+    print(f"\n{failed} failing test(s)")
+    sys.exit(1 if failed else 0)
