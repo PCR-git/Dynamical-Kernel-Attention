@@ -338,13 +338,16 @@ def window_forward(q, k, v, t, q_sq, k_sq, consts, robust, causal, config=None, 
 # ---------------------------------------------------------------------------------------------------------------------
 
 @triton.jit
-def _lean_bwd_core(q, k, v, do, q_sq, k_sq, t_q, t_k, lse1, r12, dlse1, dlse2, dd, offs_m, offs_n, N, mu2, kappa,
-                   CAUSAL: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr = False):
+def _lean_bwd_core(q, k, v, do, q_sq, k_sq, t_q, t_k, lse1, r12, dlse1, dlse2, dd, offs_m, offs_n, N, mu2, kappa, win,
+                   CAUSAL: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr = False,
+                   WMASK: tl.constexpr = False):
     """
     One tile of the lean backward pass: recomputes the pair terms and returns p (the softmax weights), g_w, g_r2,
     g_s, E, R^2, s and the lag. The weights of the second log-sum-exp are Q = P E r with r = e^{lse1 - lse2} per row,
     so G_w = P (dO . v - D + dlse1 + dlse2 r E) needs one exponential per pair. MASK: causal and bounds masks
-    (diagonal tiles and partial blocks); elsewhere every pair of the tile is visible.
+    (diagonal tiles, window-boundary tiles and partial blocks); elsewhere every pair of the tile is visible. WMASK
+    (with MASK): also drop the pairs at lag >= win. The weights come from the forward pass's lse1, finite for every
+    row (each query keeps itself), so a tile whose pairs are all dropped gives p = 0 and no NaN.
     """
     if IEEE:
         s = tl.dot(q, tl.trans(k), input_precision="ieee")
@@ -371,6 +374,8 @@ def _lean_bwd_core(q, k, v, do, q_sq, k_sq, t_q, t_k, lse1, r12, dlse1, dlse2, d
         keep = (offs_n[None, :] < N) & (offs_m[:, None] < N)
         if CAUSAL:
             keep = keep & (offs_m[:, None] >= offs_n[None, :])
+        if WMASK:                                    # the head's window (lag clamped at 0 above if causal)
+            keep = keep & (lag < win)
         w = tl.where(keep, w, float("-inf"))
     p = tl.exp2(w - lse1[:, None])
     if PLAIN:
@@ -386,9 +391,10 @@ def _lean_bwd_core(q, k, v, do, q_sq, k_sq, t_q, t_k, lse1, r12, dlse1, dlse2, d
 
 @triton.jit
 def _lean_bwd_dkdv_block(dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD,
-                         q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa,
+                         q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, win,
                          D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr, CAUSAL: tl.constexpr,
-                         MASK: tl.constexpr, IEEE: tl.constexpr, NEED_MU: tl.constexpr, PLAIN: tl.constexpr):
+                         MASK: tl.constexpr, IEEE: tl.constexpr, NEED_MU: tl.constexpr, PLAIN: tl.constexpr,
+                         WMASK: tl.constexpr = False):
     offs_m = start_m + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, D2)
     offs_v = tl.arange(0, DVD)
@@ -404,7 +410,8 @@ def _lean_bwd_dkdv_block(dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, L
     dd = tl.load(DD + n_base + offs_m, mask=row_ok, other=0.0)
     r12 = tl.exp2(lse1 - lse2)
     p, g_w, g_r2, g_s, e, r2, s, lag = _lean_bwd_core(q, k, v, do, q_sq, k_sq, t_q, t_k, lse1, r12, dlse1, dlse2, dd,
-                                                      offs_m, offs_n, N, mu2, kappa, CAUSAL, MASK, IEEE, PLAIN)
+                                                      offs_m, offs_n, N, mu2, kappa, win, CAUSAL, MASK, IEEE, PLAIN,
+                                                      WMASK)
     if IEEE:
         dv += tl.dot(tl.trans(p), do, input_precision="ieee")
         dk += tl.dot(tl.trans(g_s), q, input_precision="ieee")
@@ -421,11 +428,15 @@ def _lean_bwd_dkdv_block(dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, L
 
 
 @triton.jit
-def _lean_bwd_dkdv(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, KAPPA,
+def _lean_bwd_dkdv(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, KAPPA, WIN,
                    DK, DV, DKSQ, PMU, PKAPPA,
                    sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdb, sdh, sdn, stb, H, N, NKB,
                    D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                   CAUSAL: tl.constexpr, IEEE: tl.constexpr, NEED_MU: tl.constexpr, PLAIN: tl.constexpr = False):
+                   CAUSAL: tl.constexpr, IEEE: tl.constexpr, NEED_MU: tl.constexpr, PLAIN: tl.constexpr = False,
+                   WINDOW: tl.constexpr = False, SKIP: tl.constexpr = False):
+    """WINDOW / SKIP as in the forward kernel: with causal attention key j is seen by the queries j .. j + WIN[h] - 1,
+    so the query blocks run through the diagonal (masked), then those wholly inside the window (unmasked), then the
+    window's far boundary (masked), and stop after query n0 + BLOCK_N - 1 + WIN[h] - 1."""
     pid_n = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -448,28 +459,54 @@ def _lean_bwd_dkdv(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, K
     p_mu = tl.zeros([BLOCK_N], dtype=tl.float32)
     p_kappa = tl.zeros([BLOCK_N], dtype=tl.float32)
 
+    if WINDOW:
+        win_i = tl.load(WIN + h)
+        win = win_i.to(tl.float32)
+    else:
+        win_i = N
+        win = 0.0
     n0 = pid_n * BLOCK_N
-    if CAUSAL and n0 + BLOCK_N <= N:
+    if WINDOW and SKIP:              # the last query that sees a key of the block: n0 + BLOCK_N - 1 + win - 1
+        q_stop = tl.minimum(n0 + BLOCK_N - 1 + win_i, N)
+    else:
+        q_stop = N
+    if CAUSAL and n0 + BLOCK_N <= N and (SKIP or not WINDOW):
         # query blocks overlapping the key block need the causal mask; those after it see every key of the block
+        # (within the window: up to the query blocks wholly inside it, then the far boundary, masked)
         lo = (n0 // BLOCK_M) * BLOCK_M
         diag_end = tl.minimum(((n0 + BLOCK_N + BLOCK_M - 1) // BLOCK_M) * BLOCK_M, N)
+        if WINDOW:                   # query blocks m0 with m0 + BLOCK_M - 1 - n0 < win are inside the window
+            inside_end = tl.maximum(n0 + win_i - BLOCK_M + 1, diag_end)
+            inside_end = tl.minimum(((inside_end + BLOCK_M - 1) // BLOCK_M) * BLOCK_M, q_stop)
+        else:
+            inside_end = N
         for start_m in range(lo, diag_end, BLOCK_M):
             dk, dv, dk_sq, p_mu, p_kappa = _lean_bwd_dkdv_block(
                 dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD, q_base, do_base,
-                n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, D2, DVD, BLOCK_M, CAUSAL, True,
-                IEEE, NEED_MU, PLAIN)
-        for start_m in range(diag_end, N, BLOCK_M):
+                n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, win, D2, DVD, BLOCK_M, CAUSAL, True,
+                IEEE, NEED_MU, PLAIN, WINDOW)
+        for start_m in range(diag_end, inside_end, BLOCK_M):
             dk, dv, dk_sq, p_mu, p_kappa = _lean_bwd_dkdv_block(
                 dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD, q_base, do_base,
-                n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, D2, DVD, BLOCK_M, CAUSAL, False,
-                IEEE, NEED_MU, PLAIN)
-    else:                            # non-causal, or the last (partial) key block: masks throughout
-        lo = (n0 // BLOCK_M) * BLOCK_M if CAUSAL else 0
-        for start_m in range(lo, N, BLOCK_M):
+                n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, win, D2, DVD, BLOCK_M, CAUSAL, False,
+                IEEE, NEED_MU, PLAIN, False)
+        for start_m in range(inside_end, q_stop, BLOCK_M):        # empty without a window
             dk, dv, dk_sq, p_mu, p_kappa = _lean_bwd_dkdv_block(
                 dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD, q_base, do_base,
-                n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, D2, DVD, BLOCK_M, CAUSAL, True,
-                IEEE, NEED_MU, PLAIN)
+                n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, win, D2, DVD, BLOCK_M, CAUSAL, True,
+                IEEE, NEED_MU, PLAIN, WINDOW)
+    else:                            # non-causal, the last (partial) key block, or irregular positions: masks throughout
+        if CAUSAL:
+            lo = (n0 // BLOCK_M) * BLOCK_M
+        elif WINDOW and SKIP:        # queries within win of a key of the block, on either side
+            lo = (tl.maximum(n0 - win_i + 1, 0) // BLOCK_M) * BLOCK_M
+        else:
+            lo = 0
+        for start_m in range(lo, q_stop, BLOCK_M):
+            dk, dv, dk_sq, p_mu, p_kappa = _lean_bwd_dkdv_block(
+                dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD, q_base, do_base,
+                n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, win, D2, DVD, BLOCK_M, CAUSAL, True,
+                IEEE, NEED_MU, PLAIN, WINDOW)
 
     tl.store(DK + b * skb + h * skh + offs_n[:, None] * skn + offs_d[None, :], dk.to(DK.dtype.element_ty),
              mask=col_ok[:, None])
@@ -482,9 +519,9 @@ def _lean_bwd_dkdv(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, K
 
 @triton.jit
 def _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base, t_base, skn, svn, q, do, q_sq, t_q,
-                       lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa,
+                       lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa, win,
                        D2: tl.constexpr, DVD: tl.constexpr, BLOCK_N: tl.constexpr, CAUSAL: tl.constexpr,
-                       MASK: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr):
+                       MASK: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr, WMASK: tl.constexpr = False):
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, D2)
     offs_v = tl.arange(0, DVD)
@@ -494,7 +531,8 @@ def _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base,
     k_sq = tl.load(KSQ + n_base + offs_n, mask=col_ok, other=0.0)
     t_k = tl.load(T + t_base + offs_n, mask=col_ok, other=0.0)
     p, g_w, g_r2, g_s, e, r2, s, lag = _lean_bwd_core(q, k, v, do, q_sq, k_sq, t_q, t_k, lse1, r12, dlse1, dlse2, dd,
-                                                      offs_m, offs_n, N, mu2, kappa, CAUSAL, MASK, IEEE, PLAIN)
+                                                      offs_m, offs_n, N, mu2, kappa, win, CAUSAL, MASK, IEEE, PLAIN,
+                                                      WMASK)
     if IEEE:
         dq += tl.dot(g_s, k, input_precision="ieee")
     else:
@@ -505,10 +543,12 @@ def _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base,
 
 
 @triton.jit
-def _lean_bwd_dq(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, KAPPA, DQ, DQSQ,
+def _lean_bwd_dq(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, KAPPA, WIN, DQ, DQSQ,
                  sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdb, sdh, sdn, stb, H, N,
                  D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                 CAUSAL: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr = False):
+                 CAUSAL: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr = False,
+                 WINDOW: tl.constexpr = False, SKIP: tl.constexpr = False):
+    """WINDOW / SKIP: the key blocks of the forward kernel (_dka_fwd_kernel), with the same tile classes."""
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -533,21 +573,51 @@ def _lean_bwd_dq(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, KAP
 
     dq = tl.zeros([BLOCK_M, D2], dtype=tl.float32)
     dq_sq = tl.zeros([BLOCK_M], dtype=tl.float32)
+    if WINDOW:
+        win_i = tl.load(WIN + h)
+        win = win_i.to(tl.float32)
+    else:
+        win_i = N
+        win = 0.0
+    m0 = pid_m * BLOCK_M
     if CAUSAL:
-        diag = pid_m * BLOCK_M                   # key blocks before the diagonal: every pair visible (BLOCK_M % BLOCK_N == 0)
-        for start_n in range(0, diag, BLOCK_N):
+        diag = m0                                # key blocks before the diagonal (BLOCK_M % BLOCK_N == 0)
+        if WINDOW and SKIP:                      # as in the forward kernel
+            lo = tl.maximum(m0 - win_i + 1, 0)
+            lo = (lo // BLOCK_N) * BLOCK_N
+            inside = tl.maximum(m0 + BLOCK_M - win_i, 0)
+            inside = (inside + BLOCK_N - 1) // BLOCK_N * BLOCK_N
+            mid = tl.minimum(tl.maximum(inside, lo), diag)
+        elif WINDOW:
+            lo = 0
+            mid = diag
+        else:
+            lo = 0
+            mid = 0
+        for start_n in range(lo, mid, BLOCK_N):
             dq, dq_sq = _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base, t_base, skn, svn,
-                                           q, do, q_sq, t_q, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa,
-                                           D2, DVD, BLOCK_N, CAUSAL, False, IEEE, PLAIN)
+                                           q, do, q_sq, t_q, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa, win,
+                                           D2, DVD, BLOCK_N, CAUSAL, True, IEEE, PLAIN, True)
+        for start_n in range(mid, diag, BLOCK_N):
+            dq, dq_sq = _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base, t_base, skn, svn,
+                                           q, do, q_sq, t_q, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa, win,
+                                           D2, DVD, BLOCK_N, CAUSAL, False, IEEE, PLAIN, False)
         for start_n in range(diag, tl.minimum(diag + BLOCK_M, N), BLOCK_N):
             dq, dq_sq = _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base, t_base, skn, svn,
-                                           q, do, q_sq, t_q, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa,
-                                           D2, DVD, BLOCK_N, CAUSAL, True, IEEE, PLAIN)
+                                           q, do, q_sq, t_q, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa, win,
+                                           D2, DVD, BLOCK_N, CAUSAL, True, IEEE, PLAIN, WINDOW)
     else:
-        for start_n in range(0, N, BLOCK_N):
+        if WINDOW and SKIP:
+            lo = tl.maximum(m0 - win_i + 1, 0)
+            lo = (lo // BLOCK_N) * BLOCK_N
+            hi = tl.minimum(m0 + BLOCK_M - 1 + win_i, N)
+        else:
+            lo = 0
+            hi = N
+        for start_n in range(lo, hi, BLOCK_N):
             dq, dq_sq = _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base, t_base, skn, svn,
-                                           q, do, q_sq, t_q, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa,
-                                           D2, DVD, BLOCK_N, CAUSAL, True, IEEE, PLAIN)
+                                           q, do, q_sq, t_q, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa, win,
+                                           D2, DVD, BLOCK_N, CAUSAL, True, IEEE, PLAIN, WINDOW)
 
     tl.store(DQ + b * sqb + h * sqh + offs_m[:, None] * sqn + offs_d[None, :], dq.to(DQ.dtype.element_ty),
              mask=row_ok[:, None])
@@ -576,12 +646,12 @@ def _time_launch(fn, reps=10):
 
 
 def window_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do, dlse1, dlse2, causal, config=None, need_mu=True,
-                  plain=False):
+                    plain=False, window=None, regular=None):
     """
     Gradients (dq, dk, dv, dmu, dkappa) of the lean fused update (w = log E - kappa R^2): q, k: [B, H, N, 2D]; v, o, do:
     [B, H, N, Dv]; lse1, lse2 (the kernel's, without -log eta^2), dlse1, dlse2: [B, H, N]; mu, kappa: [H].
     config: ((BLOCK_M, BLOCK_N, num_warps, num_stages) of the dK/dV kernel, the same of the dQ kernel); else each is
-    tuned per shape on first use.
+    tuned per shape on first use. window, regular: as in window_forward (the same values as the forward call).
     """
     B, H, N, D2 = q.shape
     DV = v.shape[-1]
@@ -596,8 +666,19 @@ def window_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do, dlse1, dlse2, caus
     dq_sq, dk_sq = torch.empty_like(q_sq), torch.empty_like(k_sq)
     strides = (q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
                v.stride(0), v.stride(1), v.stride(2), do.stride(0), do.stride(1), do.stride(2), t.stride(0), H, N)
-    common = (q, k, v, t, q_sq, k_sq, do, lse1, lse2, dlse1, dlse2, dd, mu, kappa)
-    meta = dict(D2=D2, DVD=DV, CAUSAL=causal, IEEE=ieee, PLAIN=plain)
+    if window is not None:
+        windows = tuple(int(x) for x in (window.tolist() if torch.is_tensor(window) else window))
+        if len(windows) != H or min(windows) < 1:
+            raise ValueError(f"window must hold H = {H} integers >= 1, got {windows}")
+        win = _windows_on(windows, q.device)
+        if regular is None:
+            regular = bool(torch.equal(t, torch.arange(N, device=t.device, dtype=t.dtype).expand(B, N)))
+        skip = bool(regular)
+        win_key = (windows, skip)
+    else:
+        win, skip, win_key = torch.zeros(1, device=q.device, dtype=torch.int32), False, None
+    common = (q, k, v, t, q_sq, k_sq, do, lse1, lse2, dlse1, dlse2, dd, mu, kappa, win)
+    meta = dict(D2=D2, DVD=DV, CAUSAL=causal, IEEE=ieee, PLAIN=plain, WINDOW=window is not None, SKIP=skip)
     partials = {}
     need_mu = bool(need_mu)
 
@@ -616,7 +697,7 @@ def window_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do, dlse1, dlse2, caus
                                                   num_stages=ns, **meta)
 
     if config is None:
-        key = (N, D2, DV, q.dtype, causal, B * H, torch.cuda.get_device_name(q.device), need_mu, plain)
+        key = (N, D2, DV, q.dtype, causal, B * H, torch.cuda.get_device_name(q.device), need_mu, plain, win_key)
         if key not in _TUNED_BWD:
             best = []
             for run in (run_dkdv, run_dq):
@@ -643,15 +724,18 @@ def window_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do, dlse1, dlse2, caus
 
 class FusedLeanWindow(torch.autograd.Function):
     """(o1, lse1, lse2) of the lean update, w = log E - kappa R^2 (without the constant -log eta^2), with the Triton
-    forward and backward. Inputs q, k, v [B, H, N, 2D | Dv] (one dtype), t [B|1, N], mu and kappa [H]."""
+    forward and backward. Inputs q, k, v [B, H, N, 2D | Dv] (one dtype), t [B|1, N], mu and kappa [H]; window:
+    per-head windows (a tuple of H integers, or None for the full update), regular: whether t = 0..N-1
+    (window_forward)."""
 
     @staticmethod
-    def forward(ctx, q, k, v, t, mu, kappa, causal):
+    def forward(ctx, q, k, v, t, mu, kappa, causal, window=None, regular=None):
         q_sq, k_sq = q.float().pow(2).sum(-1), k.float().pow(2).sum(-1)
         one, zero = torch.ones_like(mu, dtype=torch.float32), torch.zeros_like(mu, dtype=torch.float32)
-        o, lse1, lse2 = window_forward(q, k, v, t, q_sq, k_sq, (mu, zero, one, kappa, one), False, causal, flat=True)
+        o, lse1, lse2 = window_forward(q, k, v, t, q_sq, k_sq, (mu, zero, one, kappa, one), False, causal, flat=True,
+                                       window=window, regular=regular)
         ctx.save_for_backward(q, k, v, t, mu, kappa, o, lse1, lse2)
-        ctx.causal = causal
+        ctx.causal, ctx.window, ctx.regular = causal, window, regular
         return o, lse1, lse2
 
     @staticmethod
@@ -662,14 +746,15 @@ class FusedLeanWindow(torch.autograd.Function):
         dlse2 = torch.zeros_like(lse2) if dlse2 is None else dlse2
         need_mu = ctx.needs_input_grad[4]
         dq, dk, dv, dmu, dkappa = window_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do.to(o.dtype), dlse1, dlse2,
-                                                ctx.causal, need_mu=need_mu)
-        return dq, dk, dv, None, dmu.to(mu.dtype) if need_mu else None, dkappa.to(kappa.dtype), None
+                                                  ctx.causal, need_mu=need_mu, window=ctx.window,
+                                                  regular=ctx.regular)
+        return dq, dk, dv, None, dmu.to(mu.dtype) if need_mu else None, dkappa.to(kappa.dtype), None, None, None
 
 
 
 @torch.compiler.disable      # the Triton launches and the tuner stay outside an enclosing torch.compile
-def _window_call(q, k, v, t, mu, kappa, causal):
-    return FusedLeanWindow.apply(q, k, v, t, mu, kappa, causal)
+def _window_call(q, k, v, t, mu, kappa, causal, window=None, regular=None):
+    return FusedLeanWindow.apply(q, k, v, t, mu, kappa, causal, window, regular)
 
 
 def triton_window_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):

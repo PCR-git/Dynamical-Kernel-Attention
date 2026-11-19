@@ -14,9 +14,10 @@ kappa = tau / (nu eta^2), keeps pair (i, j) iff j <= i (if causal) and the lag i
 Lag 0 is always kept (W_h >= 1); W_h >= the largest lag gives the full update of dka/fused.py. The layer adds
 -log eta^2 to both log-sum-exps and combines the null slot outside the kernel (flex.combine), as for the full kernel.
 
-The window policy: W_h is the smallest T with B_h(T) <= eps, the memory-window bound of the paper's Proposition 2
-(as evals/eval_eviction.py, bound policy), optionally capped at the training length. The bound holds for any
-content, so the windows depend only on the head's parameters and the context length.
+The window policies, each optionally capped at the training length, depend only on the head's parameters and the
+context length (they hold for any content): window_sizes, the smallest T with B_h(T) <= eps, the whole-update bound
+of the paper's Proposition 2(b) (evals/eval_eviction.py, bound policy); horizon_windows, k horizons, ceil(k / mu_h),
+so that by Proposition 2(a) a dropped key weighs at most e^{-k} times an agreeing key at lag 0 (horizon policy).
 """
 import torch
 
@@ -54,4 +55,12 @@ def window_sizes(p, eps, N, cap=None):
         tail = term.flip(0).cumsum(0).flip(0) * eta_sq / c_over                          # B_h(T), T = 0..N-1
         ok = tail <= eps
         T = torch.where(ok.any(0), ok.double().argmax(0), torch.full_like(mu, N)).clamp(min=1).long()
+        return T if cap is None else T.clamp(max=int(cap))
+
+
+def horizon_windows(mu, k, N, cap=None):
+    """Per-head windows [H] (long): k of the head's horizons, ceil(k / mu_h), between 1 and N, then capped at cap
+    (e.g. the training length), as evals/eval_eviction.py's horizon / horizoncap policies. mu: [H]."""
+    with torch.no_grad():
+        T = torch.ceil(k / mu.detach().double().cpu()).clamp(min=1, max=N).long()
         return T if cap is None else T.clamp(max=int(cap))

@@ -15,7 +15,7 @@ sys.path[:0] = [REPO, os.path.join(REPO, "evals")]
 
 from dka import DKAConfig, MultiheadIsotropicDKA
 from dka.fused_reference import blocked_forward
-from dka.fused_window_reference import window_reference, window_sizes
+from dka.fused_window_reference import horizon_windows, window_reference, window_sizes
 
 F64 = torch.float64
 
@@ -122,6 +122,14 @@ def test_window_sizes_match_bound():
         assert (W >= 1).all() and (window_sizes(p, 0.001, N) >= W).all()
 
 
+
+def test_horizon_windows():
+    """k horizons per head: ceil(k / mu_h), within [1, N], capped (rates that are powers of two, so k / mu_h is exact)."""
+    mu = torch.tensor([2.0 ** -13, 2.0 ** -10, 2.0 ** -7, 2.0 ** -3, 0.5, 1.0, 4.0])
+    assert horizon_windows(mu, 3, 4096).tolist() == [4096, 3072, 384, 24, 6, 3, 1]
+    assert horizon_windows(mu, 2.5, 4096, cap=512).tolist() == [512, 512, 320, 20, 5, 3, 1]
+    assert horizon_windows(mu, 0.1, 4096).min().item() == 1
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Stage 0: the copy equals dka/fused.py (GPU)
 # ---------------------------------------------------------------------------------------------------------------------
@@ -181,7 +189,10 @@ def test_forward_windows_gpu():
     # not regular: offsets that are multiples of 1/1024, exact in float32, so the kernel's float32 lags equal the
     # reference's and a pair at the window's edge is kept or dropped by both alike
     t_shift = t + torch.randint(1, 256, (1, N), generator=torch.Generator().manual_seed(2)).to(F64) / 1024
-    windows = [None, [1, 7, 64], [300, 10 ** 6, 5], [513, 37, 128], [13, 13, 13]]
+    # [40, 20, 9], [70, 33, 17], [21, 9, 5]: windows past a block whose dropped keys still weigh e^{-2} to e^{-7} of the
+    # nearest (mu = 0.1, 0.4, 0.7), so a tile on the window's boundary run without its mask is detected
+    windows = [None, [1, 7, 64], [300, 10 ** 6, 5], [513, 37, 128], [13, 13, 13], [40, 20, 9], [70, 33, 17],
+               [21, 9, 5]]
     configs = [(64, 64, 4, 2), (64, 32, 4, 2), (128, 64, 4, 2), (128, 16, 4, 2), None]
     for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 3e-2)):
         qd, kd, vd = (x.to(dtype).cuda() for x in (q, k, v))
@@ -196,6 +207,67 @@ def test_forward_windows_gpu():
                                              config=cfg, flat=True, window=None if W is None else Wt)
                         for a, b in zip(out, ref):
                             close(a.double().cpu() / b.abs().max(), b / b.abs().max(), tol)
+
+
+def test_backward_windows_gpu():
+    """window_backward with per-head windows against autograd through window_reference (float64): dq, dk, dv, dmu and
+    dkappa for a random cotangent of (o1, lse1, lse2); the windows, positions and N of test_forward_windows_gpu;
+    explicit block configurations of both backward kernels (BLOCK_M 16-64, BLOCK_N 16-64, including BLOCK_N > BLOCK_M
+    for the dK/dV kernel) and the tuned one; float32 (2e-5 of each gradient's largest entry) and bf16 (5e-2). Also the
+    autograd function (FusedLeanWindow) end to end."""
+    if not gpu_available():
+        print("        (skipped: no GPU or Triton)")
+        return
+    from dka.fused_window import FusedLeanWindow, window_backward, window_forward
+    N = 500
+    q, k, v, t, mu, kappa = lean_inputs(N=N)
+    H = mu.shape[0]
+    g = torch.Generator().manual_seed(5)
+    go, g1, g2 = torch.randn(v.shape, generator=g, dtype=F64), *(torch.randn(q.shape[:3], generator=g, dtype=F64)
+                                                                 for _ in range(2))
+    one, zero = torch.ones(H), torch.zeros(H)
+    consts = (mu.float().cuda(), zero.cuda(), one.cuda(), kappa.float().cuda(), one.cuda())
+    t_shift = t + torch.randint(1, 256, (1, N), generator=torch.Generator().manual_seed(2)).to(F64) / 1024
+    # [40, 20, 9], [70, 33, 17], [21, 9, 5]: windows past a block whose dropped keys still weigh e^{-2} to e^{-7} of the
+    # nearest (mu = 0.1, 0.4, 0.7), so a tile on the window's boundary run without its mask is detected
+    windows = [None, [1, 7, 64], [300, 10 ** 6, 5], [513, 37, 128], [13, 13, 13], [40, 20, 9], [70, 33, 17],
+               [21, 9, 5]]
+    configs = [((16, 32, 4, 1), (32, 16, 4, 1)), ((32, 32, 4, 1), (32, 32, 4, 1)), ((64, 16, 4, 1), (64, 16, 4, 1)),
+               ((16, 64, 4, 1), (64, 64, 4, 2)), None]
+
+    def ref_grads(tt, W, causal):
+        ins = [x.clone().requires_grad_() for x in (q, k, v, mu, kappa)]
+        o1, lse1, lse2 = window_reference(ins[0], ins[1], ins[2], tt, ins[3], ins[4], W, causal)
+        ((o1 * go).sum() + (lse1 * g1).sum() + (lse2 * g2).sum()).backward()
+        return [x.grad for x in ins]
+
+    for dtype, tol in ((torch.float32, 2e-5), (torch.bfloat16, 5e-2)):
+        qd, kd, vd = (x.to(dtype).cuda() for x in (q, k, v))
+        q_sq, k_sq = qd.float().pow(2).sum(-1), kd.float().pow(2).sum(-1)
+        for tt in (t, t_shift):
+            for causal in (True, False):
+                for W in windows:
+                    Wt = torch.full((H,), 10 ** 6) if W is None else torch.tensor(W)
+                    win = None if W is None else Wt
+                    ref = ref_grads(tt, Wt, causal)
+                    ttd = tt.float().cuda()
+                    o, lse1, lse2 = window_forward(qd, kd, vd, ttd, q_sq, k_sq, consts, False, causal, flat=True,
+                                                   window=win)
+                    for cfg in configs if dtype == torch.float32 else [None]:
+                        out = window_backward(qd, kd, vd, ttd, consts[0], consts[3], o, lse1, lse2,
+                                              go.to(dtype).cuda(), g1.float().cuda(), g2.float().cuda(), causal,
+                                              config=cfg, window=win)
+                        for a, b in zip(out, ref):
+                            scale = b.abs().max()
+                            close(a.double().cpu() / scale, b / scale, tol)
+    # the autograd function, float32, causal, regular positions
+    W = torch.tensor([7, 300, 13])
+    ins = [x.float().cuda().requires_grad_() for x in (q, k, v, mu, kappa)]
+    o1, lse1, lse2 = FusedLeanWindow.apply(ins[0], ins[1], ins[2], t.float().cuda(), ins[3], ins[4], True,
+                                           tuple(W.tolist()), True)
+    ((o1 * go.float().cuda()).sum() + (lse1 * g1.float().cuda()).sum() + (lse2 * g2.float().cuda()).sum()).backward()
+    for x, b in zip(ins, ref_grads(t, W, True)):
+        close(x.grad.double().cpu() / b.abs().max(), b / b.abs().max(), 2e-5)
 
 
 if __name__ == "__main__":
