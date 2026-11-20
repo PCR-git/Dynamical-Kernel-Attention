@@ -1,7 +1,7 @@
 """Sliding window vs full context, paired, at length L (default 4096) for trained checkpoints.
 
 Each model is run on the same test blocks twice: with full context and with a sliding window of W keys per
-head (default 512, the training length). Reported on positions L/2..L:
+head (default 512, the training length). Reported on positions L/2..L (--from P: P..L):
   - perplexity with full context and with the window;
   - gain from context beyond the window: mean NLL(window) - NLL(full) per block (> 0 = the model uses the
     extra context), in units of 0.01 nats, +- the standard error over blocks;
@@ -10,7 +10,8 @@ head (default 512, the training length). Reported on positions L/2..L:
 Pairing on the same blocks removes most of the variance from the text itself, so small differences can be
 judged; the standard error does not include variation across training seeds.
 
-usage: python evals/eval_window.py <out.txt> <name=run_dir> [...] [--length L] [--window W] [--blocks N] [--ref NAME] [--cpu]
+usage: python evals/eval_window.py <out.txt> <name=run_dir> [...] [--length L] [--window W] [--blocks N] [--from P]
+       [--ref NAME] [--cpu]
        e.g. python evals/eval_window.py window.txt B1=runs/wikitext103/B1__<date> D3=runs/wikitext103/D3__<date>
 """
 import os as _os, sys as _sys
@@ -28,7 +29,7 @@ from eval_positions import load
 
 def main():
     argv = sys.argv[1:]
-    opt = {"--blocks": 32, "--length": 4096, "--window": 512}
+    opt = {"--blocks": 32, "--length": 4096, "--window": 512, "--from": None}
     for k in list(opt):
         if k in argv:
             j = argv.index(k)
@@ -45,9 +46,10 @@ def main():
     dev = torch.device("cpu" if cpu else "cuda")
     N, W = opt["--length"], opt["--window"]
     blocks = test_blocks("wikitext103", load_tokenizer(), N, "datasets", 4)[:opt["--blocks"]]
-    q0 = N // 2 - 1                                                  # NLL index of target position N/2
+    start = opt["--from"] if opt["--from"] is not None else N // 2   # first target position scored
+    q0 = start - 1                                                   # its NLL index
     per_block = {}
-    lines = [f"Sliding window ({W} keys) vs full context at L = {N}, positions {N // 2}-{N}, "
+    lines = [f"Sliding window ({W} keys) vs full context at L = {N}, positions {start}-{N}, "
              f"{len(blocks)} WikiText-103 test blocks"]
     for name, run_dir in runs:
         model = load(run_dir, dev)
