@@ -277,6 +277,11 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
                               dka_learn_decay_init=0.1, train_decay_lr_scale=0.1),
               "lean": dict(dka_flat_precision=True, use_robust_weight=False),
               "plain.dot.noE": dict(use_robust_weight=False, dka_residual="dot_noE", dka_plain_values=True),
+              # polar head (paper v8): the Euclidean head with the key-frame residual replaced by the cosine of
+              # normalized Q and K, beta (c - 1), tested at the constant scale eta^2 (does not weaken with lag);
+              # values rescaled by 1 / E, h = E^2 and the null slot as in DKA
+              "dot.noE.qkn.mtest": dict(use_robust_weight=False, dka_residual="dot_noE", dka_qk_norm=True,
+                                        dka_test_scale="measurement"),
               "polar.const": dict(dka_residual="polar_obs", dka_polar_forcing="constant"),
               "polar.mag": dict(dka_residual="polar_obs", dka_polar_forcing="magnitude"),
               "polar.const.nomag": dict(dka_residual="polar_obs", dka_polar_forcing="constant",
