@@ -21,7 +21,8 @@ from common import IMAGES
 
 # sweep file -> which (model, policy) rows to take from it
 SOURCES = {
-    "eviction_sweep.txt": {("B1", "uniform"), ("B2", "uniform"), ("B2", "full"), ("B2", "thresh")},
+    "eviction_sweep.txt": {("B2", "uniform"), ("B2", "full"), ("B2", "thresh")},
+    "eviction_b1_rerun.txt": {("B1", "uniform")},                       # RoPE: seed 2025 rerun on the current code
     "eviction_b1.txt": {("DKA", "uniform"), ("DKA", "full"), ("DKA", "bound"), ("DKA", "boundcap")},
     "eviction_b1_others.txt": {("RFA", "uniform"), ("RFA", "full")},
     "eviction_b1_matched.txt": {("DKA", "uniform")},                                # W at the per-head cache sizes
