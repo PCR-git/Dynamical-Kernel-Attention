@@ -282,6 +282,11 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
               # values rescaled by 1 / E, h = E^2 and the null slot as in DKA
               "dot.noE.qkn.mtest": dict(use_robust_weight=False, dka_residual="dot_noE", dka_qk_norm=True,
                                         dka_test_scale="measurement"),
+              # the same cosine tested at Sigma_n(lag), so its selectivity falls as Sigma_n grows with lag
+              "dot.noE.qkn": dict(use_robust_weight=False, dka_residual="dot_noE", dka_qk_norm=True),
+              # the decayed cosine E c: the direction's concentration falls as E (decorrelation), tested at eta^2
+              "dot.qkn.mtest": dict(use_robust_weight=False, dka_residual="dot", dka_qk_norm=True,
+                                    dka_test_scale="measurement"),
               "polar.const": dict(dka_residual="polar_obs", dka_polar_forcing="constant"),
               "polar.mag": dict(dka_residual="polar_obs", dka_polar_forcing="magnitude"),
               "polar.const.nomag": dict(dka_residual="polar_obs", dka_polar_forcing="constant",
