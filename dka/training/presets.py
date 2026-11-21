@@ -329,7 +329,7 @@ for _tag, _b in (("b1", 1.0), ("b05", 0.5)):
     PRESETS.setdefault(f"B5.{_tag}.r1e4.I", dict(_b5, baseline_output="innovation"))
 
 # More seeds of the headline models (the published runs use seed 2025): <preset>.s2 and .s3 train with 2026 and 2027
-for _base in ("B1", "B2", "M3.b1.r1e4", "D3.b1.r1e4"):
+for _base in ("B1", "B2", "M3.b1.r1e4", "D3.b1.r1e4", "D3.b1.r1e4.qkn"):     # .qkn: the polar head (Q, K normalized)
     for _k, _seed in (("s2", 2026), ("s3", 2027)):
         PRESETS.setdefault(f"{_base}.{_k}", dict(PRESETS[_base], train_seed=_seed))
     # the production settings: fused kernels (FlexAttention / flash attention) and bf16 autocast in training
