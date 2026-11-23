@@ -357,7 +357,7 @@ PRESETS.setdefault("D3.b1.r1e4.lean.tr", dict(PRESETS["D3.b1.r1e4.lean"], dka_ke
 # through its fused kernel, the reference at each length. Run with train_lm --dataset pg19.
 _PGS = dict(train_bf16=True, train_max_tokens=1.76e9, train_epochs=15)
 for _L in (512, 1024, 2048, 4096):
-    for _tag, _f in (("h3", 0.5), ("h6", 1.0), ("h12", 2.0)):
+    for _tag, _f in (("h1.5", 0.25), ("h3", 0.5), ("h6", 1.0), ("h12", 2.0)):     # h1.5 added 2026-11-23
         PRESETS.setdefault(f"D3.b1.lean.p{_L}.{_tag}",
                            dict(PRESETS["D3.b1.r1e4.lean"], **_PGS, dka_kernel="triton", seq_len=_L,
                                 train_batch_size=8192 // _L, rope_base=1e4 * (_f * _L / 512) ** (8 / 7)))
@@ -366,9 +366,11 @@ for _L in (512, 1024, 2048, 4096):
     # ALiBi at each length (added 2026-11-22, so the 20M grid has all three models)
     PRESETS.setdefault(f"B2.p{_L}", dict(PRESETS["B2"], **_PGS, dka_kernel="flex", seq_len=_L,
                                          train_batch_size=8192 // _L))
-# A check before the 153M runs (not reported): DKA h3 and RoPE at 20M, 1024, with RMSNorm and SwiGLU, the only change
-PRESETS.setdefault("D3.b1.lean.p1024.h3.pp", dict(PRESETS["D3.b1.lean.p1024.h3"], norm_type="rms", ffn_type="swiglu"))
-PRESETS.setdefault("B1.p1024.pp", dict(PRESETS["B1.p1024"], norm_type="rms", ffn_type="swiglu"))
+# A check before the 153M runs (not reported): DKA h3 and RoPE at 20M with RMSNorm and SwiGLU, the only change
+for _L in (512, 1024):
+    PRESETS.setdefault(f"D3.b1.lean.p{_L}.h3.pp", dict(PRESETS[f"D3.b1.lean.p{_L}.h3"], norm_type="rms",
+                                                        ffn_type="swiglu"))
+    PRESETS.setdefault(f"B1.p{_L}.pp", dict(PRESETS[f"B1.p{_L}"], norm_type="rms", ffn_type="swiglu"))
 
 # Learned-decay diagnostics (D3.b1.r1e4.lmu went NaN by step 99): 5000 steps on the full run's schedule, logging the
 # decay and gradient norms every step and dumping the state before the first non-finite step; .eager without
