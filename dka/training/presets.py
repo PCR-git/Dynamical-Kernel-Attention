@@ -362,6 +362,9 @@ for _L in (512, 1024, 2048, 4096):
                                 train_batch_size=8192 // _L, rope_base=1e4 * (_f * _L / 512) ** (8 / 7)))
     PRESETS.setdefault(f"B1.p{_L}", dict(PRESETS["B1"], **_PGS, dka_kernel="flex", seq_len=_L,
                                          train_batch_size=8192 // _L))
+    # ALiBi at each length (added 2026-11-22, so the 20M grid has all three models)
+    PRESETS.setdefault(f"B2.p{_L}", dict(PRESETS["B2"], **_PGS, dka_kernel="flex", seq_len=_L,
+                                         train_batch_size=8192 // _L))
 
 # Learned-decay diagnostics (D3.b1.r1e4.lmu went NaN by step 99): 5000 steps on the full run's schedule, logging the
 # decay and gradient norms every step and dumping the state before the first non-finite step; .eager without
