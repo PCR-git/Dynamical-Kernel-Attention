@@ -243,6 +243,29 @@ def fused_forward(q, k, v, t, q_sq, k_sq, consts, robust, causal, config=None, p
 
 
 
+@triton.jit
+def _row_dot_kernel(A, B, OUT, R, D: tl.constexpr, BLOCK_R: tl.constexpr):
+    rows = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    cols = tl.arange(0, D)
+    ok = rows < R
+    a = tl.load(A + rows[:, None] * D + cols[None, :], mask=ok[:, None], other=0.0).to(tl.float32)
+    b = tl.load(B + rows[:, None] * D + cols[None, :], mask=ok[:, None], other=0.0).to(tl.float32)
+    tl.store(OUT + rows, tl.sum(a * b, 1), mask=ok)
+
+
+def row_dot(a, b):
+    """sum(a * b, -1) in float32 for a, b of one shape [..., D] (D a power of two), in one pass that reads them in
+    their own dtype: |q|^2, |k|^2 and dO . O without float32 copies of the tensors (at short lengths those copies cost
+    as much as the attention kernels)."""
+    D = a.shape[-1]
+    a, b = a.contiguous(), b.contiguous()
+    out = torch.empty(a.shape[:-1], device=a.device, dtype=torch.float32)
+    R = out.numel()
+    block = max(1, min(128, 8192 // D))
+    _row_dot_kernel[(triton.cdiv(R, block),)](a, b, out, R, D=D, BLOCK_R=block, num_warps=4)
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Backward pass, lean variant (flat precision, exponential weight): w = log E - kappa R^2 with kappa = tau / (nu eta^2)
 # per head (the constant -log eta^2 is added to the log-sum-exps outside the kernel). From fused_reference, with
@@ -388,6 +411,7 @@ def _lean_bwd_dkdv(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, K
                 n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, D2, DVD, BLOCK_M, CAUSAL, True,
                 IEEE, NEED_MU, PLAIN)
 
+    dk += 2.0 * k.to(tl.float32) * dk_sq[:, None]           # the |k|^2 term of the pair gradients, fused
     tl.store(DK + b * skb + h * skh + offs_n[:, None] * skn + offs_d[None, :], dk.to(DK.dtype.element_ty),
              mask=col_ok[:, None])
     tl.store(DV + b * svb + h * svh + offs_n[:, None] * svn + offs_v[None, :], dv.to(DV.dtype.element_ty),
@@ -466,6 +490,7 @@ def _lean_bwd_dq(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, KAP
                                            q, do, q_sq, t_q, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa,
                                            D2, DVD, BLOCK_N, CAUSAL, True, IEEE, PLAIN)
 
+    dq += 2.0 * q.to(tl.float32) * dq_sq[:, None]           # the |q|^2 term, fused
     tl.store(DQ + b * sqb + h * sqh + offs_m[:, None] * sqn + offs_d[None, :], dq.to(DQ.dtype.element_ty),
              mask=row_ok[:, None])
     tl.store(DQSQ + bh * N + offs_m, dq_sq, mask=row_ok)
@@ -505,8 +530,7 @@ def lean_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do, dlse1, dlse2, causal
     ieee = q.dtype == torch.float32
     q, k, v, do = (x.contiguous() for x in (q, k, v, do))
     t = t.to(torch.float32).expand(B, N).contiguous()
-    q_sq, k_sq = q.float().pow(2).sum(-1).contiguous(), k.float().pow(2).sum(-1).contiguous()
-    dd = (do.float() * o.float()).sum(-1).contiguous()
+    q_sq, k_sq, dd = row_dot(q, q), row_dot(k, k), row_dot(do, o.contiguous())
     lse1, lse2, dlse1, dlse2 = (x.float().contiguous() for x in (lse1, lse2, dlse1, dlse2))
     mu, kappa = mu.float().contiguous(), kappa.float().contiguous()
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
@@ -551,8 +575,6 @@ def lean_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do, dlse1, dlse2, causal
     run_dkdv(config[0])
     run_dq(config[1])
     p_mu, p_kappa = partials["mu"], partials["kappa"]
-    dq = (dq.float() + 2 * q.float() * dq_sq[..., None]).to(q.dtype)
-    dk = (dk.float() + 2 * k.float() * dk_sq[..., None]).to(k.dtype)
     dmu = p_mu.view(B, H, -1).sum(dim=(0, 2)) if need_mu else torch.zeros_like(mu)
     dkappa = p_kappa.view(B, H, -1).sum(dim=(0, 2))
     return dq, dk, dv, dmu, dkappa
@@ -564,7 +586,7 @@ class FusedLean(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, t, mu, kappa, causal):
-        q_sq, k_sq = q.float().pow(2).sum(-1), k.float().pow(2).sum(-1)
+        q_sq, k_sq = row_dot(q, q), row_dot(k, k)
         one, zero = torch.ones_like(mu, dtype=torch.float32), torch.zeros_like(mu, dtype=torch.float32)
         o, lse1, lse2 = fused_forward(q, k, v, t, q_sq, k_sq, (mu, zero, one, kappa, one), False, causal, flat=True)
         ctx.save_for_backward(q, k, v, t, mu, kappa, o, lse1, lse2)
