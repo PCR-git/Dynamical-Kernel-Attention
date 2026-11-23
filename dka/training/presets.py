@@ -19,6 +19,7 @@ BASE_ARGS = dict(
     vocab_size=50257, d_e=256, d_k_total=256, d_v_total=256, n_heads=8, num_blocks=6,
     seq_len=512,                      # training context; also sets the decay scale when scale_decay_by_time_interval
     use_real_input_norm=True, use_real_output_norm=True, use_outer_residual=True,
+    norm_type="layer", ffn_type="relu",  # the 20M layout (GPT-2); the 153M runs use "rms" and "swiglu" (Llama)
     grad_checkpointing=False,         # recompute blocks in backward (much less memory, ~30% slower)
     io_projections=True,              # extra d->d maps around the blocks (as in the published runs)
     compute_metadata=False,           # return attention matrices etc. in eval mode (for plots)
@@ -365,6 +366,9 @@ for _L in (512, 1024, 2048, 4096):
     # ALiBi at each length (added 2026-11-22, so the 20M grid has all three models)
     PRESETS.setdefault(f"B2.p{_L}", dict(PRESETS["B2"], **_PGS, dka_kernel="flex", seq_len=_L,
                                          train_batch_size=8192 // _L))
+# A check before the 153M runs (not reported): DKA h3 and RoPE at 20M, 1024, with RMSNorm and SwiGLU, the only change
+PRESETS.setdefault("D3.b1.lean.p1024.h3.pp", dict(PRESETS["D3.b1.lean.p1024.h3"], norm_type="rms", ffn_type="swiglu"))
+PRESETS.setdefault("B1.p1024.pp", dict(PRESETS["B1.p1024"], norm_type="rms", ffn_type="swiglu"))
 
 # Learned-decay diagnostics (D3.b1.r1e4.lmu went NaN by step 99): 5000 steps on the full run's schedule, logging the
 # decay and gradient norms every step and dumping the state before the first non-finite step; .eager without
@@ -393,6 +397,22 @@ for _base in ("B1", "B2", "M3.b1.r1e4", "D3.b1.r1e4"):
             PRESETS.setdefault(f"{_base}.pg{_ctx}.lr{_lr:g}", dict(_pg, train_lr=_lr, train_max_tokens=3e8,
                                                                     train_epochs=3))
 
+# The 153M runs (decided 2026-11-23): RMSNorm and SwiGLU (the Llama layout) in place of LayerNorm and ReLU, training
+# lengths 512-4096, DKA (lean, Triton) at the base rule h3 of the 20M sweep (slowest horizon 3.1 L: base =
+# 10^4 (L / 1024)^(8/7)), RoPE at base 10^4, ALiBi: <B1|B2|D3.b1>.pp<L>, and the learning-rate check at 1024,
+# .pp1024.lr<rate> (0.3B tokens).
+_PP = dict(norm_type="rms", ffn_type="swiglu")
+for _base, _key in (("B1", "B1"), ("B2", "B2"), ("D3.b1.r1e4", "D3.b1")):
+    for _ctx in (512, 1024, 2048, 4096):
+        _pg = dict(PRESETS[_base], **_PG, **_PP, seq_len=_ctx, train_batch_size=8192 // _ctx)
+        if _base.startswith("D3"):
+            _pg.update(dka_flat_precision=True, use_robust_weight=False, dka_kernel="triton",
+                       rope_base=1e4 * (_ctx / 1024) ** (8 / 7))
+        PRESETS.setdefault(f"{_key}.pp{_ctx}", _pg)
+        for _lr in (3e-4, 6e-4, 1.2e-3):
+            PRESETS.setdefault(f"{_key}.pp{_ctx}.lr{_lr:g}", dict(_pg, train_lr=_lr, train_max_tokens=3e8,
+                                                                  train_epochs=3))
+
 
 def make_args(preset, **overrides):
     """Namespace of BASE_ARGS, updated with PRESETS[preset], then with `overrides`."""
@@ -409,17 +429,29 @@ def is_baseline(args):
     return args.preset.startswith("B")
 
 
+def ffn_width(args, d):
+    """Hidden width of the feedforward network: 4 d for ReLU; for SwiGLU (three matrices instead of two) 8 d / 3,
+    rounded to a multiple of 32, so the parameter count stays about the same."""
+    if getattr(args, "ffn_type", "relu") == "swiglu":
+        return int(round(8 * d / 3 / 32)) * 32
+    return 4 * d
+
+
 def backbone_config(args):
-    """Typed BackboneConfig of the model described by `args` (paper layout: LayerNorm, FFN width 4 d)."""
+    """Typed BackboneConfig of the model described by `args`: the paper's 20M layout is LayerNorm and a ReLU FFN of
+    width 4 d (norm_type="layer", ffn_type="relu"); the 153M runs use RMSNorm and SwiGLU ("rms", "swiglu")."""
     from dka.model import BackboneConfig
     from dka.model.compat import attention_config_from_args, rfa_config_from_args, rfa_backbone_config
+    norm, ffn = getattr(args, "norm_type", "layer"), getattr(args, "ffn_type", "relu")
     if is_baseline(args):
         attention = attention_config_from_args(args, args.d_e, args.n_heads, 2 * args.d_e)
-        return BackboneConfig(attention=attention, n_blocks=args.num_blocks, ffn_dim=4 * args.d_e, norm="layer",
-                              io_projections=args.io_projections)
+        return BackboneConfig(attention=attention, n_blocks=args.num_blocks, ffn_dim=ffn_width(args, args.d_e),
+                              norm=norm, io_projections=args.io_projections, ffn=ffn)
     attention = rfa_config_from_args(args, args.n_heads, args.d_e,
                                      query_key_dim_total=args.d_k_total, value_dim_total=args.d_v_total)
-    return rfa_backbone_config(args, attention, args.num_blocks, 4 * args.d_v_total, nn.LayerNorm, args.io_projections)
+    Norm = {"layer": nn.LayerNorm, "rms": nn.RMSNorm}[norm]
+    return rfa_backbone_config(args, attention, args.num_blocks, ffn_width(args, args.d_v_total), Norm,
+                               args.io_projections, ffn=ffn)
 
 
 def build_backbone(args):

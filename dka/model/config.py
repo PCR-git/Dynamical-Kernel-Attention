@@ -77,14 +77,15 @@ class AttentionConfig:
 @dataclass(frozen=True)
 class BackboneConfig:
     """
-    A stack of pre-norm residual blocks, x + attn(norm1(x)) then x + ffn(norm2(x)), with a ReLU
-    feedforward network, a final norm, and optional d->d projections around the stack.
+    A stack of pre-norm residual blocks, x + attn(norm1(x)) then x + ffn(norm2(x)), with a ReLU (GPT-2) or SwiGLU
+    (Llama) feedforward network, a final norm, and optional d->d projections around the stack.
     """
 
     attention: Union[RFAConfig, DKAConfig, AttentionConfig]
     n_blocks: int
     ffn_dim: int
     norm: Optional[Literal["layer", "rms"]] = "layer"  # None = no normalization layers at all
+    ffn: Literal["relu", "swiglu"] = "relu"  # swiglu: W2 (silu(W1 x) * W3 x), ffn_dim the hidden width
     attn_norm: bool = True           # normalize the block input before attention
     ffn_norm: bool = True            # normalize before the feedforward network
     io_projections: bool = True      # needed when the backbone is used directly as a regressor; redundant
@@ -93,6 +94,8 @@ class BackboneConfig:
     def __post_init__(self):
         if self.norm not in (None, "layer", "rms"):
             raise ValueError(f"norm must be None, 'layer' or 'rms', got {self.norm!r}")
+        if self.ffn not in ("relu", "swiglu"):
+            raise ValueError(f"ffn must be 'relu' or 'swiglu', got {self.ffn!r}")
 
     @property
     def d_model(self):

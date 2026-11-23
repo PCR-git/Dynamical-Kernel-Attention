@@ -67,13 +67,13 @@ def rfa_config_from_args(args, n_heads, input_dim, query_key_dim=None, value_dim
     return Config.from_args(args, d_model=input_dim, n_heads=n_heads, head_dim=query_key_dim)
 
 
-def rfa_backbone_config(args, attention, n_blocks, hidden_dim, Norm, io_projections=True):
+def rfa_backbone_config(args, attention, n_blocks, hidden_dim, Norm, io_projections=True, ffn="relu"):
     """BackboneConfig of an RFA network from the notebook flags for the real-valued norms and residual."""
     if not getattr(args, "use_outer_residual", True):
         raise ValueError("args.use_outer_residual=False is no longer supported (it discarded the attention output).")
     return BackboneConfig(attention=attention, n_blocks=n_blocks, ffn_dim=hidden_dim, norm=_norm_name(Norm),
                           attn_norm=args.use_real_input_norm, ffn_norm=args.use_real_output_norm,
-                          io_projections=io_projections)
+                          io_projections=io_projections, ffn=ffn)
 
 
 def build_rfa_layer(args, n_heads, input_dim, query_key_dim=None, value_dim=None, query_key_dim_total=None, value_dim_total=None):

@@ -7,6 +7,17 @@ from .baselines import MultiHeadAttentionLayer
 NORMS = {"layer": nn.LayerNorm, "rms": nn.RMSNorm}
 
 
+class SwiGLU(nn.Module):
+    """The gated feedforward network of Llama (Shazeer, 2020): W2 (silu(W1 x) * W3 x), hidden width h."""
+
+    def __init__(self, d, h):
+        super().__init__()
+        self.w1, self.w3, self.w2 = nn.Linear(d, h), nn.Linear(d, h), nn.Linear(h, d)
+
+    def forward(self, x):
+        return self.w2(nn.functional.silu(self.w1(x)) * self.w3(x))
+
+
 def build_attention(config):
     """RFA layer for an RFAConfig, DKA layer for a DKAConfig, baseline dot-product attention for an AttentionConfig."""
     if isinstance(config, RFAConfig):
@@ -31,7 +42,10 @@ class Block(nn.Module):
         norm = NORMS[config.norm] if config.norm else None
         self.norm1 = norm(d) if norm and config.attn_norm else None
         self.norm2 = norm(d) if norm and config.ffn_norm else None
-        self.ffn = nn.Sequential(nn.Linear(d, config.ffn_dim), nn.ReLU(), nn.Linear(config.ffn_dim, d))
+        if config.ffn == "swiglu":
+            self.ffn = SwiGLU(d, config.ffn_dim)
+        else:
+            self.ffn = nn.Sequential(nn.Linear(d, config.ffn_dim), nn.ReLU(), nn.Linear(config.ffn_dim, d))
 
     def forward(self, x, t_measure=None, causal=True, return_metadata=False, key_share=None):
         """x: [B, N, d_model]; key_share: the previous DKA layer's evidence share (key_evidence) or None.
