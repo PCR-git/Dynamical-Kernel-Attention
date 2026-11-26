@@ -404,7 +404,11 @@ for _base in ("B1", "B2", "M3.b1.r1e4", "D3.b1.r1e4"):
 # 10^(7/2) L / 512 = 6.2 L, base = sc_base(1, 6.2 L, 12 heads)), RoPE at base 10^4, ALiBi: <B1|B2|D3.b1>.pp<L>, and
 # the learning-rate check at 1024, .pp1024.lr<rate> (0.3B tokens). The learning-rate check keeps the base it started
 # with, 10^4 (L / 1024)^(8/7): meant as h3, but the exponent 8/7 is for 8 heads, so with 12 heads it gives 4.5-4.8 L.
+# Decided 2026-11-26: the full runs (not the learning-rate check) also follow the GPT-3 recipe: AdamW, betas (0.9, 0.95),
+# weight decay 0.1 on matrices and embeddings, and no extra d->d maps around the blocks (io_projections). The 20M
+# models keep Adam and the maps, as in the ablations.
 _PP = dict(norm_type="rms", ffn_type="swiglu")
+_PP_RECIPE = dict(train_weight_decay=0.1, train_betas=(0.9, 0.95), io_projections=False)
 for _base, _key in (("B1", "B1"), ("B2", "B2"), ("D3.b1.r1e4", "D3.b1")):
     for _ctx in (512, 1024, 2048, 4096):
         _pg = dict(PRESETS[_base], **_PG, **_PP, seq_len=_ctx, train_batch_size=8192 // _ctx)
@@ -413,7 +417,7 @@ for _base, _key in (("B1", "B1"), ("B2", "B2"), ("D3.b1.r1e4", "D3.b1")):
             _pg.update(dka_flat_precision=True, use_robust_weight=False, dka_kernel="triton",
                        rope_base=sc_base(1.0, 10 ** 3.5 * _ctx / 512, n_heads=_PG["n_heads"]))
             _lr_base = dict(rope_base=1e4 * (_ctx / 1024) ** (8 / 7))
-        PRESETS.setdefault(f"{_key}.pp{_ctx}", _pg)
+        PRESETS.setdefault(f"{_key}.pp{_ctx}", dict(_pg, **_PP_RECIPE))
         for _lr in (3e-4, 6e-4, 1.2e-3):
             PRESETS.setdefault(f"{_key}.pp{_ctx}.lr{_lr:g}", dict(_pg, **_lr_base, train_lr=_lr,
                                                                   train_max_tokens=3e8, train_epochs=3))

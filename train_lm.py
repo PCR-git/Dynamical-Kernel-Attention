@@ -171,7 +171,16 @@ def main():
         groups, max_lr = [{"params": rest}, {"params": decay, "lr": lr * decay_scale}], [lr, lr * decay_scale]
     else:
         groups, max_lr = model.parameters(), lr
-    optimizer = torch.optim.Adam(groups, lr=lr, betas=(0.9, 0.999), eps=1e-8)
+    weight_decay = getattr(args, "train_weight_decay", 0.0)
+    if weight_decay:   # AdamW (GPT-3 recipe): decay the matrices and embeddings, not biases, norms or per-head scalars
+        if decay_scale:
+            raise ValueError("train_weight_decay with train_decay_lr_scale is not supported")
+        params = [p for p in model.parameters() if p.requires_grad]
+        groups = [{"params": [p for p in params if p.dim() >= 2], "weight_decay": weight_decay},
+                  {"params": [p for p in params if p.dim() < 2], "weight_decay": 0.0}]
+        optimizer = torch.optim.AdamW(groups, lr=lr, betas=getattr(args, "train_betas", (0.9, 0.95)), eps=1e-8)
+    else:
+        optimizer = torch.optim.Adam(groups, lr=lr, betas=(0.9, 0.999), eps=1e-8)
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
         optimizer, max_lr=max_lr, epochs=epochs, steps_per_epoch=-(-len(loaders["train"]) // args.grad_accum) + 2,
         pct_start=0.05, anneal_strategy="cos", div_factor=25.0, final_div_factor=1000.0)
