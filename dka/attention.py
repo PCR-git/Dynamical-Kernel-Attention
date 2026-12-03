@@ -45,7 +45,7 @@ class MultiheadIsotropicRFA(nn.Module):
         self.W_o = nn.Linear(2 * width, c.d_model)
 
         # --- Dynamics ---
-        n_freqs = D // 2  # frequencies come in conjugate pairs (+omega, -omega) so that A is real
+        n_freqs = D // 2 if c.paired_frequencies else D   # (+omega, -omega) pairs (lifted layout), or one per coordinate
         omega_sc, mu = init_spectrally_coupled_rope(H, n_freqs, b=c.damping, zero_frac=c.zero_decay_frac,
                                                     base=c.rope_base)
         omega = omega_sc if c.frequency_init == "spectral" else init_rope(H, n_freqs, base=c.rope_base)
@@ -90,7 +90,8 @@ class MultiheadIsotropicRFA(nn.Module):
         """Constrained per-head parameters: dict of [H] tensors (omega is [H, head_dim])."""
         c = self.config
         mu = torch.zeros_like(self.mu) if c.zero_decay else self.mu
-        omega = c.omega_rescale * torch.stack([self.omega, -self.omega], dim=-1).flatten(-2)
+        omega = c.omega_rescale * (torch.stack([self.omega, -self.omega], dim=-1).flatten(-2) if c.paired_frequencies
+                                   else self.omega)
 
         process_var = F.softplus(self.sigma_raw)
         eta_sq = F.softplus(self.eta_raw) + c.epsilon

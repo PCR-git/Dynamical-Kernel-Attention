@@ -34,6 +34,11 @@ class RFAConfig:
     decay_scale: float = 1.0         # Multiplies the initial decay rates
     omega_rescale: float = 1.0       # Multiplies all rotation frequencies
     rope_base: float = 10000.0       # base of the RoPE spectrum the frequencies are taken from
+    # True: the head's head_dim complex coordinates use head_dim / 2 frequencies, each twice as (+omega, -omega) (the
+    # lifted layout, d -> 2d projections); False: one frequency per complex coordinate, head_dim distinct frequencies
+    # (no lift: d -> d projections, a head's d channels read as d / 2 complex coordinates, as RoPE stores one of each
+    # conjugate pair). From args.no_lift
+    paired_frequencies: bool = True
     learn_rotations: bool = False
 
     # --- Noise model ---
@@ -132,6 +137,7 @@ class RFAConfig:
             decay_scale=decay_scale,
             omega_rescale=args.omega_rescale,
             rope_base=getattr(args, "rope_base", 10000.0),
+            paired_frequencies=not getattr(args, "no_lift", False),
             learn_rotations=args.learn_rotations,
             process_noise="steady_state" if args.use_ss_process_noise else "variance",
             init_steady_state_var=args.target_ss_process_var,
@@ -179,6 +185,9 @@ class DKAConfig:
     decay_scale: float = 1.0
     omega_rescale: float = 1.0
     rope_base: float = 10000.0
+    # True: head_dim / 2 frequencies, each on two coordinates (+omega, -omega) (the lifted layout); False: one per
+    # complex coordinate (no lift, args.no_lift; see RFAConfig.paired_frequencies)
+    paired_frequencies: bool = True
     learn_rotations: bool = False
 
     # --- Noise model ---
@@ -448,6 +457,7 @@ class DKAConfig:
             decay_scale=decay_scale,
             omega_rescale=args.omega_rescale,
             rope_base=getattr(args, "rope_base", 10000.0),
+            paired_frequencies=not getattr(args, "no_lift", False),
             learn_rotations=args.learn_rotations,
             process_noise="steady_state" if args.use_ss_process_noise else "variance",
             init_steady_state_var=args.target_ss_process_var,

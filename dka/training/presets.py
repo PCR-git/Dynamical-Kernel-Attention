@@ -456,6 +456,25 @@ for _base, _key in (("B1", "B1"), ("B2", "B2"), ("D3.b1.r1e4", "D3.b1")):
             PRESETS.setdefault(f"{_key}.pp{_ctx}.lr{_lr:g}", dict(_pg, **_lr_base, train_lr=_lr,
                                                                   train_max_tokens=3e8, train_epochs=3))
 
+# No lift (decided 2026-12-03): every model with d -> d projections, heads of standard width (DKA and RFA read a
+# head's d channels as d / 2 complex coordinates, one frequency each, no (+omega, -omega) duplicate): 124M instead of
+# 152M at 12 x 768. .nl at 20M (17.6M, the full recipe as .gpt3) and at scale; DKA-S (.S): RoPE base 10^4 with every
+# head whose horizon base^((H - 1 - j) / H) exceeds L static and tempered in the static heads (the default), 2 at 20M
+# / 512 and 3 / 2 / 2 / 1 at scale at 512 / 1024 / 2048 / 4096. RFA (M3.b1) at 20M at DKA's h1.5 spectrum.
+_n_static = lambda H, L: sum(1e4 ** ((H - 1 - j) / H) > L for j in range(H))
+for _key in ("B1.p512", "B2.p512", "D3.b1.lean.p512.h1.5"):
+    PRESETS.setdefault(f"{_key}.nl", dict(PRESETS[f"{_key}.gpt3"], no_lift=True))
+PRESETS.setdefault("D3.b1.lean.p512.S.nl", dict(PRESETS["D3.b1.lean.p512.h1.5.nl"], rope_base=1e4,
+                                                dka_static_heads=_n_static(8, 512)))
+PRESETS.setdefault("M3.b1.p512.nl", dict(PRESETS["M3.b1.r1e4"], **_PGS, **_PP, **_PP_RECIPE, dka_kernel="flex",
+                                         seq_len=512, train_batch_size=16, train_embed_init_std=0.02, no_lift=True,
+                                         rope_base=PRESETS["D3.b1.lean.p512.h1.5"]["rope_base"]))
+for _ctx in (512, 1024, 2048, 4096):
+    for _key in ("B1", "B2", "D3.b1"):
+        PRESETS.setdefault(f"{_key}.pp{_ctx}.nl", dict(PRESETS[f"{_key}.pp{_ctx}"], no_lift=True))
+    PRESETS.setdefault(f"D3.b1.S.pp{_ctx}.nl", dict(PRESETS[f"D3.b1.pp{_ctx}.nl"], rope_base=1e4,
+                                                    dka_static_heads=_n_static(_PG["n_heads"], _ctx)))
+
 
 def make_args(preset, **overrides):
     """Namespace of BASE_ARGS, updated with PRESETS[preset], then with `overrides`."""
@@ -486,12 +505,13 @@ def backbone_config(args):
     from dka.model import BackboneConfig
     from dka.model.compat import attention_config_from_args, rfa_config_from_args, rfa_backbone_config
     norm, ffn = getattr(args, "norm_type", "layer"), getattr(args, "ffn_type", "relu")
+    lift = 1 if getattr(args, "no_lift", False) else 2   # no_lift: d -> d projections in every model (heads of standard width)
     if is_baseline(args):
-        attention = attention_config_from_args(args, args.d_e, args.n_heads, 2 * args.d_e)
+        attention = attention_config_from_args(args, args.d_e, args.n_heads, lift * args.d_e)
         return BackboneConfig(attention=attention, n_blocks=args.num_blocks, ffn_dim=ffn_width(args, args.d_e),
                               norm=norm, io_projections=args.io_projections, ffn=ffn)
-    attention = rfa_config_from_args(args, args.n_heads, args.d_e,
-                                     query_key_dim_total=args.d_k_total, value_dim_total=args.d_v_total)
+    attention = rfa_config_from_args(args, args.n_heads, args.d_e, query_key_dim_total=args.d_k_total * lift // 2,
+                                     value_dim_total=args.d_v_total * lift // 2)   # complex coordinates
     Norm = {"layer": nn.LayerNorm, "rms": nn.RMSNorm}[norm]
     return rfa_backbone_config(args, attention, args.num_blocks, ffn_width(args, args.d_v_total), Norm,
                                args.io_projections, ffn=ffn)

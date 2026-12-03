@@ -60,7 +60,7 @@ class MultiheadIsotropicDKA(nn.Module):
         self.W_o = nn.Linear(2 * width, c.d_model)
 
         # --- Dynamics (as in RFA) ---
-        n_freqs = D // 2
+        n_freqs = D // 2 if c.paired_frequencies else D          # (+omega, -omega) pairs, or one per coordinate
         omega_sc, mu = init_spectrally_coupled_rope(H, n_freqs, b=c.damping, zero_frac=c.zero_decay_frac,
                                                     base=c.rope_base)
         omega = omega_sc if c.frequency_init == "spectral" else init_rope(H, n_freqs, base=c.rope_base)
@@ -218,7 +218,8 @@ class MultiheadIsotropicDKA(nn.Module):
             above = (torch.exp(self.decay_beta) if c.learn_decay_param == "log"
                      else F.softplus(self.decay_beta / 10))
             mu = self.decay_w_max * (self.decay_b_floor + above)
-        omega = c.omega_rescale * torch.stack([self.omega, -self.omega], dim=-1).flatten(-2)
+        omega = c.omega_rescale * (torch.stack([self.omega, -self.omega], dim=-1).flatten(-2) if c.paired_frequencies
+                                   else self.omega)
         forcing = lambda raw: (F.softplus(raw) if c.process_noise == "variance"
                                else torch.where(mu > 0, 2 * mu * F.softplus(raw), F.softplus(raw)))
         sigma_sq = forcing(self.sigma_raw)
