@@ -19,7 +19,7 @@ BASE_ARGS = dict(
     vocab_size=50257, d_e=256, d_k_total=256, d_v_total=256, n_heads=8, num_blocks=6,
     seq_len=512,                      # training context; also sets the decay scale when scale_decay_by_time_interval
     use_real_input_norm=True, use_real_output_norm=True, use_outer_residual=True,
-    norm_type="layer", ffn_type="relu",  # the 20M layout (GPT-2); the 153M runs use "rms" and "swiglu" (Llama)
+    norm_type="layer", ffn_type="relu",  # the 20M layout (GPT-2); the 152M runs use "rms" and "swiglu" (Llama)
     grad_checkpointing=False,         # recompute blocks in backward (much less memory, ~30% slower)
     io_projections=True,              # extra d->d maps around the blocks (as in the published runs)
     compute_metadata=False,           # return attention matrices etc. in eval mode (for plots)
@@ -366,11 +366,38 @@ for _L in (512, 1024, 2048, 4096):
     # ALiBi at each length (added 2026-11-22, so the 20M grid has all three models)
     PRESETS.setdefault(f"B2.p{_L}", dict(PRESETS["B2"], **_PGS, dka_kernel="flex", seq_len=_L,
                                          train_batch_size=8192 // _L))
-# A check before the 153M runs (not reported): DKA h3 and RoPE at 20M with RMSNorm and SwiGLU, the only change
+# A check before the 152M runs (not reported): DKA h3 and RoPE at 20M with RMSNorm and SwiGLU, the only change
 for _L in (512, 1024):
     PRESETS.setdefault(f"D3.b1.lean.p{_L}.h3.pp", dict(PRESETS[f"D3.b1.lean.p{_L}.h3"], norm_type="rms",
                                                         ffn_type="swiglu"))
     PRESETS.setdefault(f"B1.p{_L}.pp", dict(PRESETS[f"B1.p{_L}"], norm_type="rms", ffn_type="swiglu"))
+# Why does DKA trail RoPE at 152M (added 2026-11-30)? DKA h6 and RoPE at 20M, 512: .wd adds only weight decay 0.1 on
+# matrices and embeddings (AdamW, Adam's betas 0.9 / 0.999); .gpt3 is the full 152M recipe (RMSNorm, SwiGLU, AdamW with
+# betas 0.9 / 0.95, weight decay 0.1, no io projections, embedding init N(0, 0.02))
+for _key in ("D3.b1.lean.p512.h6", "B1.p512", "B2.p512"):
+    PRESETS.setdefault(f"{_key}.wd", dict(PRESETS[_key], train_weight_decay=0.1, train_betas=(0.9, 0.999)))
+    PRESETS.setdefault(f"{_key}.gpt3", dict(PRESETS[_key], norm_type="rms", ffn_type="swiglu", train_weight_decay=0.1,
+                                            train_betas=(0.9, 0.95), io_projections=False, train_embed_init_std=0.02))
+PRESETS.setdefault("D3.b1.lean.p512.h6.wd.sg", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_step_gain=True))   # .wd + step gain alpha_h on dV
+PRESETS.setdefault("D3.b1.lean.p512.h6.wd.qkn", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_qk_norm=True))   # .wd + QK-norm (learned length s_h, not decayed)
+PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd", dict(PRESETS["D3.b1.lean.p512.h1.5"], train_weight_decay=0.1, train_betas=(0.9, 0.999)))   # horizon fix under decay
+PRESETS.setdefault("B1.p512.wd.b2051", dict(PRESETS["B1.p512.wd"], rope_base=PRESETS["D3.b1.lean.p512.h1.5"]["rope_base"]))   # RoPE + decay at the base of DKA h1.5 (2051): the small base without the decay horizons
+PRESETS.setdefault("D3.b1.lean.p512.h1.5.gpt3", dict(PRESETS["D3.b1.lean.p512.h1.5"], norm_type="rms", ffn_type="swiglu", train_weight_decay=0.1, train_betas=(0.9, 0.95), io_projections=False, train_embed_init_std=0.02, dka_step_gain=True, dka_lean_params=True))   # the 20M analogue of the 152M DKA: same recipe (incl. embedding init 0.02) and per-head scalars (c, tau, alpha)
+# Static heads (paper, Appendix "Static Heads"; added 2026-12-02): h1.5.wd with its slowest head static (mu = 0, omega = 0):
+# .static without length tempering, .static.ts with tau_h(i) = tau_h + s_h log m_eff,i in the static head, .static.ta in every head
+PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd.static", dict(PRESETS["D3.b1.lean.p512.h1.5.wd"], dka_static_heads=1, dka_length_temper=None))   # untempered (DKA-S defaults to tempering the static heads)
+PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd.static.ts", dict(PRESETS["D3.b1.lean.p512.h1.5.wd.static"], dka_kernel="explicit", dka_length_temper="static"))
+# RoPE-base spectrum (h6 = base 1e4 at 512, horizons 6.18 L, 1.95 L, 0.62 L, ...) with the heads over the horizon made static
+# and tempered instead of compressing the spectrum: .static.ts the slowest only, .static2.ts both heads with horizon > L
+for _n, _tag in ((1, "static.ts"), (2, "static2.ts")):
+    PRESETS.setdefault(f"D3.b1.lean.p512.h6.wd.{_tag}", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_static_heads=_n, dka_length_temper="static"))   # Triton
+    # the same with Brownian heads (static + the forcing of their coupled decay, Sigma = eta^2 + sigma^2 dt, KERPLE-like)
+    PRESETS.setdefault(f"D3.b1.lean.p512.h6.wd.{_tag.replace('static', 'brown')}", dict(PRESETS[f"D3.b1.lean.p512.h6.wd.{_tag}"], dka_brownian_static=True, dka_kernel="explicit"))   # Sigma grows with lag: explicit only
+PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd.static.ta", dict(PRESETS["D3.b1.lean.p512.h1.5.wd.static"], dka_length_temper="all"))   # Triton (per-row kappa, 2026-12-03)
+for _tag, _f in (("h0.75", 0.125), ("h3", 0.5)):   # the horizon under the full recipe (added 2026-12-02)
+    PRESETS.setdefault(f"D3.b1.lean.p512.{_tag}.gpt3", dict(PRESETS["D3.b1.lean.p512.h1.5.gpt3"], rope_base=1e4 * _f ** (8 / 7)))
+PRESETS.setdefault("D3.b1.lean.p512.h6.tr", dict(PRESETS["D3.b1.lean.p512.h6"], dka_transition=True))   # + linear transition Phi(1/L) after the update
+PRESETS.setdefault("D3.b1.lean.p512.h6.wd.fe", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_kernel="explicit", dka_far_evidence=True))   # .wd + far-field bound S_eff = S / (1 + v_inf T), explicit path
 
 # Learned-decay diagnostics (D3.b1.r1e4.lmu went NaN by step 99): 5000 steps on the full run's schedule, logging the
 # decay and gradient norms every step and dumping the state before the first non-finite step; .eager without
@@ -381,7 +408,7 @@ PRESETS.setdefault("D3.b1.r1e4.lmu.diag", _DIAG)
 PRESETS.setdefault("D3.b1.r1e4.lmu.diag.eager", dict(_DIAG, train_compile=False))
 PRESETS.setdefault("D3.b1.r1e4.lmu.diag.lr01", dict(_DIAG, train_decay_lr_scale=0.1))
 
-# The scale-up on PG-19: 12 layers x 768, 12 heads (153M, embedding tied to the output head; about 20 tokens per
+# The scale-up on PG-19: 12 layers x 768, 12 heads (152M, embedding tied to the output head; about 20 tokens per
 # parameter for one pass), fused kernels (DKA:
 # the lean variant, flat precision and the exponential weight, through dka/fused.py; the others: dka_kernel="flex") and
 # bf16, micro-batches of 8192 tokens accumulated to 262k tokens per optimizer step, learning rate 6e-4, embedding
@@ -399,7 +426,7 @@ for _base in ("B1", "B2", "M3.b1.r1e4", "D3.b1.r1e4"):
             PRESETS.setdefault(f"{_base}.pg{_ctx}.lr{_lr:g}", dict(_pg, train_lr=_lr, train_max_tokens=3e8,
                                                                     train_epochs=3))
 
-# The 153M runs (decided 2026-11-23): RMSNorm and SwiGLU (the Llama layout) in place of LayerNorm and ReLU, training
+# The 152M runs (decided 2026-11-23): RMSNorm and SwiGLU (the Llama layout) in place of LayerNorm and ReLU, training
 # lengths 512-4096, DKA (lean, Triton) at the base rule h6 of the 20M sweep (decided 2026-11-25: slowest horizon
 # 10^(7/2) L / 512 = 6.2 L, base = sc_base(1, 6.2 L, 12 heads)), RoPE at base 10^4, ALiBi: <B1|B2|D3.b1>.pp<L>, and
 # the learning-rate check at 1024, .pp1024.lr<rate> (0.3B tokens). The learning-rate check keeps the base it started
@@ -417,7 +444,14 @@ for _base, _key in (("B1", "B1"), ("B2", "B2"), ("D3.b1.r1e4", "D3.b1")):
             _pg.update(dka_flat_precision=True, use_robust_weight=False, dka_kernel="triton",
                        rope_base=sc_base(1.0, 10 ** 3.5 * _ctx / 512, n_heads=_PG["n_heads"]))
             _lr_base = dict(rope_base=1e4 * (_ctx / 1024) ** (8 / 7))
-        PRESETS.setdefault(f"{_key}.pp{_ctx}", dict(_pg, **_PP_RECIPE))
+            # decided 2026-12-02: the full runs at h1.5 (slowest horizon 1.5 L), which extrapolates under weight decay
+            # at 20M where h6 fails; .h6 keeps the earlier base (the D3.b1.pp512 run of 2026-11-26)
+            PRESETS.setdefault(f"{_key}.pp{_ctx}.h6", dict(_pg, **_PP_RECIPE))
+            _h15 = dict(rope_base=sc_base(1.0, 0.25 * 10 ** 3.5 * _ctx / 512, n_heads=_PG["n_heads"]),
+                        dka_step_gain=True, dka_lean_params=True)   # alpha_h on dV (weight decay); only live scalars
+            PRESETS.setdefault(f"{_key}.pp{_ctx}", dict(_pg, **_PP_RECIPE, **_h15))
+        else:
+            PRESETS.setdefault(f"{_key}.pp{_ctx}", dict(_pg, **_PP_RECIPE))
         for _lr in (3e-4, 6e-4, 1.2e-3):
             PRESETS.setdefault(f"{_key}.pp{_ctx}.lr{_lr:g}", dict(_pg, **_lr_base, train_lr=_lr,
                                                                   train_max_tokens=3e8, train_epochs=3))
@@ -448,7 +482,7 @@ def ffn_width(args, d):
 
 def backbone_config(args):
     """Typed BackboneConfig of the model described by `args`: the paper's 20M layout is LayerNorm and a ReLU FFN of
-    width 4 d (norm_type="layer", ffn_type="relu"); the 153M runs use RMSNorm and SwiGLU ("rms", "swiglu")."""
+    width 4 d (norm_type="layer", ffn_type="relu"); the 152M runs use RMSNorm and SwiGLU ("rms", "swiglu")."""
     from dka.model import BackboneConfig
     from dka.model.compat import attention_config_from_args, rfa_config_from_args, rfa_backbone_config
     norm, ffn = getattr(args, "norm_type", "layer"), getattr(args, "ffn_type", "relu")

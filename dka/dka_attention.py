@@ -77,6 +77,11 @@ class MultiheadIsotropicDKA(nn.Module):
         mu_noise = mu                                # sets the initial forcing: sigma^2 = 2 mu v_inf
         if c.zero_decay:                             # mu = 0, with each head's forcing as at its coupled decay
             mu = torch.zeros_like(mu)
+        if c.static_heads:                           # the slowest heads become static: mu = 0, omega = 0 (NoPE)
+            static = torch.zeros(H, dtype=torch.bool)
+            static[mu.argsort()[:c.static_heads]] = True
+            mu = torch.where(static, torch.zeros_like(mu), mu)
+            omega = torch.where(static[:, None], torch.zeros_like(omega), omega)
         if c.learn_rotations:
             self.omega = nn.Parameter(omega)
         else:
@@ -117,6 +122,11 @@ class MultiheadIsotropicDKA(nn.Module):
         self.sigma_test_raw = nn.Parameter(sigma_init.clone()) if c.test_scale == "split" else None
         self.eta_raw = nn.Parameter(inv_softplus(torch.full((H,), c.init_measurement_var)))
         self.nu_raw = nn.Parameter(torch.full((H,), c.init_nu_over_d))
+        if c.lean_params:   # unused or absorbed into tau: fixed buffers under the same names (checkpoints still load)
+            for name in ("eta_raw", "nu_raw") + (() if c.brownian_static else ("sigma_raw",)):
+                value = getattr(self, name).data
+                delattr(self, name)
+                self.register_buffer(name, value)
         # rho^2: measurement noise in proportion to the magnitude (polar_obs), sigma_t^2 = eta^2 + rho^2 m^2
         self.rho_raw = (nn.Parameter(inv_softplus(torch.full((H,), c.init_rho_sq)))
                         if c.residual == "polar_obs" else None)
@@ -151,9 +161,22 @@ class MultiheadIsotropicDKA(nn.Module):
                 self.register_buffer("log_n_sat", log_n_sat)
         else:
             self.log_n_sat = None
+        # --- Far-field evidence bound: running per-head v_inf, the per-component mean square of V (0 = not yet set) ---
+        if c.far_evidence:
+            self.register_buffer("v_inf_run", torch.zeros(H))
 
         # --- Inverse temperature on the content term of the logits (not on -log Sigma or the null slot) ---
         self.log_tau = nn.Parameter(torch.zeros(H)) if c.temperature else None
+        # --- Length tempering: slope s_h = softplus(raw) > 0 (from 0.01, so it can recover) of tau_h(i) = tau_h + s_h log m_eff,i ---
+        if c.length_temper is not None:
+            self.temper_slope = nn.Parameter(torch.full((H,), math.log(math.expm1(0.01))))
+            self.register_buffer("temper_mask", (self.mu == 0).float() if c.length_temper == "static" else torch.ones(H))
+        else:
+            self.temper_slope = None
+        # --- Step gain alpha_h on dV (output="innovation" and "estimate" alike) ---
+        self.step_gain = nn.Parameter(torch.ones(H)) if c.step_gain else None
+        # --- Linear transition: learned time step dt of this layer, initialized at transition_dt ---
+        self.transition_dt = nn.Parameter(torch.tensor(float(c.transition_dt))) if c.transition_dt is not None else None
 
         # --- Key evidence: a_h = e^{alpha_h} - 1 scales the previous layer's evidence share into each key's noise ---
         self.key_evidence_alpha = nn.Parameter(torch.zeros(H)) if c.key_evidence else None
@@ -291,7 +314,7 @@ class MultiheadIsotropicDKA(nn.Module):
         if c.kernel != "explicit":          # two softmax passes (dka/flex.py); no per-pair diagnostics
             if return_metadata:
                 raise ValueError("return_metadata needs kernel='explicit'")
-            tau = torch.exp(self.log_tau) if self.log_tau is not None else None
+            tau = self._tau(p, t, 0, N)                             # [H], or [B|1, N, H] with length tempering
             if c.kernel == "triton":
                 from .fused import triton_update                    # imports Triton only when used
                 update = triton_update
@@ -303,15 +326,31 @@ class MultiheadIsotropicDKA(nn.Module):
                 update = {"flex": flex_update, "blocked": blocked_update}.get(c.kernel, two_pass_update)
             dV, step = update(p, t, Q, K, V, V_rot, cos, sin, c, tau, causal)
         else:
+            if c.far_evidence:      # v_inf from the running mean (updated in training), so no position sees the batch
+                with torch.no_grad():
+                    v_batch = V.float().pow(2).mean(dim=(0, 1, 3, 4))                    # [H]
+                    if self.training:
+                        self.v_inf_run.copy_(torch.where(self.v_inf_run > 0, 0.99 * self.v_inf_run + 0.01 * v_batch,
+                                                         v_batch))
+                    p["log_v_inf"] = torch.log(torch.where(self.v_inf_run > 0, self.v_inf_run, v_batch))
             # --- Update, over blocks of queries when query_chunk is set (rows are independent; same result) ---
             chunk = self.query_chunk if self.query_chunk and not return_metadata and N > self.query_chunk else N
-            rows = [self._rows(p, t, Q, K, V, V_rot, cos, sin, i0, min(i0 + chunk, N), causal, d_eta, log_gain)
-                    for i0 in range(0, N, chunk)]
+            if self.query_chunk and not return_metadata:   # and at most ~2^26 pairs per [B, chunk, N, H] tensor
+                chunk = min(chunk, max(64, (1 << 26) // (B * N * c.n_heads)))
+            rows = []
+            for i0 in range(0, N, chunk):    # keep the per-pair weights only for the metadata (one block then)
+                r = self._rows(p, t, Q, K, V, V_rot, cos, sin, i0, min(i0 + chunk, N), causal, d_eta, log_gain)
+                rows.append(r if return_metadata else (r[0], None, None, None, r[4], None, r[6]))
             dV = torch.cat([r[0] for r in rows], dim=1)
             S_eff = torch.cat([r[4] for r in rows], dim=1)
             denom = torch.cat([r[6] for r in rows], dim=1)
             step = S_eff / denom
 
+        if self.step_gain is not None:
+            dV = dV * self.step_gain[:, None, None].to(dV.dtype)                # dV [B, N, H, D, 2]
+        if self.transition_dt is not None:   # advance the new estimate by Phi(dt) = e^{i omega dt}: Phi (V + dV) - V
+            theta = p["omega"] * self.transition_dt                             # [H, D]
+            dV = rotate(V + dV, torch.cos(theta).to(dV.dtype), torch.sin(theta).to(dV.dtype)) - V
         X = dV + V if c.output == "estimate" else dV                            # new estimate, or innovation
         out = self.W_o(X.permute(0, 1, 4, 2, 3).reshape(B, N, -1))     # [re heads..., im heads...]
 
@@ -323,6 +362,18 @@ class MultiheadIsotropicDKA(nn.Module):
             _, A_hat, null, S, _, m, _ = rows[0]
             info.update(self._metadata(p, A_hat, null, S, S_eff, m, denom, dV))
         return out, info
+
+    def _tau(self, p, t, i0, i1):
+        """The inverse temperature of query rows i0..i1-1: tau_h [H] (None without temperature), or with length
+        tempering tau_h(i) = tau_h + s_h log m_eff,i [B|1, nq, H], m_eff,i = sum_{j <= i} E_ij^2 (i + 1 in a static
+        head, saturating at 1 / (1 - e^{-2 mu}) in a decaying one; unit spacing)."""
+        tau = torch.exp(self.log_tau) if self.log_tau is not None else None
+        if self.temper_slope is None:
+            return tau
+        n = (t[:, i0:i1] - t[:, :1] + 1)[..., None]                             # keys up to query i [B|1, nq, 1]
+        two_mu = 2 * p["mu"]
+        m_eff = torch.where(two_mu > 0, torch.expm1(-two_mu * n) / torch.expm1(-two_mu).clamp_max(-1e-12), n)
+        return tau + F.softplus(self.temper_slope) * self.temper_mask * torch.log(m_eff)
 
     def _rows(self, p, t, Q, K, V, V_rot, cos, sin, i0, i1, causal, d_eta=None, log_gain=None):
         """The update of queries i0..i1-1 against all keys: (dV, A_hat, null, S, S_eff, m, denom), rows i0..i1-1.
@@ -336,7 +387,9 @@ class MultiheadIsotropicDKA(nn.Module):
         E = torch.exp(-p["mu"] * lags)
         log_h, c_noise = inflation_terms(p["theta"], p["mu"], lags)
         h = E * E if p["theta"] is None else torch.exp(log_h)
-        if c.flat_precision:                                                    # Sigma_n = eta^2 at every lag
+        if c.flat_precision and c.brownian_static:   # Sigma_n = eta^2, plus sigma^2 dt in the static heads
+            Sigma = p["eta_sq"] + (p["mu"] == 0) * p["sigma_sq"] * lags
+        elif c.flat_precision:                                                  # Sigma_n = eta^2 at every lag
             Sigma = p["eta_sq"].expand_as(E)
         else:
             Sigma = dka_covariance(p["mu"], p["sigma_sq"], p["eta_sq"], lags, c_noise)
@@ -374,8 +427,10 @@ class MultiheadIsotropicDKA(nn.Module):
             R_sq = dka_residual_norm_sq(Q[:, i0:i1], K, E, h, c_noise)
         if c.qk_norm or c.flat_precision or c.learn_decay or c.residual in ("dot", "dot_noE", "polar_obs"):
             R_sq = _graph_break(R_sq)
-        tau = torch.exp(self.log_tau) if self.log_tau is not None else None
-        if c.weight == "mixture":                                               # w = P(relevant | key)
+        tau = self._tau(p, t, i0, i1)
+        if tau is not None and tau.dim() == 3:
+            tau = tau[:, :, None, :]                                            # [B|1, nq, 1, H]
+        if c.weight == "mixture":                                              # w = P(relevant | key)
             Sigma_inf = p["sigma_sq"] / (2 * p["mu"]) + p["eta_sq"]
             K_sq = K.pow(2).sum(dim=(-1, -2))[:, None]
             logits = mixture_logits(R_sq, K_sq, Sigma, Sigma_inf, c.head_dim, self.beta, tau)
@@ -430,6 +485,9 @@ class MultiheadIsotropicDKA(nn.Module):
             S_eff = S
         else:                                                                   # S / (1 + S / S_max), scaled by e^{-m}
             S_eff = S / (1 + S * torch.exp(m - p["log_saturation"]))
+        if c.far_evidence:                       # S_eff / (1 + v_inf T), T = sum_j a_j (1 - E_j^2), scaled by e^{-m}
+            T = (A * (1 - h)).sum(dim=2)
+            S_eff = S_eff / (1 + T * torch.exp(m + p["log_v_inf"]))
 
         # --- Aggregate decayed values, counter-rotate (Phi^+), proximal innovation ---
         # Euclidean: the measurement E U v_j of h x_i is attenuated, so each key's estimate is U v_j / E (weight A E^2).
@@ -438,7 +496,7 @@ class MultiheadIsotropicDKA(nn.Module):
         M = torch.einsum("bijh,bjhdc->bihdc", A_hat, V_rot)
         if c.rotate_values:
             M = rotate(M, cos[:, i0:i1], sin[:, i0:i1])
-        if p["log_saturation"] is not None:                                     # same estimate M / S, discounted step
+        if S_eff is not S:                                                      # same estimate M / S, discounted step
             A_hat = A_hat * (S_eff / S)[:, :, None, :]
             M = M * (S_eff / S)[..., None, None]
         denom = null + S_eff                                                    # e^{-m} (gamma^-2 + S_eff_i)

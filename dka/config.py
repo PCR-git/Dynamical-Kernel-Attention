@@ -222,16 +222,48 @@ class DKAConfig:
     # The estimate M / S is unchanged; the step tends to n_sat / (c_h + n_sat) instead of 1 as evidence piles up.
     saturation: Optional[float] = None
     learn_saturation: bool = True
+    # --- Far-field evidence bound (notes/far_evidence_notes.tex): keys within one horizon share the forcing, so their
+    # pooled precision is at most S_eff = S / (1 + v_inf T), T = sum_j a_j (1 - E_j^2). v_inf is tied to the data: the
+    # per-component mean square of the head's values, a running average over training batches (no gradient). The
+    # estimate M / S is unchanged; only the step is discounted, as with saturation. Explicit kernel only ---
+    far_evidence: bool = False
 
     # --- Inverse temperature: False = none; True = a learned tau_h > 0 per head (initialized at 1) multiplies the
     # content term of the logits, -kappa log(1 + R^2 / (nu Sigma)), i.e. frees the exponent kappa from nu (a Pearson
     # type VII likelihood). -log Sigma and the null slot are not tempered, so S stays the information, a <= 1/Sigma,
     # and one agreeing token still takes the step 1 / (1 + c_h).
     temperature: bool = False
+    # --- Static heads (paper, Appendix "Static Heads"): the static_heads slowest heads get mu = 0 and omega = 0 (NoPE,
+    # E = 1 at every lag; with flat precision there is no forcing either) ---
+    static_heads: int = 0
+    # Brownian static heads (KERPLE-like, the (0, 0, +) regime): the static heads keep the forcing of their coupled
+    # decay, sigma^2 = 2 mu v_inf, so Sigma_n = eta^2 + sigma^2 dt grows linearly with lag even under flat precision
+    # (a recency bias -log Sigma_n and a looser test at long lags). Needs static_heads >= 1, flat_precision, explicit
+    brownian_static: bool = False
+    # --- Length tempering (eq:tempering): tau_h(i) = delta_h + s_h log m_eff,i, m_eff,i = sum_{j <= i} E_ij^2 (i + 1 in
+    # a static head, saturating at the memory length in a decaying one), delta_h = the learned tau_h, s_h = softplus(raw)
+    # from 0.01 (softplus, not weight-decayed). "static": s_h in the static heads only; "all": in every head; None: off.
+    # "default" (DKA-S): "static" when there are static heads and temperature=True, else None; tempering every head
+    # costs ~10% in the fused kernel and is not expected to help the decaying heads. Needs temperature=True and kernel
+    # 'explicit' or 'triton' (per-row kappa in dka/fused.py) ---
+    length_temper: Optional[Literal["static", "all", "default"]] = "default"
 
     # --- Output: "innovation" = W_o dV (the paper); "estimate" = W_o (V + dV), the new estimate itself, as in RFA's
     # published runs (an abstaining head then passes its own value through) ---
     output: Literal["innovation", "estimate"] = "innovation"
+    # --- Step gain: True = a learned unconstrained scalar alpha_h per head (initialized at 1, not weight-decayed)
+    # multiplies dV before W_o, so the step is not tied to the scale of W_o (which weight decay shrinks) ---
+    step_gain: bool = False
+    # --- Lean parameters: with flat precision and the exponential weight, sigma^2 is unused and eta^2, nu enter only
+    # through kappa = tau / (nu eta^2) (the -log eta^2 on every key and on the null slot cancels in the step), so
+    # True keeps sigma_raw, eta_raw, nu_raw as fixed buffers at their initial values (same state_dict keys) and tau_h
+    # carries kappa alone. The live per-head scalars are then c_h, tau_h (and alpha_h with step_gain). Brownian
+    # static heads keep sigma_raw learned ---
+    lean_params: bool = False
+    # --- Linear transition (Polar paper, coupled estimation and prediction): advance the post-attention estimate
+    # V + dV by the rotation e^{i omega dt} (decay not applied), so the output is Phi(dt)(V + dV) - V. dt is a learned
+    # scalar per layer (not weight-decayed) initialized at transition_dt (1 / n_blocks); None = off ---
+    transition_dt: Optional[float] = None
 
     # --- Ablations (as RFA's M2.4 / M2.5) and QK normalization ---
     rotate_values: bool = True       # False: aggregate the values in their own frames (no Phi^- / Phi^+ on V)
@@ -322,6 +354,8 @@ class DKAConfig:
     epsilon: float = 1e-5
 
     def __post_init__(self):
+        if self.length_temper == "default":
+            object.__setattr__(self, "length_temper", "static" if self.static_heads and self.temperature else None)
         if self.saturation is not None and not self.saturation > 0:
             raise ValueError(f"saturation must be positive, got {self.saturation}")
         if self.head_dim % 2 != 0:
@@ -354,6 +388,19 @@ class DKAConfig:
                              "flat precision only with 'blocked' and 'triton' (so far)")
         if self.learn_decay and (self.zero_decay or self.zero_rotations or self.decay_init != "spectral"):
             raise ValueError("learn_decay needs the coupled decay (no zero_decay, zero_rotations or log-linear init)")
+        if self.length_temper is not None and (not self.temperature or self.kernel not in ("explicit", "triton")):
+            raise ValueError("length_temper needs temperature=True and kernel 'explicit' or 'triton' (tau varies by "
+                             "query)")
+        if self.length_temper == "static" and self.static_heads < 1:
+            raise ValueError("length_temper='static' needs static_heads >= 1")
+        if self.brownian_static and (self.static_heads < 1 or not self.flat_precision or self.kernel != "explicit"):
+            raise ValueError("brownian_static needs static_heads >= 1, flat_precision and kernel='explicit'")
+        if self.lean_params and (not self.flat_precision or self.robust_weight or not self.temperature
+                                 or self.key_evidence or self.residual != "euclidean"):
+            raise ValueError("lean_params needs flat_precision, the exponential weight, temperature=True, the "
+                             "Euclidean residual and no key_evidence (else eta^2 or nu matter beyond kappa)")
+        if self.far_evidence and self.kernel != "explicit":
+            raise ValueError("far_evidence needs kernel='explicit' (the fused kernels have no T accumulator)")
         if self.key_gain_cap is not None and (self.key_gain_cap <= 0 or self.kernel != "explicit"):
             raise ValueError("key_gain_cap needs a positive cap and kernel='explicit' (the fused kernels have no gain)")
         if self.learn_decay_cap is not None and (not self.learn_decay or self.learn_decay_cap <= 0):
@@ -416,8 +463,15 @@ class DKAConfig:
             learn_inflation=getattr(args, "dka_learn_inflation", True),
             saturation=getattr(args, "dka_saturation", None),
             learn_saturation=getattr(args, "dka_learn_saturation", True),
+            far_evidence=getattr(args, "dka_far_evidence", False),
+            static_heads=getattr(args, "dka_static_heads", 0),
+            brownian_static=getattr(args, "dka_brownian_static", False),
+            length_temper=getattr(args, "dka_length_temper", "default"),
             temperature=getattr(args, "dka_temperature", False),
             output=getattr(args, "dka_output", "innovation"),
+            step_gain=getattr(args, "dka_step_gain", False),
+            lean_params=getattr(args, "dka_lean_params", False),
+            transition_dt=1.0 / args.num_blocks if getattr(args, "dka_transition", False) else None,
             rotate_values=getattr(args, "rotate_values", True),
             zero_rotations=getattr(args, "zero_rotations", False),
             qk_norm=getattr(args, "dka_qk_norm", False),

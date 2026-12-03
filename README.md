@@ -189,7 +189,7 @@ one run takes 6-8 hours on one GPU. `run_queue.ps1` runs several trainings in se
 | M3.b1.r1e4 | the preprint's RFA baseline (B3) on the same spectrum; `.lean` its lean form |
 | D3.b1.r1500, D3.b1.r5e4, D3.b1.r\<base\>.L1024, B1.L1024 | DKA at RoPE bases 1500 / $10^4$ / $5\cdot10^4$, trained at 512 and 1024 tokens; RoPE at 1024 |
 | \<B1, B2, M3.b1.r1e4, D3.b1.r1e4\>.s2 / .s3 | the headline models with two more seeds |
-| \<B1, B2, M3.b1.r1e4, D3.b1.r1e4\>.pg1024 / .pg2048 / .pg4096 | the scaled models on PG-19: 12 layers of width 768, 12 heads (153M), bf16, 262k tokens per step by gradient accumulation; DKA (and RFA) in the lean form through the Triton kernel; `.lr<lr>` the 300M-token learning-rate check |
+| \<B1, B2, M3.b1.r1e4, D3.b1.r1e4\>.pg1024 / .pg2048 / .pg4096 | the scaled models on PG-19: 12 layers of width 768, 12 heads (152M), bf16, 262k tokens per step by gradient accumulation; DKA (and RFA) in the lean form through the Triton kernel; `.lr<lr>` the 300M-token learning-rate check |
 | D1, D2, D3 | DKA: isotropic; spectrally coupled with $b = 0.05$ (D2) and $b = 5$ (D3) |
 | D2.Z, D3.Z | DKA with learned variance inflation |
 | D2.S, D3.S | DKA with evidence saturation (experimental) |

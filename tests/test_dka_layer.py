@@ -799,6 +799,42 @@ def test_triton_layer_gpu():
                           a.grad.double() / a.grad.abs().max().clamp_min(1e-12), 1e-4)
 
 
+def test_triton_length_temper_gpu():
+    """Length tempering (a per-row kappa in the fused kernel) with kernel='triton' equals the explicit layer in float32,
+    outputs and every parameter gradient (the slopes s_h included): one static head, tempering in the static head and
+    in every head, regular and irregular positions, causal and not. GPU only (skipped without one)."""
+    try:
+        assert torch.cuda.device_count() > 0
+        import dka.fused  # noqa: F401
+    except Exception:
+        print("        (skipped: no GPU or Triton)")
+        return
+    lean = dict(flat_precision=True, robust_weight=False, temperature=True, static_heads=1)
+    x, t = inputs(N=150)
+    x, t = x.float().cuda(), t.float().cuda()
+    for temper in ("static", "all"):
+        for t_m, causal in ((None, True), (t, True), (t, False)):
+            torch.manual_seed(0)
+            ref = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean,
+                                                  length_temper=temper)).cuda()
+            fast = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean,
+                                                   length_temper=temper, kernel="triton")).cuda()
+            fast.load_state_dict(ref.state_dict())
+            with torch.no_grad():
+                for m in (ref, fast):
+                    m.log_tau.copy_(torch.tensor([0.3, -0.2, 0.5]))
+                    m.temper_slope.copy_(torch.tensor([0.5, -1.0, 0.2]))
+            o_r, _ = ref(x, t_measure=t_m, causal=causal)
+            o_f, _ = fast(x, t_measure=t_m, causal=causal)
+            close(o_f.double(), o_r.double(), 2e-5)
+            o_r.square().mean().backward()
+            o_f.square().mean().backward()
+            for (n, a), (_, b) in zip(ref.named_parameters(), fast.named_parameters()):
+                if a.grad is not None:
+                    close(b.grad.double() / a.grad.abs().max().clamp_min(1e-12),
+                          a.grad.double() / a.grad.abs().max().clamp_min(1e-12), 1e-4)
+
+
 def test_rfa_blocked_reference():
     """RFA with kernel='blocked' (the lean RFA's fused-kernel reference: flat precision, exponential weight, one pass
     tile by tile, hand-written backward) equals the explicit lean RFA, outputs and every gradient: flat prior and null
