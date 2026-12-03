@@ -126,8 +126,11 @@ def biased_attention(q, k, v, slopes, scale, causal=True):
 
     dev = q.device.type
     mask = _causal_mask(q.shape[2], q.device) if causal else None
+    opts = {} if KERNEL_OPTIONS is None else {"kernel_options": KERNEL_OPTIONS}
+    if not opts and dev == "cuda" and q.dtype == torch.float32 and q.shape[-1] > 32:
+        opts = {"kernel_options": {"BLOCK_M": 64, "BLOCK_N": 32}}   # fp32 at width 64: the default tiles exceed shared memory
     with torch.autocast(device_type=dev, enabled=False):
-        return _flex_fn("bias", dev)(q, k, v, score_mod=mod, block_mask=mask, scale=scale, return_lse=True)
+        return _flex_fn("bias", dev)(q, k, v, score_mod=mod, block_mask=mask, scale=scale, return_lse=True, **opts)
 
 
 def flex_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
