@@ -77,9 +77,9 @@ class MultiheadIsotropicDKA(nn.Module):
         mu_noise = mu                                # sets the initial forcing: sigma^2 = 2 mu v_inf
         if c.zero_decay:                             # mu = 0, with each head's forcing as at its coupled decay
             mu = torch.zeros_like(mu)
+        static = torch.zeros(H, dtype=torch.bool)
         if c.static_heads:                           # the slowest heads become static: mu = 0, omega = 0 (NoPE)
-            static = torch.zeros(H, dtype=torch.bool)
-            static[mu.argsort()[:c.static_heads]] = True
+            static[mu_noise.argsort()[:c.static_heads]] = True       # by the coupled decay (also under zero_decay)
             mu = torch.where(static, torch.zeros_like(mu), mu)
             omega = torch.where(static[:, None], torch.zeros_like(omega), omega)
         if c.learn_rotations:
@@ -118,6 +118,10 @@ class MultiheadIsotropicDKA(nn.Module):
         else:
             sigma_init = inv_softplus(torch.full((H,), c.init_steady_state_var))
         self.sigma_raw = nn.Parameter(sigma_init)
+        # Forcing per head: none in a static head (Sigma_n = eta^2) unless brownian_static, none in a rotating head under
+        # pure_rotation; None = every head keeps its forcing
+        keep = torch.where(static, torch.full((H,), float(c.brownian_static)), torch.full((H,), float(not c.pure_rotation)))
+        self.register_buffer("forcing_mask", keep if (keep != 1).any() else None)
         # test_scale='split': the test's own forcing, parameterized as sigma_raw and starting equal to it
         self.sigma_test_raw = nn.Parameter(sigma_init.clone()) if c.test_scale == "split" else None
         self.eta_raw = nn.Parameter(inv_softplus(torch.full((H,), c.init_measurement_var)))
@@ -170,7 +174,7 @@ class MultiheadIsotropicDKA(nn.Module):
         # --- Length tempering: slope s_h = softplus(raw) > 0 (from 0.01, so it can recover) of tau_h(i) = tau_h + s_h log m_eff,i ---
         if c.length_temper is not None:
             self.temper_slope = nn.Parameter(torch.full((H,), math.log(math.expm1(0.01))))
-            self.register_buffer("temper_mask", (self.mu == 0).float() if c.length_temper == "static" else torch.ones(H))
+            self.register_buffer("temper_mask", static.float() if c.length_temper == "static" else torch.ones(H))
         else:
             self.temper_slope = None
         # --- Step gain alpha_h on dV (output="innovation" and "estimate" alike) ---
@@ -186,6 +190,21 @@ class MultiheadIsotropicDKA(nn.Module):
             self.gain_b = nn.Parameter(torch.full((H,), -6.0))
         else:
             self.gain_u = self.gain_b = None
+        # --- Token-dependent scalars, floor + softplus(.), zero weights and the bias at the parent's value ---
+        eta0 = c.init_measurement_var + c.epsilon
+        self.register_buffer("eta_min_sq", torch.full((H,), math.exp(-5.0) * eta0) if c.key_noise else None)
+        b_eta = inv_softplus(torch.full((H,), eta0 - math.exp(-5.0) * eta0))       # eta_j^2 = eta^2 at the start
+        self.key_noise_proj = self._scalar_proj(b_eta) if c.key_noise == "token" else None
+        if c.key_noise == "magnitude":           # u_j = a_h + b_h m_j, b_h free in sign
+            self.key_noise_a = nn.Parameter(b_eta.clone())
+            self.key_noise_b = nn.Parameter(torch.zeros(H))
+        self.prior_proj = (self._scalar_proj(inv_softplus(torch.full((H,), c.init_prior_weight - 1e-3)))
+                           if c.query_prior else None)
+        if c.query_prior:                        # c_h is unused: a fixed buffer under the same name
+            value = self.log_c.data
+            del self.log_c
+            self.register_buffer("log_c", value)
+        self.step_proj = self._scalar_proj(inv_softplus(torch.ones(H))) if c.token_step else None
 
         # --- Contamination model: beta_h = logit of the prior probability of relevance ---
         self.beta = nn.Parameter(torch.full((H,), c.init_relevance_logit)) if c.weight == "mixture" else None
@@ -202,6 +221,14 @@ class MultiheadIsotropicDKA(nn.Module):
         init_complex_linear_(self.W_k, init_complex_matrix(c.d_model, width), "in")
         init_complex_linear_(self.W_v, init_complex_matrix(c.d_model, width), "in")
         init_complex_linear_(self.W_o, init_complex_matrix(width, c.d_model), "out")
+
+    def _scalar_proj(self, bias):
+        """A per-head scalar from the token: z -> w_h . z + b_h [.., H], zero weights and bias `bias` [H]."""
+        proj = nn.Linear(self.config.d_model, self.config.n_heads)
+        nn.init.zeros_(proj.weight)
+        with torch.no_grad():
+            proj.bias.copy_(bias)
+        return proj
 
     # ------------------------------------------------------------------
 
@@ -224,6 +251,9 @@ class MultiheadIsotropicDKA(nn.Module):
                                else torch.where(mu > 0, 2 * mu * F.softplus(raw), F.softplus(raw)))
         sigma_sq = forcing(self.sigma_raw)
         sigma_sq_test = None if self.sigma_test_raw is None else forcing(self.sigma_test_raw)
+        if self.forcing_mask is not None:
+            sigma_sq = sigma_sq * self.forcing_mask
+            sigma_sq_test = None if sigma_sq_test is None else sigma_sq_test * self.forcing_mask
         eta_sq = F.softplus(self.eta_raw) + c.epsilon
         nu = c.head_dim * F.softplus(self.nu_raw) + 2.0 + c.epsilon
         if c.prior == "tokens":
@@ -311,6 +341,20 @@ class MultiheadIsotropicDKA(nn.Module):
         if self.key_evidence_alpha is not None and key_share is not None:
             a = torch.expm1(self.key_evidence_alpha)
             d_eta = (p["eta_sq"] / (1 + a * key_share) - p["eta_sq"])[:, None]   # [B, 1, N, H]
+        # --- Key noise: eta_j^2 = eta_min^2 + softplus(u_j), entering Sigma_n as its change from eta^2 ---
+        if c.key_noise:
+            if c.key_noise == "token":
+                u = self.key_noise_proj(Z_k)                                    # [B, N, H]
+            else:                                # m_j = |K_j| / sqrt(2 head_dim), rotation-invariant
+                m_j = K.pow(2).mean(dim=(-1, -2)).add(c.epsilon).sqrt()
+                u = self.key_noise_a + self.key_noise_b * m_j
+            eta_j_sq = self.eta_min_sq + F.softplus(u.to(p["eta_sq"].dtype))
+            d_eta = (eta_j_sq - p["eta_sq"])[:, None]                           # [B, 1, N, H]
+        # --- Query prior: log gamma_i^-2 = log(c_min + softplus(w . z_i + b)) - log eta^2 [B, N, H] ---
+        null_q = None
+        if self.prior_proj is not None:
+            c_i = 1e-3 + F.softplus(self.prior_proj(Z_q).to(p["eta_sq"].dtype))
+            null_q = torch.log(c_i) - torch.log(p["eta_sq"])
 
         if c.kernel != "explicit":          # two softmax passes (dka/flex.py); no per-pair diagnostics
             if return_metadata:
@@ -340,7 +384,8 @@ class MultiheadIsotropicDKA(nn.Module):
                 chunk = min(chunk, max(64, (1 << 26) // (B * N * c.n_heads)))
             rows = []
             for i0 in range(0, N, chunk):    # keep the per-pair weights only for the metadata (one block then)
-                r = self._rows(p, t, Q, K, V, V_rot, cos, sin, i0, min(i0 + chunk, N), causal, d_eta, log_gain)
+                r = self._rows(p, t, Q, K, V, V_rot, cos, sin, i0, min(i0 + chunk, N), causal, d_eta, log_gain,
+                               null_q)
                 rows.append(r if return_metadata else (r[0], None, None, None, r[4], None, r[6]))
             dV = torch.cat([r[0] for r in rows], dim=1)
             S_eff = torch.cat([r[4] for r in rows], dim=1)
@@ -349,6 +394,8 @@ class MultiheadIsotropicDKA(nn.Module):
 
         if self.step_gain is not None:
             dV = dV * self.step_gain[:, None, None].to(dV.dtype)                # dV [B, N, H, D, 2]
+        if self.step_proj is not None:                                          # alpha_i per query [B, N, H]
+            dV = dV * F.softplus(self.step_proj(Z_q)).to(dV.dtype)[..., None, None]
         if self.transition_dt is not None:   # advance the new estimate by Phi(dt) = e^{i omega dt}: Phi (V + dV) - V
             theta = p["omega"] * self.transition_dt                             # [H, D]
             dV = rotate(V + dV, torch.cos(theta).to(dV.dtype), torch.sin(theta).to(dV.dtype)) - V
@@ -376,10 +423,11 @@ class MultiheadIsotropicDKA(nn.Module):
         m_eff = torch.where(two_mu > 0, torch.expm1(-two_mu * n) / torch.expm1(-two_mu).clamp_max(-1e-12), n)
         return tau + F.softplus(self.temper_slope) * self.temper_mask * torch.log(m_eff)
 
-    def _rows(self, p, t, Q, K, V, V_rot, cos, sin, i0, i1, causal, d_eta=None, log_gain=None):
+    def _rows(self, p, t, Q, K, V, V_rot, cos, sin, i0, i1, causal, d_eta=None, log_gain=None, null_q=None):
         """The update of queries i0..i1-1 against all keys: (dV, A_hat, null, S, S_eff, m, denom), rows i0..i1-1.
-        d_eta [B, 1, N, H]: each key's change of measurement noise (key_evidence), or None.
-        log_gain [B, 1, N, H]: each key's log gain (key_gain_cap), added to its logit, or None."""
+        d_eta [B, 1, N, H]: each key's change of measurement noise (key_evidence, key_noise), or None.
+        log_gain [B, 1, N, H]: each key's log gain (key_gain_cap), added to its logit, or None.
+        null_q [B, N, H]: each query's null logit log gamma_i^-2 (query_prior), or None (the head's)."""
         c = self.config
         N = K.shape[1]
 
@@ -426,11 +474,10 @@ class MultiheadIsotropicDKA(nn.Module):
             R_sq = dot_residual(Q[:, i0:i1], K, 1.0)
         else:
             R_sq = dka_residual_norm_sq(Q[:, i0:i1], K, E, h, c_noise)
-        if c.qk_norm or c.flat_precision or c.learn_decay or c.residual in ("dot", "dot_noE", "polar_obs"):
-            R_sq = _graph_break(R_sq)
+        R_sq = _graph_break(R_sq)     # always: other variants (static heads, no lift, gates) hit the same NaN
         tau = self._tau(p, t, i0, i1)
         if tau is not None and tau.dim() == 3:
-            tau = tau[:, :, None, :]                                            # [B|1, nq, 1, H]
+            tau = _graph_break(tau[:, :, None, :])                              # [B|1, nq, 1, H]
         if c.weight == "mixture":                                              # w = P(relevant | key)
             Sigma_inf = p["sigma_sq"] / (2 * p["mu"]) + p["eta_sq"]
             K_sq = K.pow(2).sum(dim=(-1, -2))[:, None]
@@ -478,6 +525,8 @@ class MultiheadIsotropicDKA(nn.Module):
             kq = (torch.exp(self.log_m_sq) if c.polar_magnitude == "constant"    # m_i^2 [B, nq, H]
                   else K[:, i0:i1].pow(2).sum(dim=(-1, -2)))
             null_logit = self.log_c + torch.log(kq + c.epsilon) - torch.log(p["eta_sq"] + p["rho_sq"] * kq)
+        if null_q is not None:                                                  # gamma_i^-2 = c_i / eta^2
+            null_logit = null_q[:, i0:i1]
         m = torch.maximum(logits.amax(dim=2), null_logit)                       # [B, nq, H]
         A = torch.exp(logits - m[:, :, None, :])
         null = torch.exp(null_logit - m)                                        # gamma^-2 e^{-m}

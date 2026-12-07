@@ -103,6 +103,12 @@ PRESETS = {
     "B1.I": dict(use_rope=True, use_alibi=False, baseline_output="innovation"),     # RoPE, innovation output
     "B1.I.null": dict(use_rope=True, use_alibi=False, baseline_output="innovation",  # + null slot holding V_i
                       baseline_null=True),
+    # Token-dependent twins of DKA's .gate / .cq / .etaj: a step alpha_i on the output (B1.gate, B1.I.gate), a null
+    # weight n_i per query (B1.I.nullq, against B1.I.null), a bias per key (B1.kbias)
+    "B1.gate": dict(use_rope=True, use_alibi=False, baseline_gate=True),
+    "B1.I.gate": dict(use_rope=True, use_alibi=False, baseline_output="innovation", baseline_gate=True),
+    "B1.I.nullq": dict(use_rope=True, use_alibi=False, baseline_output="innovation", baseline_null_query=True),
+    "B1.kbias": dict(use_rope=True, use_alibi=False, baseline_key_bias=True),
     "B10":  dict(use_rope=False, use_alibi=False, use_sc_linear_bias=True,          # B5 + softmax plus one: DKA
                  use_SC_RoPE=True, damping=5.0, use_softmax_one=True),             # without the noise model
     # --- RFA models ---
@@ -252,6 +258,11 @@ PRESETS = {
 #   .stest    the match tested against its own Sigma_test with a separate forcing, starting equal to DKA's
 #   .kgain    a capped gain per key (at most 10 nats), log g_j = 10 sigmoid(u_h . K_j + b_h) from the unrotated key,
 #             on its information only: strong keys can rise above the null slot (far recall), the test unchanged
+#   .etaj     per-key measurement noise from the key's token, eta_j^2 = e^-5 eta_0^2 + softplus(w . z_j + b), in Sigma_n
+#             (bias and test; the null slot keeps gamma^-2 = c_h / eta^2), from eta^2; .etak the same from the key's magnitude,
+#             softplus(a_h + b_h |K_j| / sqrt(2 d_h))
+#   .cq       per-query prior strength c_i = 1e-3 + softplus(w . z_i + b) in place of c_h, from c = 1
+#   .gate     per-query step alpha_i = softplus(w . z_i + b) on dV, from 1 (RoPE twins: B1.gate, B1.I.gate)
 #   .lmu      learned decay per head, from the coupling b = 1: fully covered heads free (horizon <= L), others b >= 1
 #   .lmu.mid  .lmu with the uncovered heads also free to slow down to horizon L / 2 (E(L) <= e^-2), if not already
 #             slower: at b = 1 the middle heads (horizons 100, 32) may slow, the slow ones (3162, 1000, 316) may not;
@@ -274,6 +285,8 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
               "mtest": dict(dka_test_scale="measurement"), "stest": dict(dka_test_scale="split"),
               "lmu": dict(dka_learn_decay=True),
               "kgain": dict(dka_key_gain_cap=10.0),
+              "etaj": dict(dka_key_noise="token"), "etak": dict(dka_key_noise="magnitude"),
+              "cq": dict(dka_query_prior=True), "gate": dict(dka_token_step=True),
               "lmu.mid": dict(dka_learn_decay=True, dka_learn_decay_cap=0.5, dka_learn_decay_param="log",
                               dka_learn_decay_init=0.1, train_decay_lr_scale=0.1),
               "lean": dict(dka_flat_precision=True, use_robust_weight=False),
@@ -393,6 +406,9 @@ for _n, _tag in ((1, "static.ts"), (2, "static2.ts")):
     PRESETS.setdefault(f"D3.b1.lean.p512.h6.wd.{_tag}", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_static_heads=_n, dka_length_temper="static"))   # Triton
     # the same with Brownian heads (static + the forcing of their coupled decay, Sigma = eta^2 + sigma^2 dt, KERPLE-like)
     PRESETS.setdefault(f"D3.b1.lean.p512.h6.wd.{_tag.replace('static', 'brown')}", dict(PRESETS[f"D3.b1.lean.p512.h6.wd.{_tag}"], dka_brownian_static=True, dka_kernel="explicit"))   # Sigma grows with lag: explicit only
+PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ts.nd", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ts"], dka_zero_decay=True))   # no decay (mu = 0 in every head), otherwise static.ts: is decay needed beyond the static head?
+PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static4.ts.nd", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ts.nd"], dka_static_heads=4))   # no decay, the 4 heads with no full rotation within L = 512 static: does seeing a full period suffice?
+PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static4.ts", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_static_heads=4, dka_length_temper="static"))   # its pair with decay: the 4 heads static, the rotating heads keep the coupled decay
 PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd.static.ta", dict(PRESETS["D3.b1.lean.p512.h1.5.wd.static"], dka_length_temper="all"))   # Triton (per-row kappa, 2026-12-03)
 for _tag, _f in (("h0.75", 0.125), ("h3", 0.5)):   # the horizon under the full recipe (added 2026-12-02)
     PRESETS.setdefault(f"D3.b1.lean.p512.{_tag}.gpt3", dict(PRESETS["D3.b1.lean.p512.h1.5.gpt3"], rope_base=1e4 * _f ** (8 / 7)))
@@ -464,6 +480,26 @@ for _base, _key in (("B1", "B1"), ("B2", "B2"), ("D3.b1.r1e4", "D3.b1")):
 _n_static = lambda H, L: sum(1e4 ** ((H - 1 - j) / H) > L for j in range(H))
 for _key in ("B1.p512", "B2.p512", "D3.b1.lean.p512.h1.5"):
     PRESETS.setdefault(f"{_key}.nl", dict(PRESETS[f"{_key}.gpt3"], no_lift=True))
+# The direct comparison with the standard 19.4M WikiText-103 models (added 2026-12-03): RoPE, ALiBi, DKA, RFA of the
+# extrapolation table with only no_lift (d -> d projections, one frequency per coordinate), everything else as there;
+# DKA-S is DKA with its 2 heads of horizon > 512 static and tempered (no lifted counterpart).
+for _key in ("B1", "B2", "D3.b1.r1e4", "M3.b1.r1e4"):
+    PRESETS.setdefault(f"{_key}.nl", dict(PRESETS[_key], no_lift=True))
+PRESETS.setdefault("D3.b1.r1e4.S.nl", dict(PRESETS["D3.b1.r1e4.nl"], dka_static_heads=_n_static(8, 512)))
+# Static heads x decay on the standard 19.4M setup (WikiText-103, the extrapolation-table DKA, lifted; added
+# 2026-12-04): the n slowest heads static (heads 0..n-1, mu = sigma^2 = 0, omega = 0; 4 = every head with no full
+# rotation within L = 512),
+# tempered in the static heads only (the default); .nd: pure rotation in the other heads (no decay and no forcing:
+# Sigma_n = eta^2 at every lag), the static heads as in S<n>. n = 0: D3.b1.r1e4 and D3.b1.r1e4.S0.nd (unlike .mu0,
+# which keeps the forcing, so Sigma_n grows with lag).
+PRESETS.setdefault("D3.b1.r1e4.S0.nd", dict(PRESETS["D3.b1.r1e4"], dka_zero_decay=True, dka_pure_rotation=True))
+for _n in (1, 2, 4):
+    PRESETS.setdefault(f"D3.b1.r1e4.S{_n}", dict(PRESETS["D3.b1.r1e4"], dka_static_heads=_n))
+    PRESETS.setdefault(f"D3.b1.r1e4.S{_n}.nd", dict(PRESETS[f"D3.b1.r1e4.S{_n}"], dka_zero_decay=True,
+                                                   dka_pure_rotation=True))
+    if _n <= 2:   # Brownian static heads: they keep their coupled forcing, Sigma_n = eta^2 + sigma^2 dt
+        PRESETS.setdefault(f"D3.b1.r1e4.S{_n}.br", dict(PRESETS[f"D3.b1.r1e4.S{_n}"], dka_brownian_static=True))
+PRESETS.setdefault("D3.b1.r1e4.trans", dict(PRESETS["D3.b1.r1e4"], dka_transition=True))   # + the linear transition Phi(dt) on the output (learned dt per layer), standard setup
 PRESETS.setdefault("D3.b1.lean.p512.S.nl", dict(PRESETS["D3.b1.lean.p512.h1.5.nl"], rope_base=1e4,
                                                 dka_static_heads=_n_static(8, 512)))
 PRESETS.setdefault("M3.b1.p512.nl", dict(PRESETS["M3.b1.r1e4"], **_PGS, **_PP, **_PP_RECIPE, dka_kernel="flex",

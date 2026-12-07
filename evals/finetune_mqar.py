@@ -15,8 +15,16 @@ is unaffected, since its sequences fit in the window.
 
 usage: python evals/finetune_mqar.py <out.txt> <name=run_dir[:swa]> [...] [--steps 2000] [--lr 1e-4] [--batch-size 16]
            [--train-pairs 4,8,16,32] [--eval-pairs 8,32] [--trials 128] [--scratch] [--save]
+           [--task mqar|update|hop] [--all-gaps]
 --scratch trains the same architecture from random initialization instead of the checkpoint; --save writes the
 fine-tuned weights to <run_dir>/mqar_<N>steps.pt.
+
+Probes of a lag-invariant (static) retrieval head, fine-tuned and evaluated on the task itself:
+  --task update  every key is rebound after INNER_GAP tokens; the answer is the latest value, so with the gap beyond
+                 512 both bindings are out of the window and only a recency preference separates them (the superseded
+                 value's rate is reported too)
+  --task hop     two lookups: k -> m, then m -> v (both blocks beyond the window at gaps > 512)
+  --all-gaps     every gap at every N (load: 64-120 pairs beyond the window)
 """
 import os as _os, sys as _sys
 _ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
@@ -39,71 +47,110 @@ GAPS = (0, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072)
 SEQ_LEN, PREFIX, N_SYMBOLS = 512, 16, 512
 
 
+INNER_GAP = 64       # update / hop: filler between the first two blocks at evaluation (the gap is the second one)
+N_BLOCKS = {"mqar": 1, "update": 2, "hop": 2}   # pair blocks before the query block
+
+
 def symbol_sets(seed=0):
-    """Two disjoint sets of N_SYMBOLS token ids (keys, values) from the common part of the GPT-2 vocabulary."""
+    """Three disjoint sets of N_SYMBOLS token ids (keys, values, the middle symbols of --task hop) from the common
+    part of the GPT-2 vocabulary; keys and values are those of the original two-set draw."""
     g = torch.Generator().manual_seed(seed)
-    ids = torch.randperm(20000 - 256, generator=g)[:2 * N_SYMBOLS] + 256
-    return ids[:N_SYMBOLS], ids[N_SYMBOLS:]
+    ids = torch.randperm(20000 - 256, generator=g)[:3 * N_SYMBOLS] + 256
+    return ids[:N_SYMBOLS], ids[N_SYMBOLS:2 * N_SYMBOLS], ids[2 * N_SYMBOLS:]
 
 
-def make_sequence(stream, keys, vals, n_pairs, gap, prefix, g):
-    """(input_ids [L], labels [L]) with labels = -100 except at the values of the query block."""
-    kv = torch.randperm(N_SYMBOLS, generator=g)[:n_pairs], torch.randperm(N_SYMBOLS, generator=g)[:n_pairs]
-    k, v = keys[kv[0]], vals[kv[1]]
-    pairs = torch.stack([k, v], 1).flatten()
+def _pairs(a, b):
+    return torch.stack([a, b], 1).flatten()
+
+
+def make_sequence(stream, syms, n_pairs, gaps, prefix, g, task="mqar"):
+    """(input_ids [L], labels [L], stale [L]): labels = -100 except at the values of the query block; stale holds the
+    superseded value there (--task update; -100 otherwise). gaps: the filler after each pair block.
+    mqar:   [prefix] k v ... [gap] q-block
+    update: [prefix] k v ... [gap0] k v' ... (every key rebound, new order) [gap1] q-block, answer v'
+    hop:    [prefix] k m ... [gap0] m v ... (new order) [gap1] q-block k v, answer v (two lookups)"""
+    keys, vals, mids = syms
+    if task == "mqar":   # the original draw order: the same sequences as before the other tasks existed
+        kv = torch.randperm(N_SYMBOLS, generator=g)[:n_pairs], torch.randperm(N_SYMBOLS, generator=g)[:n_pairs]
+        k, v = keys[kv[0]], vals[kv[1]]
+        blocks, stale = [_pairs(k, v)], None
+    else:
+        k = keys[torch.randperm(N_SYMBOLS, generator=g)[:n_pairs]]
+        vv = vals[torch.randperm(N_SYMBOLS, generator=g)[:2 * n_pairs]]
+        p2 = torch.randperm(n_pairs, generator=g)
+        if task == "update":
+            v, stale = vv[n_pairs:], vv[:n_pairs]
+            blocks = [_pairs(k, stale), _pairs(k[p2], v[p2])]
+        else:
+            m, v, stale = mids[torch.randperm(N_SYMBOLS, generator=g)[:n_pairs]], vv[:n_pairs], None
+            blocks = [_pairs(k, m), _pairs(m[p2], v[p2])]
     perm = torch.randperm(n_pairs, generator=g)
-    query = torch.stack([k[perm], v[perm]], 1).flatten()
-    o = int(torch.randint(0, len(stream) - prefix - gap - 1, (1,), generator=g))
-    filler = stream[o:o + prefix + gap]
-    x = torch.cat([filler[:prefix], pairs, filler[prefix:], query])
-    labels = torch.full_like(x, -100)
+    query = _pairs(k[perm], v[perm])
+    o = int(torch.randint(0, len(stream) - prefix - sum(gaps) - 1, (1,), generator=g))
+    filler = stream[o:o + prefix + sum(gaps)]
+    parts, c = [filler[:prefix]], prefix
+    for block, gap in zip(blocks, gaps):
+        parts += [block, filler[c:c + gap]]
+        c += gap
+    x = torch.cat(parts + [query])
+    labels, st = torch.full_like(x, -100), torch.full_like(x, -100)
     labels[-2 * n_pairs + 1::2] = x[-2 * n_pairs + 1::2]              # the values of the query block
-    return x, labels
+    if stale is not None:
+        st[-2 * n_pairs + 1::2] = stale[perm]
+    return x, labels, st
 
 
-def train_batch(stream, keys, vals, train_pairs, batch_size, g):
+def train_batch(stream, syms, train_pairs, batch_size, g, task="mqar"):
     xs, ys = [], []
     for _ in range(batch_size):
         n = train_pairs[int(torch.randint(len(train_pairs), (1,), generator=g))]
-        free = SEQ_LEN - 4 * n
-        prefix = int(torch.randint(0, free + 1, (1,), generator=g))  # gap uniform over 0..free
-        x, y = make_sequence(stream, keys, vals, n, free - prefix, prefix, g)
+        free = SEQ_LEN - 2 * n * (N_BLOCKS[task] + 1)
+        if task == "mqar":
+            prefix = int(torch.randint(0, free + 1, (1,), generator=g))  # gap uniform over 0..free
+            gaps = [free - prefix]
+        else:   # prefix and gaps a uniform split of the free length
+            cuts = torch.randint(0, free + 1, (2,), generator=g).sort().values.tolist()
+            prefix, gaps = cuts[0], [cuts[1] - cuts[0], free - cuts[1]]
+        x, y, _ = make_sequence(stream, syms, n, gaps, prefix, g, task)
         xs.append(x)
         ys.append(y)
     return torch.stack(xs), torch.stack(ys)
 
 
-def eval_gaps(n):
-    """Gaps evaluated at n pairs: every gap for n <= 32 (beyond 512 is extrapolation); for more pairs only the gaps
-    whose sequence fits in the training length (the within-window test at high load)."""
-    return [gap for gap in GAPS if n <= 32 or PREFIX + 4 * n + gap <= SEQ_LEN]
+def eval_gaps(n, task="mqar", all_gaps=False):
+    """Gaps evaluated at n pairs: every gap for n <= 32 or all_gaps (beyond 512 is extrapolation); for more pairs
+    only the gaps whose sequence fits in the training length (the within-window test at high load)."""
+    used = PREFIX + 2 * n * (N_BLOCKS[task] + 1) + (INNER_GAP if N_BLOCKS[task] > 1 else 0)
+    return [gap for gap in GAPS if n <= 32 or all_gaps or used + gap <= SEQ_LEN]
 
 
 @torch.no_grad()
-def evaluate(model, stream, keys, vals, eval_pairs, trials, swa, dev, max_tokens=4096):
-    """{(n_pairs, gap): (accuracy, mean probability of the value, mean cross-entropy of the value in nats)} on the
-    query values."""
+def evaluate(model, stream, syms, eval_pairs, trials, swa, dev, task="mqar", all_gaps=False, max_tokens=4096):
+    """{(n_pairs, gap): (accuracy, mean probability of the value, mean cross-entropy of the value in nats, fraction
+    predicting the superseded value (update; 0 otherwise))} on the query values."""
     model.eval()
     ev.CUT.update(policy="uniform" if swa else None, W=512, kept=[])
     out = {}
     for n in eval_pairs:
-        for gap in eval_gaps(n):
+        for gap in eval_gaps(n, task, all_gaps):
             g = torch.Generator().manual_seed(1000 + 7 * n + gap)    # the same sequences for every model
-            correct = prob = nll = count = 0
-            batch = max(1, max_tokens // (PREFIX + gap + 4 * n))      # full-vocabulary logits dominate memory
+            gaps = [gap] if task == "mqar" else [INNER_GAP, gap]
+            correct = prob = nll = stale = count = 0
+            batch = max(1, max_tokens // (PREFIX + sum(gaps) + 2 * n * (N_BLOCKS[task] + 1)))   # logits dominate
             for b0 in range(0, trials, batch):
-                xs, ys = zip(*(make_sequence(stream, keys, vals, n, gap, PREFIX, g)
-                               for _ in range(min(batch, trials - b0))))
-                x, y = torch.stack(xs).to(dev), torch.stack(ys).to(dev)
+                xs, ys, ss = zip(*(make_sequence(stream, syms, n, gaps, PREFIX, g, task)
+                                   for _ in range(min(batch, trials - b0))))
+                x, y, s = torch.stack(xs).to(dev), torch.stack(ys).to(dev), torch.stack(ss).to(dev)
                 logits, _ = model(x)
                 pred_pos = (y[:, 1:] != -100)                        # logits at t predict token t + 1
                 lg, tgt = logits[:, :-1][pred_pos].float(), y[:, 1:][pred_pos]
                 correct += int((lg.argmax(-1) == tgt).sum())
+                stale += int((lg.argmax(-1) == s[:, 1:][pred_pos]).sum())
                 logp = lg.log_softmax(-1).gather(1, tgt[:, None])
                 prob += float(logp.exp().sum())
                 nll -= float(logp.sum())
                 count += tgt.numel()
-            out[n, gap] = (correct / count, prob / count, nll / count)
+            out[n, gap] = (correct / count, prob / count, nll / count, stale / count)
     ev.CUT.update(policy=None)
     model.train()
     return out
@@ -121,8 +168,8 @@ def format_table(name, stage, res, eval_pairs, scale=100.0, fmt=".1f"):
 def main():
     argv = sys.argv[1:]
     opt = {"--steps": "2000", "--lr": "1e-4", "--batch-size": "16", "--train-pairs": "4,8,16,32",
-           "--eval-pairs": "8,32", "--trials": "128"}
-    flags = {f: f in argv for f in ("--scratch", "--save")}
+           "--eval-pairs": "8,32", "--trials": "128", "--task": "mqar"}
+    flags = {f: f in argv for f in ("--scratch", "--save", "--all-gaps")}
     argv = [a for a in argv if a not in flags]
     for k in list(opt):
         if k in argv:
@@ -133,22 +180,24 @@ def main():
     steps, lr, bs = int(opt["--steps"]), float(opt["--lr"]), int(opt["--batch-size"])
     train_pairs = [int(x) for x in opt["--train-pairs"].split(",")]
     eval_pairs = [int(x) for x in opt["--eval-pairs"].split(",")]
-    trials = int(opt["--trials"])
+    trials, task, all_gaps = int(opt["--trials"]), opt["--task"], flags["--all-gaps"]
+    assert task in N_BLOCKS, task
     dev = torch.device("cuda")
 
     tok = load_tokenizer()
     train_stream = test_blocks("wikitext103", tok, SEQ_LEN, "datasets", 4, split="validation").flatten()
     test_stream = test_blocks("wikitext103", tok, SEQ_LEN, "datasets", 4).flatten()
-    keys, vals = symbol_sets()
+    syms = symbol_sets()
 
     hdr = f"{'model':<12}{'stage':<8}{'pairs':<6}" + "".join(f"{g:>7}" for g in GAPS)
-    lines = [f"MQAR accuracy (%) on query values vs gap; fine-tuned {steps} steps x {bs} sequences of {SEQ_LEN} "
-             f"tokens, N in {train_pairs}, lr {lr}{', from scratch' if flags['--scratch'] else ''}; "
-             f"{trials} test sequences per cell", hdr]
+    lines = [f"{'MQAR' if task == 'mqar' else f'MQAR --task {task} (inner gap {INNER_GAP})'} accuracy (%) on query "
+             f"values vs gap; fine-tuned {steps} steps x {bs} sequences of {SEQ_LEN} tokens, N in {train_pairs}, "
+             f"lr {lr}{', from scratch' if flags['--scratch'] else ''}; {trials} test sequences per cell", hdr]
     print("\n".join(lines), flush=True)
     prob_lines = ["", "mean probability of the correct value (final)", hdr]
     nll_lines = ["", "mean cross-entropy of the correct value, nats (final; before fine-tuning in the 'before' rows)",
                  hdr]
+    stale_lines = ["", "predicting the superseded value (%, final)", hdr] if task == "update" else []
     for name, path in runs:
         swa = path.endswith(":swa")
         path = path[:-4] if swa else path
@@ -158,12 +207,15 @@ def main():
         seed_everything(2025)
         model = build_language_model(args).to(dev)
         if not flags["--scratch"]:
-            model.load_state_dict(ckpt["model_state_dict"])
+            # checkpoints older than a config-derived buffer (e.g. forcing_mask) keep the freshly built value
+            res = model.load_state_dict(ckpt["model_state_dict"], strict=False)
+            params = dict(model.named_parameters())
+            assert not res.unexpected_keys and not [k for k in res.missing_keys if k in params], res
         for m in model.modules():
             if isinstance(m, (MultiheadIsotropicDKA, MultiheadIsotropicRFA, MultiHeadAttentionLayer)):
                 m.register_forward_pre_hook(lambda mod, inp: ev.CUT.update(layer=mod))
 
-        res0 = evaluate(model, test_stream, keys, vals, eval_pairs, trials, swa, dev)
+        res0 = evaluate(model, test_stream, syms, eval_pairs, trials, swa, dev, task, all_gaps)
         rows = format_table(name, "before", {k: v[0] for k, v in res0.items()}, eval_pairs)
         lines += rows
         nll_lines += format_table(name, "before", {k: v[2] for k, v in res0.items()}, eval_pairs, 1.0, ".3f")
@@ -178,7 +230,7 @@ def main():
         model.train()
         t0, run_loss = time.time(), 0.0
         for step in range(steps):
-            x, y = train_batch(train_stream, keys, vals, train_pairs, bs, g)
+            x, y = train_batch(train_stream, syms, train_pairs, bs, g, task)
             loss, _ = model.loss(x.to(dev), y.to(dev), causal=True)
             opt_.zero_grad()
             loss.backward()
@@ -192,11 +244,14 @@ def main():
                 run_loss = 0.0
 
         model.backbone._compiled_call_impl = None                     # eager again for the varying eval lengths
-        res = evaluate(model, test_stream, keys, vals, eval_pairs, trials, swa, dev)
+        res = evaluate(model, test_stream, syms, eval_pairs, trials, swa, dev, task, all_gaps)
         rows = format_table(name, "after", {k: v[0] for k, v in res.items()}, eval_pairs)
         lines += rows
         prob_lines += format_table(name, "after", {k: v[1] for k, v in res.items()}, eval_pairs, 1.0, ".3f")
         nll_lines += format_table(name, "after", {k: v[2] for k, v in res.items()}, eval_pairs, 1.0, ".3f")
+        if stale_lines:
+            stale_lines += format_table(name, "after", {k: v[3] for k, v in res.items()}, eval_pairs)
+            rows += stale_lines[-len(eval_pairs):]
         print("\n".join(rows), flush=True)
         if flags["--save"]:
             torch.save({"model_state_dict": model.state_dict(), "args": args},
@@ -204,7 +259,7 @@ def main():
         del model, opt_
         torch.cuda.empty_cache()
         with open(out_path, "w") as f:                                # rewritten after every model
-            f.write("\n".join(lines + prob_lines + nll_lines) + "\n")
+            f.write("\n".join(lines + stale_lines + prob_lines + nll_lines) + "\n")
 
 
 if __name__ == "__main__":

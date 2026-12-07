@@ -70,8 +70,21 @@ class MultiHeadAttentionLayer(nn.Module):
         if c.learned_null:
             self.null_logit = nn.Parameter(torch.zeros(1, c.n_heads, 1, 1))   # b_h: the null slot holds V_i
 
+        # Token-dependent scalars per head (zero weights): gate alpha_i (from 1), null weight n_i (from 1), key bias
+        # (from 0)
+        self.gate_proj = self._scalar_proj(math.log(math.e - 1)) if c.gate else None
+        self.null_proj = self._scalar_proj(math.log(math.expm1(1 - 1e-3))) if c.query_null else None
+        self.key_bias_proj = self._scalar_proj(0.0) if c.key_bias else None
+
         if c.qk_norm:                # g_h of the score g_h cos(q, k)
             self.log_qk_gain = nn.Parameter(torch.full((1, c.n_heads, 1, 1), 0.5 * math.log(self.head_dim)))
+
+    def _scalar_proj(self, bias):
+        """A per-head scalar from the token: x -> w_h . x + b_h [B, L, H], zero weights and bias `bias`."""
+        proj = nn.Linear(self.config.d_model, self.config.n_heads)
+        nn.init.zeros_(proj.weight)
+        nn.init.constant_(proj.bias, bias)
+        return proj
 
     def forward(self, x, t_measure=None, causal=True, return_metadata=False):
         """
@@ -101,9 +114,18 @@ class MultiHeadAttentionLayer(nn.Module):
         if c.kernel == "fused":
             context = self._fused(Q, K, V, causal).transpose(1, 2).reshape(B, L, c.width)
             return self.output_projection(context), {"attn_mat": None}
+        token = lambda proj: proj(x).transpose(1, 2)[..., None]                    # [B, H, L, 1]
+        log_null = (torch.log(1e-3 + F.softplus(token(self.null_proj))).to(Q.dtype)
+                    if self.null_proj is not None else None)
+        key_bias = ((F.softplus(token(self.key_bias_proj)) - math.log(2)).transpose(-2, -1).to(Q.dtype)
+                    if self.key_bias_proj is not None else None)                  # [B, H, 1, L]
         chunk = self.query_chunk if self.query_chunk and L > self.query_chunk else L
-        rows = [self._rows(Q, K, V, i0, min(i0 + chunk, L), causal) for i0 in range(0, L, chunk)]
-        context = torch.cat([r[0] for r in rows], dim=2).transpose(1, 2).reshape(B, L, c.width)
+        rows = [self._rows(Q, K, V, i0, min(i0 + chunk, L), causal, log_null, key_bias)
+                for i0 in range(0, L, chunk)]
+        context = torch.cat([r[0] for r in rows], dim=2)                          # [B, H, L, D_head]
+        if self.gate_proj is not None:                                            # alpha_i per query and head
+            context = context * F.softplus(token(self.gate_proj)).to(context.dtype)
+        context = context.transpose(1, 2).reshape(B, L, c.width)
         attn_weights = rows[0][1] if len(rows) == 1 else None   # the full matrix only without chunking
         return self.output_projection(context), {"attn_mat": attn_weights}
 
@@ -139,8 +161,9 @@ class MultiHeadAttentionLayer(nn.Module):
             context = context - mass * V
         return context
 
-    def _rows(self, Q, K, V, i0, i1, causal):
-        """Attention of queries i0..i1-1 over all keys (Q, K, V: [B, H, L, D_head]): (context rows, weights)."""
+    def _rows(self, Q, K, V, i0, i1, causal, log_null=None, key_bias=None):
+        """Attention of queries i0..i1-1 over all keys (Q, K, V: [B, H, L, D_head]): (context rows, weights).
+        log_null [B, H, L, 1]: each query's null logit (query_null); key_bias [B, H, 1, L]: each key's bias."""
         c = self.config
         L = K.shape[2]
         scores = torch.matmul(Q[:, :, i0:i1], K.transpose(-2, -1)) / math.sqrt(self.head_dim)
@@ -157,6 +180,8 @@ class MultiHeadAttentionLayer(nn.Module):
             p = self.kerple_p.clamp(min=0.01).view(1, -1, 1, 1)
             a = self.kerple_a.clamp(min=0.01).view(1, -1, 1, 1)
             scores = scores - p * torch.log1p(a * dist)
+        if key_bias is not None:
+            scores = scores + key_bias
         if causal:
             scores = scores.masked_fill(pos[None, :] > pos[i0:i1, None], float("-inf"))
 
@@ -164,6 +189,8 @@ class MultiHeadAttentionLayer(nn.Module):
             attn_weights = softmax_plus_one(scores)
         elif c.learned_null:                         # null logit b_h, whose value is V_i (enters below)
             attn_weights = softmax_plus_one(scores, self.null_logit)
+        elif log_null is not None:                   # null logit log n_i per query, value V_i
+            attn_weights = softmax_plus_one(scores, log_null[:, :, i0:i1])
         else:
             attn_weights = F.softmax(scores, dim=-1)
         if c.decay_damping is not None:

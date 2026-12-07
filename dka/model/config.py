@@ -27,6 +27,12 @@ class AttentionConfig:
         learned_null:  innovation only: a null slot with value V_i and a learned logit b_h per head (init 0), so
                        the output is sum_j w_j (V_j - V_i) with sum_j w_j = 1 - w_null (DKA's null: the current
                        estimate, against softmax_plus_one's zero)
+        gate:          a step alpha_i = softplus(w_h . x_i + b_h) per query and head on the attention output before
+                       W_o (after the innovation's - V_i), from 1 (zero weights)
+        query_null:    innovation only: a null slot with value V_i and weight n_i = 1e-3 + softplus(w_h . x_i + b_h)
+                       per query (logit log n_i), from n = 1 (logit 0, as learned_null at init)
+        key_bias:      a bias softplus(w_h . x_j + b_h) - log 2 per key and head added to every logit for key j, from
+                       0 (zero weights, b = 0): the content-dependent key precision of DKA's key_noise, for dot products
         qk_norm:       unit-normalize queries and keys after the rotation; the score is g_h cos(q, k) with a learned
                        gain per head (log-parameterized, init sqrt(head_dim)): the directional test of polar DKA,
                        bounded for every key
@@ -56,6 +62,9 @@ class AttentionConfig:
     bias_slope_scale: float = 1.0
     output: Literal["estimate", "innovation"] = "estimate"
     learned_null: bool = False
+    gate: bool = False
+    query_null: bool = False
+    key_bias: bool = False
     qk_norm: bool = False
     kernel: Literal["explicit", "fused"] = "explicit"
 
@@ -68,6 +77,10 @@ class AttentionConfig:
             raise ValueError(f"output must be 'estimate' or 'innovation', got {self.output!r}")
         if self.learned_null and (self.output != "innovation" or self.softmax_plus_one):
             raise ValueError("learned_null needs output='innovation' and no softmax_plus_one")
+        if self.query_null and (self.output != "innovation" or self.softmax_plus_one or self.learned_null):
+            raise ValueError("query_null needs output='innovation', no softmax_plus_one and no learned_null")
+        if (self.gate or self.query_null or self.key_bias) and self.kernel != "explicit":
+            raise ValueError("gate, query_null and key_bias need kernel='explicit'")
         if self.width % self.n_heads != 0:
             raise ValueError(f"width={self.width} is not divisible by n_heads={self.n_heads}")
         if self.rope not in (None, "rope", "sc_rope", "xpos"):

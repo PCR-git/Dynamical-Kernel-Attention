@@ -242,12 +242,12 @@ class DKAConfig:
     # type VII likelihood). -log Sigma and the null slot are not tempered, so S stays the information, a <= 1/Sigma,
     # and one agreeing token still takes the step 1 / (1 + c_h).
     temperature: bool = False
-    # --- Static heads (paper, Appendix "Static Heads"): the static_heads slowest heads get mu = 0 and omega = 0 (NoPE,
-    # E = 1 at every lag; with flat precision there is no forcing either) ---
+    # --- Static heads (paper, Appendix "Static Heads"): the static_heads slowest heads get mu = 0, omega = 0 and no
+    # forcing (sigma^2 = 0: NoPE, E = 1 and Sigma_n = eta^2 at every lag) ---
     static_heads: int = 0
     # Brownian static heads (KERPLE-like, the (0, 0, +) regime): the static heads keep the forcing of their coupled
     # decay, sigma^2 = 2 mu v_inf, so Sigma_n = eta^2 + sigma^2 dt grows linearly with lag even under flat precision
-    # (a recency bias -log Sigma_n and a looser test at long lags). Needs static_heads >= 1, flat_precision, explicit
+    # (a recency bias -log Sigma_n and a looser test at long lags). Needs static_heads >= 1 and kernel='explicit'
     brownian_static: bool = False
     # --- Length tempering (eq:tempering): tau_h(i) = delta_h + s_h log m_eff,i, m_eff,i = sum_{j <= i} E_ij^2 (i + 1 in
     # a static head, saturating at the memory length in a decaying one), delta_h = the learned tau_h, s_h = softplus(raw)
@@ -312,6 +312,9 @@ class DKAConfig:
     # Zero decay: mu = 0 in every head (rotation only, E = h = 1), keeping the forcing sigma^2 = 2 mu_h v_inf of each
     # head's coupled decay, so Sigma_n = eta^2 + sigma^2 dt grows linearly with lag (a random walk, not stationary)
     zero_decay: bool = False
+    # Pure rotation (with zero_decay): no forcing in the rotating (non-static) heads either, so their Sigma_n = eta^2
+    # at every lag (rotation alone, no damping by lag); static heads keep theirs
+    pure_rotation: bool = False
     # Plain values: each key's estimate is U v_j itself instead of the unbiased U v_j / E (weight A E^2 on U v_j
     # instead of A E), so the weights on the values sum to at most one, as in softmax attention (the polar value path)
     plain_values: bool = False
@@ -324,6 +327,17 @@ class DKAConfig:
     # case weight of the M-estimator (notes/mm_derivation.tex): a strong key can raise its own evidence above the null
     # slot (far recall), and the eviction bound still holds with a <= g_max / Sigma_n per key. None: no gain
     key_gain_cap: Optional[float] = None
+    # Token-dependent scalars per head, each floor + softplus(...) and starting at the parent's value (zero weights):
+    # key_noise: each key's measurement noise eta_j^2 = e^-5 eta_0^2 + softplus(u_j) in Sigma_n (the -log Sigma_n bias
+    # and the test; the null slot keeps gamma^-2 = c_h / eta^2 with the head's eta), u_j = w_h . z_j + b_h from the
+    # key's token ("token") or a_h + b_h m_j from its magnitude m_j = |K_j| / sqrt(2 head_dim) ("magnitude"); None:
+    # the head's eta^2
+    key_noise: Optional[Literal["token", "magnitude"]] = None
+    # query_prior: each query's prior strength c_i = 1e-3 + softplus(w_h . z_i + b_h), gamma_i^-2 = c_i / eta^2, in
+    # place of c_h (prior="tokens")
+    query_prior: bool = False
+    # token_step: each query's step alpha_i = softplus(w_h . z_i + b_h) on dV (from 1), in place of a per-head gain
+    token_step: bool = False
     # Test scale: "sigma_n" tests the residual against its full variance Sigma_n (the paper); "measurement" tests it
     # against the measurement noise eta^2 alone, w(R^2 / (nu eta^2)), while the influence keeps 1/Sigma_n; "split"
     # tests it against Sigma_test = v_inf,test (1 - E^2) + eta^2 with its own forcing, initialized equal to the
@@ -402,8 +416,10 @@ class DKAConfig:
                              "query)")
         if self.length_temper == "static" and self.static_heads < 1:
             raise ValueError("length_temper='static' needs static_heads >= 1")
-        if self.brownian_static and (self.static_heads < 1 or not self.flat_precision or self.kernel != "explicit"):
-            raise ValueError("brownian_static needs static_heads >= 1, flat_precision and kernel='explicit'")
+        if self.pure_rotation and not self.zero_decay:
+            raise ValueError("pure_rotation removes the forcing of rotating heads under zero_decay; set zero_decay")
+        if self.brownian_static and (self.static_heads < 1 or self.kernel != "explicit"):
+            raise ValueError("brownian_static needs static_heads >= 1 and kernel='explicit'")
         if self.lean_params and (not self.flat_precision or self.robust_weight or not self.temperature
                                  or self.key_evidence or self.residual != "euclidean"):
             raise ValueError("lean_params needs flat_precision, the exponential weight, temperature=True, the "
@@ -412,6 +428,17 @@ class DKAConfig:
             raise ValueError("far_evidence needs kernel='explicit' (the fused kernels have no T accumulator)")
         if self.key_gain_cap is not None and (self.key_gain_cap <= 0 or self.kernel != "explicit"):
             raise ValueError("key_gain_cap needs a positive cap and kernel='explicit' (the fused kernels have no gain)")
+        if (self.key_noise or self.query_prior) and self.kernel != "explicit":
+            raise ValueError("key_noise and query_prior need kernel='explicit' (the fused kernels have no per-token "
+                             "noise or prior)")
+        if self.key_noise and (self.key_evidence or self.inflation is not None or self.residual == "polar_obs"
+                               or self.test_scale != "sigma_n" or self.lean_params):
+            raise ValueError("key_noise needs Sigma_n = forcing + eta^2 tested at Sigma_n (no key_evidence, inflation, "
+                             "polar_obs, test_scale or lean_params)")
+        if self.query_prior and (self.prior != "tokens" or self.residual == "polar_obs"):
+            raise ValueError("query_prior needs prior='tokens' (and not polar_obs)")
+        if self.token_step and self.step_gain:
+            raise ValueError("token_step replaces step_gain; set one")
         if self.learn_decay_cap is not None and (not self.learn_decay or self.learn_decay_cap <= 0):
             raise ValueError("learn_decay_cap needs learn_decay and a positive cap")
         if (self.learn_decay_param != "softplus" or self.learn_decay_init is not None) and not self.learn_decay:
@@ -493,9 +520,13 @@ class DKAConfig:
             polar_test=getattr(args, "dka_polar_test", "total"),
             flat_precision=getattr(args, "dka_flat_precision", False),
             zero_decay=getattr(args, "dka_zero_decay", False),
+            pure_rotation=getattr(args, "dka_pure_rotation", False),
             plain_values=getattr(args, "dka_plain_values", False),
             key_evidence=getattr(args, "dka_key_evidence", False),
             key_gain_cap=getattr(args, "dka_key_gain_cap", None),
+            key_noise=getattr(args, "dka_key_noise", None),
+            query_prior=getattr(args, "dka_query_prior", False),
+            token_step=getattr(args, "dka_token_step", False),
             test_scale=getattr(args, "dka_test_scale", "sigma_n"),
             learn_decay=getattr(args, "dka_learn_decay", False),
             learn_decay_cap=getattr(args, "dka_learn_decay_cap", None),
