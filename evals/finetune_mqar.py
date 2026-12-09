@@ -20,9 +20,10 @@ usage: python evals/finetune_mqar.py <out.txt> <name=run_dir[:swa]> [...] [--ste
 fine-tuned weights to <run_dir>/mqar_<N>steps.pt.
 
 Probes of a lag-invariant (static) retrieval head, fine-tuned and evaluated on the task itself:
-  --task update  every key is rebound after INNER_GAP tokens; the answer is the latest value, so with the gap beyond
-                 512 both bindings are out of the window and only a recency preference separates them (the superseded
-                 value's rate is reported too)
+  --task update  every key is rebound after --inner-gap filler tokens (default 64) and the answer is the latest value
+                 (the superseded value's rate is reported too); with the gap beyond 512 both bindings are out of the
+                 window, and with --inner-gap beyond 512 too the two are never in one window, so only a recency
+                 preference beyond the window separates them (fine-tuning keeps the inner gap within 512)
   --task hop     two lookups: k -> m, then m -> v (both blocks beyond the window at gaps > 512)
   --all-gaps     every gap at every N (load: 64-120 pairs beyond the window)
 """
@@ -47,7 +48,7 @@ GAPS = (0, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072)
 SEQ_LEN, PREFIX, N_SYMBOLS = 512, 16, 512
 
 
-INNER_GAP = 64       # update / hop: filler between the first two blocks at evaluation (the gap is the second one)
+INNER_GAP = 64       # update / hop: filler between the first two blocks at evaluation (the gap is the second one); --inner-gap
 N_BLOCKS = {"mqar": 1, "update": 2, "hop": 2}   # pair blocks before the query block
 
 
@@ -166,9 +167,10 @@ def format_table(name, stage, res, eval_pairs, scale=100.0, fmt=".1f"):
 
 
 def main():
+    global INNER_GAP
     argv = sys.argv[1:]
     opt = {"--steps": "2000", "--lr": "1e-4", "--batch-size": "16", "--train-pairs": "4,8,16,32",
-           "--eval-pairs": "8,32", "--trials": "128", "--task": "mqar"}
+           "--eval-pairs": "8,32", "--trials": "128", "--task": "mqar", "--inner-gap": str(INNER_GAP)}
     flags = {f: f in argv for f in ("--scratch", "--save", "--all-gaps")}
     argv = [a for a in argv if a not in flags]
     for k in list(opt):
@@ -181,6 +183,7 @@ def main():
     train_pairs = [int(x) for x in opt["--train-pairs"].split(",")]
     eval_pairs = [int(x) for x in opt["--eval-pairs"].split(",")]
     trials, task, all_gaps = int(opt["--trials"]), opt["--task"], flags["--all-gaps"]
+    INNER_GAP = int(opt["--inner-gap"])
     assert task in N_BLOCKS, task
     dev = torch.device("cuda")
 
