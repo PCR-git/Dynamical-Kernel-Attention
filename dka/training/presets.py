@@ -510,6 +510,11 @@ for _ctx in (512, 1024, 2048, 4096):
         PRESETS.setdefault(f"{_key}.pp{_ctx}.nl", dict(PRESETS[f"{_key}.pp{_ctx}"], no_lift=True))
     PRESETS.setdefault(f"D3.b1.S.pp{_ctx}.nl", dict(PRESETS[f"D3.b1.pp{_ctx}.nl"], rope_base=1e4,
                                                     dka_static_heads=_n_static(_PG["n_heads"], _ctx)))
+# RFA at scale (added 2026-12-08), the third baseline of the main table at 1024: the recipe of the 124M runs, at the
+# h1.5 spectrum of D3.b1.pp1024 (as M3.b1.p512.nl at 20M)
+PRESETS.setdefault("M3.b1.pp1024.nl", dict(PRESETS["M3.b1.r1e4"], **_PG, **_PP, **_PP_RECIPE, seq_len=1024,
+                                           train_batch_size=8, no_lift=True,
+                                           rope_base=PRESETS["D3.b1.pp1024"]["rope_base"]))
 
 
 def make_args(preset, **overrides):
