@@ -1,6 +1,6 @@
 """
-Last-layer attention maps at L = 4096 (Appendix, "Analysis of Attention Matrices"; Test LMs.ipynb cells 77-78),
-into images/attn_mats/attn_mats_<name>_<start>_to_<end>[_power].png:
+Last-layer attention maps at L = 4096 (Appendix, "Analysis of Attention Matrices"; Test LMs.ipynb cells 77-78 in the
+RFA repository), into images/attn_mats/attn_mats_<name>_<start>_to_<end>[_power].png:
 
     python figures/attention_maps.py                     # B1, B2, M1, M2: full range, linear scale (the paper's figures)
     python figures/attention_maps.py M2 --all-variants   # also PowerNorm(0.2) and the 3000-4096 zoom

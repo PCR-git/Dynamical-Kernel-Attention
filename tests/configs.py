@@ -1,7 +1,7 @@
 """
 Test configurations for the RFA regression tests.
 
-BASE_ARGS mirrors the defaults in 'Main - Wikitext_103 Training.ipynb' (= model M1).
+BASE_ARGS mirrors the defaults of the RFA repository's 'Main - Wikitext_103 Training.ipynb' (= model M1).
 Each entry of CONFIGS is (args overrides, forward-call options).
 """
 

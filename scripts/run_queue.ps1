@@ -1,6 +1,6 @@
 # Run a list of training jobs one after another (one GPU, one job at a time).
 #
-#   powershell -ExecutionPolicy Bypass -File run_queue.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\run_queue.ps1
 #
 # Each run logs to $outDir\logs\<name>.log (stdout), <name>.err (stderr: progress bars, warnings)
 # and <name>.gpu.csv (GPU clocks, temperature, power and throttle reasons, once a minute).
@@ -15,7 +15,7 @@
 param([string[]]$Skip = @())
 
 $python = if ($env:RFA_PYTHON) { $env:RFA_PYTHON } else { "python" }
-$repo = $PSScriptRoot
+$repo = Split-Path $PSScriptRoot -Parent   # scripts\ -> the repo root
 $outDir = if ($env:DKA_RUNS_DIR) { $env:DKA_RUNS_DIR } else { Join-Path $repo "runs" }
 
 # dataset, preset, name, extra arguments to train_lm.py (defaults match the published runs)

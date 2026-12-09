@@ -2,9 +2,9 @@
 Download what train_lm.py needs: WikiText-103 (Hugging Face Salesforce/wikitext, wikitext-103-v1) as parquet
 files and the GPT-2 tokenizer.
 
-    python download_data.py                       # -> datasets/wikitext-103/, gpt2_tokenizer/
-    python download_data.py --pg19                # also PG-19 (emozilla/pg19, ~11 GB of parquet) -> datasets/pg19/data/
-    python download_data.py --data-dir D --tokenizer-dir T
+    python scripts/download_data.py               # -> datasets/wikitext-103/, gpt2_tokenizer/
+    python scripts/download_data.py --pg19        # also PG-19 (emozilla/pg19, ~11 GB of parquet) -> datasets/pg19/data/
+    python scripts/download_data.py --data-dir D --tokenizer-dir T
 
 PG-19 is tokenized on first use by train_lm.py (datasets/pg19/tokens/<split>.bin, a few minutes, ~6 GB).
 

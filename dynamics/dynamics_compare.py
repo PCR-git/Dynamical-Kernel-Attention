@@ -1,7 +1,7 @@
 """
-Stage 5 check of DKA on the dynamics simulation of the RFA notebook (Main - Dynamics Training.ipynb): a noisy
-2D linear spiral (eigenvalues -0.1 +- i, Euler steps of 0.01, measured every 0.1 time units with unit
-measurement noise, x0 at radius 20 +- 3), embedded in d_e = 256 dimensions, and one attention layer (one head
+Stage 5 check of DKA on the dynamics simulation of the RFA notebook (Main - Dynamics Training.ipynb, in the RFA
+repository): a noisy 2D linear spiral (eigenvalues -0.1 +- i, Euler steps of 0.01, measured every 0.1 time units
+with unit measurement noise, x0 at radius 20 +- 3), embedded in d_e = 256 dimensions, and one attention layer (one head
 of width 256, RoPE frequencies, learned rotations, fixed decay mu) trained to predict the next measurement.
 
 Every training step draws fresh trajectories (a pool of steps x batch distinct trajectories per seed), so the

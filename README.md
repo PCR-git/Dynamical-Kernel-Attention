@@ -86,11 +86,11 @@ pip install -e .                  # makes `dka` importable from other projects
 ## Data
 
 ```
-python download_data.py           # WikiText-103 -> datasets/wikitext-103/
+python scripts/download_data.py   # WikiText-103 -> datasets/wikitext-103/
 ```
 
 This fetches the WikiText-103 parquet files from Hugging Face (`Salesforce/wikitext`, `wikitext-103-v1`, about
-300 MB). `python download_data.py --pg19` also fetches PG-19 (the `emozilla/pg19` parquet mirror, about 11 GB) for the
+300 MB). `python scripts/download_data.py --pg19` also fetches PG-19 (the `emozilla/pg19` parquet mirror, about 11 GB) for the
 scaled runs; it is tokenized on first use into `datasets/pg19/tokens/` (3.07B training tokens, about 6 GB). The GPT-2 tokenizer is included in `gpt2_tokenizer/`. If Hugging Face is not reachable, download the four
 files of `wikitext-103-v1` from the dataset page by other means and put them in `datasets/wikitext-103/`. BabyLM 2025 (used for some RFA results) is not downloaded automatically; place
 its 100M-word corpus at `datasets/BabyLM_2025/{train_100M,dev,test}/`.
@@ -181,7 +181,7 @@ python evals/eval_long.py runs/pg19/D3.b1.r1e4.pg4096__<date> ...   # PG-19 test
 Each run writes to `<out-dir>/<dataset>/<name>__<date>/` (`--out-dir` defaults to `$DKA_RUNS_DIR`, else `./runs`):
 the weights of the last two epochs, `resume.pt` while unfinished (`--resume`), progress plots and `metrics.txt`.
 The setup is a 6-layer, 8-head model with $d = 256$ (19.4M parameters), trained at length 512 for 15 epochs;
-one run takes 6-8 hours on one GPU. `run_queue.ps1` runs several trainings in sequence.
+one run takes 6-8 hours on one GPU. `scripts/run_queue.ps1` runs several trainings in sequence.
 
 | Presets | Models |
 | --- | --- |
@@ -246,16 +246,17 @@ dka/
 ├── model/                # Backbone, LanguageModel; baselines/ holds the baseline attention (presets B1-B10)
 ├── training/             # training loops, datasets, presets
 └── utils/
-train_lm.py, eval_extrapolation.py, download_data.py   # training, perplexity against length, data download
+train_lm.py, eval_extrapolation.py   # training, perplexity against length
+scripts/                  # data download (download_data.py) and a sequential training queue (run_queue.ps1)
 evals/                    # evaluations of trained models: eviction, positions, sliding window, paired comparisons,
                           # retrieval, per-head probes, and the MQAR / offset fine-tunes
 figures/                  # the paper figures
 benchmarks/               # GPU benchmark (bench_gpu.py) and training-time / memory calculator (train_time.py)
-dynamics/, visualization/, *.ipynb   # simulators (and dynamics_compare.py), plots and notebooks from the RFA paper
+dynamics/, visualization/  # simulators (and dynamics_compare.py) and plots from the RFA paper
 tests/
 ```
 
-The notebooks (`Main - *.ipynb`, `Test LMs.ipynb`) and `figures/` reproduce the RFA paper; see the
+The RFA paper's notebooks (training and analysis) are in the RFA repository; `figures/` reproduces its figures. See the
 [RFA repository](https://github.com/PCR-git/Robust-Filter-Attention) for details.
 
 ## License

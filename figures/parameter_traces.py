@@ -1,7 +1,7 @@
 """
 Per-head SDE parameters of the last block over training (Appendix figures "Measurement and Process Noise
-Parameters", "Robustness and inverse temperature" and "Integrative dynamics" (a); style of Test LMs.ipynb
-cell 47), into images/Noise_params_m1/ and images/Noise_params_m2/:
+Parameters", "Robustness and inverse temperature" and "Integrative dynamics" (a); style of Test LMs.ipynb cell 47 in
+the RFA repository), into images/Noise_params_m1/ and images/Noise_params_m2/:
 
     query_measurement_noise_<M>.png   gamma^2
     key_measurement_noise_<M>.png     eta^2

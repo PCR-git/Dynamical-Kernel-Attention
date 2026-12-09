@@ -1,5 +1,6 @@
 """
-Perplexity figures of the paper (style of Test LMs.ipynb cells 16, 71 and 73), into images/other_imgs/:
+Perplexity figures of the paper (style of Test LMs.ipynb cells 16, 71 and 73 in the RFA repository), into
+images/other_imgs/:
 
     validation_perplexity.png   validation PPL per epoch (5-15) of B1, B2, M1, M2, M3, from the runs' metrics.txt
     extrapolation.png           test PPL at L = 512 ... 4096 (Table 1), log y-axis
