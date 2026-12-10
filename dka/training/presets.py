@@ -480,6 +480,12 @@ for _base, _key in (("B1", "B1"), ("B2", "B2"), ("D3.b1.r1e4", "D3.b1")):
 _n_static = lambda H, L: sum(1e4 ** ((H - 1 - j) / H) > L for j in range(H))
 for _key in ("B1.p512", "B2.p512", "D3.b1.lean.p512.h1.5"):
     PRESETS.setdefault(f"{_key}.nl", dict(PRESETS[f"{_key}.gpt3"], no_lift=True))
+# Which part of the .gpt3 recipe costs RoPE ~8 ppl at 20M (added 2026-12-09)? .wd.nl = weight decay + no lift only
+# (LayerNorm, ReLU, betas 0.9 / 0.999, io projections, embedding init N(0, 1)); each ablation adds back one change
+PRESETS.setdefault("B1.p512.wd.nl", dict(PRESETS["B1.p512.wd"], no_lift=True))
+PRESETS.setdefault("B1.p512.wd.nl.b95", dict(PRESETS["B1.p512.wd.nl"], train_betas=(0.9, 0.95)))
+PRESETS.setdefault("B1.p512.wd.nl.noio", dict(PRESETS["B1.p512.wd.nl"], io_projections=False))
+PRESETS.setdefault("B1.p512.wd.nl.emb02", dict(PRESETS["B1.p512.wd.nl"], train_embed_init_std=0.02))
 # The direct comparison with the standard 19.4M WikiText-103 models (added 2026-12-03): RoPE, ALiBi, DKA, RFA of the
 # extrapolation table with only no_lift (d -> d projections, one frequency per coordinate), everything else as there;
 # DKA-S is DKA with its 2 heads of horizon > 512 static and tempered (no lifted counterpart).
@@ -509,7 +515,11 @@ for _ctx in (512, 1024, 2048, 4096):
     for _key in ("B1", "B2", "D3.b1"):
         PRESETS.setdefault(f"{_key}.pp{_ctx}.nl", dict(PRESETS[f"{_key}.pp{_ctx}"], no_lift=True))
     PRESETS.setdefault(f"D3.b1.S.pp{_ctx}.nl", dict(PRESETS[f"D3.b1.pp{_ctx}.nl"], rope_base=1e4,
-                                                    dka_static_heads=_n_static(_PG["n_heads"], _ctx)))
+                                                    dka_static_heads=1))
+# 1 static head at every length (2026-12-10), not the rule's 3 / 2 / 2 / 1: at 20M / 512 the second static head (horizon
+# 1000 = 1.95 L) cost 1.7 ppl at 32k (static2.ts vs static.ts). S2 at 1024 keeps the rule's 2 (the 2154 = 2.1 L head).
+PRESETS.setdefault("D3.b1.S2.pp1024.nl", dict(PRESETS["D3.b1.S.pp1024.nl"],
+                                              dka_static_heads=_n_static(_PG["n_heads"], 1024)))
 # RFA at scale (added 2026-12-08), the third baseline of the main table at 1024: the recipe of the 124M runs, at the
 # h1.5 spectrum of D3.b1.pp1024 (as M3.b1.p512.nl at 20M)
 PRESETS.setdefault("M3.b1.pp1024.nl", dict(PRESETS["M3.b1.r1e4"], **_PG, **_PP, **_PP_RECIPE, seq_len=1024,
