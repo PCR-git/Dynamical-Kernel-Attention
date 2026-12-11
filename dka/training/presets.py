@@ -410,7 +410,7 @@ PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ts.nd", dict(PRESETS["D3.b1.lea
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static4.ts.nd", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ts.nd"], dka_static_heads=4))   # no decay, the 4 heads with no full rotation within L = 512 static: does seeing a full period suffice?
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static4.ts", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_static_heads=4, dka_length_temper="static"))   # its pair with decay: the 4 heads static, the rotating heads keep the coupled decay
 PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd.static.ta", dict(PRESETS["D3.b1.lean.p512.h1.5.wd.static"], dka_length_temper="all"))   # Triton (per-row kappa, 2026-12-03)
-PRESETS.setdefault("D3.b1.lean.p512.h6.wd.ta", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_length_temper="all"))   # RoPE's ladder, every head tempered, no static head: tempering alone against DKA-S (2026-12-10)
+PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ta", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ts"], dka_length_temper="all"))   # DKA-S with every head tempered (RoPE's ladder; as .h1.5.wd.static.ta on the compressed one, 2026-12-10)
 for _tag, _f in (("h0.75", 0.125), ("h3", 0.5)):   # the horizon under the full recipe (added 2026-12-02)
     PRESETS.setdefault(f"D3.b1.lean.p512.{_tag}.gpt3", dict(PRESETS["D3.b1.lean.p512.h1.5.gpt3"], rope_base=1e4 * _f ** (8 / 7)))
 PRESETS.setdefault("D3.b1.lean.p512.h6.tr", dict(PRESETS["D3.b1.lean.p512.h6"], dka_transition=True))   # + linear transition Phi(1/L) after the update
