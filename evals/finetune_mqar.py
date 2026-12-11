@@ -40,7 +40,7 @@ from dka.attention import MultiheadIsotropicRFA
 from dka.dka_attention import MultiheadIsotropicDKA
 from dka.model.baselines import MultiHeadAttentionLayer
 from dka.training.lm_data import load_tokenizer
-from dka.training.presets import build_language_model
+from dka.training.presets import build_language_model, checkpoint_args
 from dka.utils import seed_everything
 from eval_extrapolation import test_blocks
 
@@ -205,7 +205,7 @@ def main():
         swa = path.endswith(":swa")
         path = path[:-4] if swa else path
         ckpt = torch.load(ev.latest(path), map_location="cpu", weights_only=False)
-        args = ckpt["args"]
+        args = checkpoint_args(ckpt)
         args.device = dev
         seed_everything(2025)
         model = build_language_model(args).to(dev)

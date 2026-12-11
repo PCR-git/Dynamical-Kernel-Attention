@@ -28,7 +28,7 @@ import torch
 
 from eval_extrapolation import latest_checkpoint
 from dka.training.lm_data import load_tokenizer, pg19_tokens
-from dka.training.presets import build_language_model
+from dka.training.presets import build_language_model, checkpoint_args
 
 
 def book_spans(tokens, eos, span, max_spans=None):
@@ -59,7 +59,7 @@ def perplexity(model, spans, L, device, bf16):
 def load(run_dir, device, fused, query_chunk):
     ckpt_path = latest_checkpoint(run_dir)
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    args = ckpt["args"]
+    args = checkpoint_args(ckpt)
     args.device = device
     kernel = getattr(args, "dka_kernel", "explicit")
     model = None

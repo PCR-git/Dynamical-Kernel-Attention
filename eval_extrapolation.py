@@ -22,7 +22,7 @@ import time
 import torch
 
 from dka.training.lm_data import load_tokenizer, pg19_blocks, _raw_datasets, _tokenize, _group_texts
-from dka.training.presets import build_language_model
+from dka.training.presets import build_language_model, checkpoint_args
 
 
 def test_blocks(dataset, tokenizer, block_size, root, num_proc, split="test"):
@@ -89,7 +89,7 @@ def main():
     for run_dir in cli.runs:
         ckpt_path = latest_checkpoint(run_dir)
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        args = ckpt["args"]
+        args = checkpoint_args(ckpt)
         args.device = device
         for key, value in overrides.items():
             setattr(args, key, value)

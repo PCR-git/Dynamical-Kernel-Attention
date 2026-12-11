@@ -583,6 +583,16 @@ def build_backbone(args):
     return Backbone(backbone_config(args), grad_checkpointing=args.grad_checkpointing)
 
 
+def checkpoint_args(ckpt):
+    """The args of a saved checkpoint, completed for options added since it was trained, so that
+    build_language_model rebuilds the model it was: length tempering ("default" tempers static heads) did not exist
+    before 2026-12-02, so a checkpoint without the option and without tempering slopes was untempered."""
+    args = ckpt["args"]
+    if not hasattr(args, "dka_length_temper") and not any("temper_slope" in k for k in ckpt["model_state_dict"]):
+        args.dka_length_temper = None
+    return args
+
+
 def build_language_model(args, embed_init_std=None):
     """embed_init_std=None is the published runs' N(0, 1) embedding init; 0.02 is the usual choice."""
     from dka.model import LanguageModel

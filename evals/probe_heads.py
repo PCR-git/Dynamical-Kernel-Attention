@@ -22,7 +22,7 @@ import eval_eviction as ev
 from dka.dka_attention import MultiheadIsotropicDKA
 from dka.model.baselines import MultiHeadAttentionLayer
 from dka.training.lm_data import load_tokenizer
-from dka.training.presets import build_language_model
+from dka.training.presets import build_language_model, checkpoint_args
 from eval_extrapolation import test_blocks
 
 
@@ -54,7 +54,7 @@ def main():
     print(lines[0], flush=True)
     for name, run_dir in runs:
         ckpt = torch.load(ev.latest(run_dir), map_location="cpu", weights_only=False)
-        args = ckpt["args"]
+        args = checkpoint_args(ckpt)
         args.device = dev
         model = build_language_model(args).to(dev)
         model.load_state_dict(ckpt["model_state_dict"])
