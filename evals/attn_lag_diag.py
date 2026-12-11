@@ -19,7 +19,7 @@ there are more keys. Out-of-distribution matches (the far phases misread): per_k
 Results go to <run dir>/attn_lag_diag.txt.
 
 usage: python evals/attn_lag_diag.py <run_dir> [...] [--dataset pg19|wikitext103] [--lengths 2048 8192] [--windows 4]
-       [--queries 512] [--phase]
+       [--queries 512] [--phase] [--query-chunk 1024]
 """
 import os as _os, sys as _sys
 _ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
@@ -77,6 +77,7 @@ def head_stats(layer, Z, L, n_queries, chunk=128):
     return acc["far"] / n, acc["null"] / n, acc["eff"] / n, acc["far_key"] / acc["mid_key"].clamp_min(1e-30)
 
 
+@torch.no_grad()   # the forward pass would otherwise keep every block's pairwise tensors for autograd
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("runs", nargs="+")
@@ -87,6 +88,8 @@ def main():
     ap.add_argument("--phase", action="store_true", help="also print each head's phase distance by lag range")
     ap.add_argument("--data-dir", default="datasets")
     ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--query-chunk", type=int, default=1024, help="queries per block in the model's forward pass "
+                    "(smaller on the CPU at long lengths)")
     cli = ap.parse_args()
     device = torch.device(f"cuda:{cli.gpu}" if torch.cuda.is_available() else "cpu")
     tok = load_tokenizer()
@@ -96,7 +99,7 @@ def main():
         spans = test_blocks(cli.dataset, tok, max(cli.lengths), cli.data_dir, 4)[:cli.windows]
 
     for run in cli.runs:
-        model, ckpt, args = load(run, device, fused=False, query_chunk=1024)
+        model, ckpt, args = load(run, device, fused=False, query_chunk=cli.query_chunk)
         L = args.seq_len
         layers = dka_layers(model)
         inputs = {}
