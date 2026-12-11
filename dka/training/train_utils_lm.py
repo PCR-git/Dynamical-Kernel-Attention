@@ -15,8 +15,11 @@ from tqdm import tqdm
 _RFA_LOG_KEYS = {"mu_v": "mu", "sigma_sq_v": "sigma", "sigma_tilde_sq_v": "sigma_tilde",
                  "eta_sq_v": "eta", "gamma_sq_v": "gamma", "tau": "tau", "nu_over_d": "nu_over_d",
                  "prior_weight": "prior_weight", "zeta": "zeta", "saturation": "saturation",
-                 "step_mean": "step", "v_inf_all": "v_inf_all", "v_inf_test_all": "v_inf_test_all", "b_all": "b_all"}
-_PER_BLOCK_KEYS = ("prior_weight", "zeta", "saturation", "step_mean", "v_inf_all", "v_inf_test_all", "b_all")   # logged for every block, [n_blocks, H]; the rest last block, [H]
+                 "step_mean": "step", "v_inf_all": "v_inf_all", "v_inf_test_all": "v_inf_test_all", "b_all": "b_all",
+                 "tau_all": "tau_all", "alpha_all": "alpha", "temper_slope_all": "temper_slope",
+                 "transition_dt": "transition_dt"}
+_PER_BLOCK_KEYS = ("prior_weight", "zeta", "saturation", "step_mean", "v_inf_all", "v_inf_test_all", "b_all",
+                   "tau_all", "alpha_all", "temper_slope_all", "transition_dt")   # logged for every block, [n_blocks, H] ([n_blocks] for transition_dt); the rest last block, [H]
 
 
 def _autocast(args):
@@ -38,7 +41,8 @@ def single_epoch_lm(model, train_loader, history, optimizer, args, scheduler=Non
     save the state before the step and the batch to <args.run_dir>/diagnose_dump.pt and stop.
     Appends the loss of every micro-batch to history['loss'], and for RFA/DKA models, every `log_every`
     steps, the per-head parameters of the last block (history['mu'], ['sigma'], ..., [H] arrays as the
-    plotting code expects); for DKA also c_h, zeta and the mean step of every block (history['prior_weight'],
+    plotting code expects); for DKA also c_h, zeta, the mean step, tau_h, alpha_h, the tempering slope s_h and the
+    transition dt of every block (history['prior_weight'], ['tau_all'], ['alpha'], ['temper_slope'], ['transition_dt'],
     ['zeta'], ['step'], [n_blocks, H] arrays).
     """
     model.train()

@@ -590,6 +590,14 @@ class MultiheadIsotropicDKA(nn.Module):
             summary["saturation"] = torch.exp(self.log_n_sat)
         if self.beta is not None:
             summary["relevance_prior"] = torch.sigmoid(self.beta)
+        if self.log_tau is not None:                # per-head scalars learned at scale, logged for every block
+            summary["tau_all"] = torch.exp(self.log_tau)
+        if self.step_gain is not None:
+            summary["alpha_all"] = self.step_gain
+        if self.temper_slope is not None:
+            summary["temper_slope_all"] = F.softplus(self.temper_slope) * self.temper_mask
+        if self.transition_dt is not None:
+            summary["transition_dt"] = self.transition_step()
         return summary
 
     def _metadata(self, p, A_hat, null, S, S_eff, m, denom, dV):
