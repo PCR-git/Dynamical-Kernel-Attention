@@ -180,7 +180,13 @@ class MultiheadIsotropicDKA(nn.Module):
         # --- Step gain alpha_h on dV (output="innovation" and "estimate" alike) ---
         self.step_gain = nn.Parameter(torch.ones(H)) if c.step_gain else None
         # --- Linear transition: learned time step dt of this layer, initialized at transition_dt ---
-        self.transition_dt = nn.Parameter(torch.tensor(float(c.transition_dt))) if c.transition_dt is not None else None
+        # (transition_paper: the parameter holds softplus^-1(dt), so dt = softplus(raw) stays positive)
+        if c.transition_dt is None:
+            self.transition_dt = None
+        elif c.transition_paper:
+            self.transition_dt = nn.Parameter(torch.tensor(math.log(math.expm1(float(c.transition_dt)))))
+        else:
+            self.transition_dt = nn.Parameter(torch.tensor(float(c.transition_dt)))
 
         # --- Key evidence: a_h = e^{alpha_h} - 1 scales the previous layer's evidence share into each key's noise ---
         self.key_evidence_alpha = nn.Parameter(torch.zeros(H)) if c.key_evidence else None
@@ -304,6 +310,12 @@ class MultiheadIsotropicDKA(nn.Module):
                                                           cap=c.window_cap).tolist())
         return self._window_cache[N]
 
+    def transition_step(self):
+        """The layer's transition time step dt (a 0-d tensor), or None without the linear transition."""
+        if self.transition_dt is None:
+            return None
+        return F.softplus(self.transition_dt) if self.config.transition_paper else self.transition_dt
+
     def forward(self, Z_q, Z_k=None, Z_v=None, t_measure=None, causal=True, return_metadata=False, key_share=None):
         """
         Args:
@@ -397,7 +409,7 @@ class MultiheadIsotropicDKA(nn.Module):
         if self.step_proj is not None:                                          # alpha_i per query [B, N, H]
             dV = dV * F.softplus(self.step_proj(Z_q)).to(dV.dtype)[..., None, None]
         if self.transition_dt is not None:   # advance the new estimate by Phi(dt) = e^{i omega dt}: Phi (V + dV) - V
-            theta = p["omega"] * self.transition_dt                             # [H, D]
+            theta = p["omega"] * self.transition_step()                         # [H, D]
             dV = rotate(V + dV, torch.cos(theta).to(dV.dtype), torch.sin(theta).to(dV.dtype)) - V
         X = dV + V if c.output == "estimate" else dV                            # new estimate, or innovation
         out = self.W_o(X.permute(0, 1, 4, 2, 3).reshape(B, N, -1))     # [re heads..., im heads...]

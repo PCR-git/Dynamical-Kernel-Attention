@@ -55,4 +55,5 @@ class Block(nn.Module):
         attn_out, info = self.attn(h, t_measure=t_measure, causal=causal, return_metadata=return_metadata, **extra)
         x = x + attn_out
         h = x if self.norm2 is None else self.norm2(x)
-        return x + self.ffn(h), info
+        dt = self.attn.transition_step() if getattr(getattr(self.attn, "config", None), "transition_paper", False) else None
+        return x + (self.ffn(h) if dt is None else dt * self.ffn(h)), info   # paper's transition: z_lin + dt FFN

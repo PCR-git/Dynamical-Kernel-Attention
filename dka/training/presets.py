@@ -506,7 +506,8 @@ for _n in (1, 2, 4):
                                                    dka_pure_rotation=True))
     if _n <= 2:   # Brownian static heads: they keep their coupled forcing, Sigma_n = eta^2 + sigma^2 dt
         PRESETS.setdefault(f"D3.b1.r1e4.S{_n}.br", dict(PRESETS[f"D3.b1.r1e4.S{_n}"], dka_brownian_static=True))
-PRESETS.setdefault("D3.b1.r1e4.trans", dict(PRESETS["D3.b1.r1e4"], dka_transition=True))   # + the linear transition Phi(dt) on the output (learned dt per layer), standard setup
+PRESETS.setdefault("D3.b1.r1e4.trans", dict(PRESETS["D3.b1.r1e4"], dka_transition=True))   # superseded by .trans.paper: dt free in sign, FFN unscaled (not the paper's form)
+PRESETS.setdefault("D3.b1.r1e4.trans.paper", dict(PRESETS["D3.b1.r1e4.trans"], dka_transition_paper=True))   # the Polar paper's linear transition: Phi(dt) on the output, dt = softplus > 0 per layer (init 1 / L), FFN scaled by dt
 PRESETS.setdefault("D3.b1.lean.p512.S.nl", dict(PRESETS["D3.b1.lean.p512.h1.5.nl"], rope_base=1e4,
                                                 dka_static_heads=_n_static(8, 512)))
 PRESETS.setdefault("M3.b1.p512.nl", dict(PRESETS["M3.b1.r1e4"], **_PGS, **_PP, **_PP_RECIPE, dka_kernel="flex",

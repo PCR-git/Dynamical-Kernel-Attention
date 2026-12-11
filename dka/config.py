@@ -273,6 +273,10 @@ class DKAConfig:
     # V + dV by the rotation e^{i omega dt} (decay not applied), so the output is Phi(dt)(V + dV) - V. dt is a learned
     # scalar per layer (not weight-decayed) initialized at transition_dt (1 / n_blocks); None = off ---
     transition_dt: Optional[float] = None
+    # True: the paper's form (Polar paper, Eq. polar_linear_transition): dt = softplus(raw) > 0, and the block scales its
+    # FFN by the same dt, z_out = z_lin + dt FFN(norm(z_lin)). False (the 2026-12-09 run D3.b1.r1e4.trans): dt free in
+    # sign and the FFN unscaled ---
+    transition_paper: bool = False
 
     # --- Ablations (as RFA's M2.4 / M2.5) and QK normalization ---
     rotate_values: bool = True       # False: aggregate the values in their own frames (no Phi^- / Phi^+ on V)
@@ -509,6 +513,7 @@ class DKAConfig:
             step_gain=getattr(args, "dka_step_gain", False),
             lean_params=getattr(args, "dka_lean_params", False),
             transition_dt=1.0 / args.num_blocks if getattr(args, "dka_transition", False) else None,
+            transition_paper=getattr(args, "dka_transition_paper", False),
             rotate_values=getattr(args, "rotate_values", True),
             zero_rotations=getattr(args, "zero_rotations", False),
             qk_norm=getattr(args, "dka_qk_norm", False),
