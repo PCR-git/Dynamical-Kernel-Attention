@@ -410,12 +410,13 @@ PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ts.nd", dict(PRESETS["D3.b1.lea
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static4.ts.nd", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ts.nd"], dka_static_heads=4))   # no decay, the 4 heads with no full rotation within L = 512 static: does seeing a full period suffice?
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static4.ts", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_static_heads=4, dka_length_temper="static"))   # its pair with decay: the 4 heads static, the rotating heads keep the coupled decay
 PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd.static.ta", dict(PRESETS["D3.b1.lean.p512.h1.5.wd.static"], dka_length_temper="all"))   # Triton (per-row kappa, 2026-12-03)
-PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ta", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ts"], dka_length_temper="all"))
+PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ta", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ts"], dka_length_temper="all",
+                                                          dka_kernel="explicit"))   # DKA-S with every head tempered, explicit kernel: DKA-C (.clk) differs from it only by the clock
 # Content-driven clock (dka/clock.py, added 2026-12-11): DKA-C = .static.ta with one clock per decaying head driving the
 # decay and the rotation, explicit kernel (the fused kernels take one time per position, with no gradient); .win adds
 # the window rule (k = 3, lambda = 1e-3)
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ta.clk", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ta"],
-                                                             dka_kernel="explicit", dka_clock="shared"))
+                                                             dka_clock="shared"))
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ta.clk.win", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ta.clk"],
                                                                  dka_clock_weight=1e-3, dka_clock_k=3.0))   # DKA-S with every head tempered (RoPE's ladder; as .h1.5.wd.static.ta on the compressed one, 2026-12-10)
 for _tag, _f in (("h0.75", 0.125), ("h3", 0.5)):   # the horizon under the full recipe (added 2026-12-02)
