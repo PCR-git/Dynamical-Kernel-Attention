@@ -7,7 +7,10 @@ the information S, as in eviction. The change in NLL against full context, over 
 reported in milli-nats per token (mean over test blocks, with its standard error over blocks):
     dNLL > 0   the head's far weight was helping;   dNLL < 0   it was hurting (the far gains came in spite of it).
 
+--groups 0-3 4-7 also drops head indices 0-3 (and then 4-7) together, in every layer.
+
 usage: python evals/probe_heads.py <out.txt> <name=run_dir> [...] [--blocks 32] [--length 4096] [--cut 512] [--bands-only]
+       [--groups 0-3 4-7 ...]
 """
 import os as _os, sys as _sys
 _ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
@@ -28,6 +31,15 @@ def main():
     opt = {"--blocks": 32, "--length": 4096, "--cut": 512}
     bands_only = "--bands-only" in argv
     argv = [a for a in argv if a != "--bands-only"]
+    groups = []                                     # --groups a-b ...: head index ranges dropped together
+    if "--groups" in argv:
+        j = argv.index("--groups")
+        k = j + 1
+        while k < len(argv) and not argv[k].startswith("--") and "=" not in argv[k] and "-" in argv[k]:
+            lo, hi = map(int, argv[k].split("-"))
+            groups.append(range(lo, hi + 1))
+            k += 1
+        del argv[j:k]
     for k in list(opt):
         if k in argv:
             j = argv.index(k)
@@ -74,6 +86,10 @@ def main():
         s, e = probe({(li, h) for li in range(len(attn)) for h in range(H)})
         lines.append(f"every head: {s:+.1f} +- {e:.1f}")
         print(lines[-1], flush=True)
+        for g in groups:
+            s, e = probe({(li, h) for li in range(len(attn)) for h in g})
+            lines.append(f"heads {g.start}-{g.stop - 1}, every layer: {s:+.1f} +- {e:.1f}")
+            print(lines[-1], flush=True)
         lines.append(f"{'band (head index, every layer)':<34}" + "".join(f"{h:>14}" for h in range(H)))
         row = []
         for h in range(H):
