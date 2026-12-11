@@ -27,6 +27,7 @@ class Clock(nn.Module):
         nn.init.zeros_(self.proj.weight)
         nn.init.constant_(self.proj.bias, math.log(math.expm1(1.0)))     # s = 1 at initialization
 
+    @torch.compiler.disable     # Inductor fails to generate code for these few pointwise ops (torch 2.x); eager is cheap
     def forward(self, Z, mu):
         """Z [B, N, d_model], mu [H] -> (T, s), each [B, N, H] in float32 (float64 for float64 inputs); s = 1 in
         static heads (mu = 0)."""
