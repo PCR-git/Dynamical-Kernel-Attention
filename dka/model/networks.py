@@ -83,8 +83,8 @@ class LanguageModel(nn.Module):
 
     def loss(self, input_ids, labels=None, **kwargs):
         """
-        Mean next-token cross-entropy (position i predicts labels[i+1]; label -100 is ignored).
-        Returns (loss, backbone output info).
+        Mean next-token cross-entropy (position i predicts labels[i+1]; label -100 is ignored), plus the clock's
+        window penalty in training when it is on (dka/clock.py). Returns (loss, backbone output info).
         """
         labels = input_ids if labels is None else labels
         out, info = self.backbone(self.token_embedding(input_ids), **kwargs)
@@ -103,4 +103,7 @@ class LanguageModel(nn.Module):
                 total = total + checkpoint(chunk_loss, h_chunk, y_chunk, use_reentrant=False)
             else:
                 total = total + chunk_loss(h_chunk, y_chunk)
-        return total / (y != -100).sum(), info
+        loss = total / (y != -100).sum()
+        penalties = [i["clock_penalty"] for i in (info if isinstance(info, list) else [info])
+                     if isinstance(i, dict) and "clock_penalty" in i]          # content-driven clock: window rule
+        return (loss + sum(penalties) if penalties else loss), info

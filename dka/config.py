@@ -277,6 +277,14 @@ class DKAConfig:
     # FFN by the same dt, z_out = z_lin + dt FFN(norm(z_lin)). False (the 2026-12-09 run D3.b1.r1e4.trans): dt free in
     # sign and the FFN unscaled ---
     transition_paper: bool = False
+    # --- Content-driven clock (paper, Appendix "Content-Driven Clock"; dka/clock.py): each decaying head advances by
+    # s_l = softplus(w_h . z_l + b_h) per token (1 at initialization) and every lag becomes the clock lag T_i - T_j,
+    # T_i = sum_{l <= i} s_l. "shared": one clock drives the decay and the rotation (DKA-C). None = the token clock.
+    # clock_weight (lambda) > 0 adds the window rule lambda sum_h E[relu(min(L, clock_k / mu_h) - T_L)] in training
+    # (0 = off, the default). Explicit kernel only ---
+    clock: Optional[Literal["shared"]] = None
+    clock_k: float = 3.0
+    clock_weight: float = 0.0
 
     # --- Ablations (as RFA's M2.4 / M2.5) and QK normalization ---
     rotate_values: bool = True       # False: aggregate the values in their own frames (no Phi^- / Phi^+ on V)
@@ -420,6 +428,11 @@ class DKAConfig:
                              "query)")
         if self.length_temper == "static" and self.static_heads < 1:
             raise ValueError("length_temper='static' needs static_heads >= 1")
+        if self.clock is not None and self.kernel != "explicit":
+            raise ValueError("clock needs kernel='explicit' (the fused kernels take one time per position, with no "
+                             "gradient)")
+        if self.clock_weight < 0:
+            raise ValueError(f"clock_weight must be >= 0, got {self.clock_weight}")
         if self.pure_rotation and not self.zero_decay:
             raise ValueError("pure_rotation removes the forcing of rotating heads under zero_decay; set zero_decay")
         if self.brownian_static and (self.static_heads < 1 or self.kernel != "explicit"):
@@ -514,6 +527,9 @@ class DKAConfig:
             lean_params=getattr(args, "dka_lean_params", False),
             transition_dt=1.0 / args.num_blocks if getattr(args, "dka_transition", False) else None,
             transition_paper=getattr(args, "dka_transition_paper", False),
+            clock=getattr(args, "dka_clock", None),
+            clock_k=getattr(args, "dka_clock_k", 3.0),
+            clock_weight=getattr(args, "dka_clock_weight", 0.0),
             rotate_values=getattr(args, "rotate_values", True),
             zero_rotations=getattr(args, "zero_rotations", False),
             qk_norm=getattr(args, "dka_qk_norm", False),

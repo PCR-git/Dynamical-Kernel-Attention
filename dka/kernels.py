@@ -32,8 +32,8 @@ def rotate(x, cos, sin):
 
 
 def rotation_angles(omega, t):
-    """omega [H, D], t [B, N] -> (cos, sin), each [B, N, H, D]."""
-    theta = omega * t[..., None, None]
+    """omega [H, D], t [B, N] (or per-head times [B, N, H]) -> (cos, sin), each [B, N, H, D]."""
+    theta = omega * (t[..., None] if t.dim() == 3 else t[..., None, None])
     return torch.cos(theta), torch.sin(theta)
 
 

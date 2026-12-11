@@ -17,9 +17,11 @@ _RFA_LOG_KEYS = {"mu_v": "mu", "sigma_sq_v": "sigma", "sigma_tilde_sq_v": "sigma
                  "prior_weight": "prior_weight", "zeta": "zeta", "saturation": "saturation",
                  "step_mean": "step", "v_inf_all": "v_inf_all", "v_inf_test_all": "v_inf_test_all", "b_all": "b_all",
                  "tau_all": "tau_all", "alpha_all": "alpha", "temper_slope_all": "temper_slope",
-                 "transition_dt": "transition_dt"}
+                 "transition_dt": "transition_dt", "clock_rate": "clock_rate", "clock_window": "clock_window",
+                 "clock_penalty": "clock_penalty"}
 _PER_BLOCK_KEYS = ("prior_weight", "zeta", "saturation", "step_mean", "v_inf_all", "v_inf_test_all", "b_all",
-                   "tau_all", "alpha_all", "temper_slope_all", "transition_dt")   # logged for every block, [n_blocks, H] ([n_blocks] for transition_dt); the rest last block, [H]
+                   "tau_all", "alpha_all", "temper_slope_all", "transition_dt", "clock_rate", "clock_window",
+                   "clock_penalty")   # logged for every block, [n_blocks, H] ([n_blocks] for transition_dt); the rest last block, [H]
 
 
 def _autocast(args):
@@ -43,6 +45,8 @@ def single_epoch_lm(model, train_loader, history, optimizer, args, scheduler=Non
     steps, the per-head parameters of the last block (history['mu'], ['sigma'], ..., [H] arrays as the
     plotting code expects); for DKA also c_h, zeta, the mean step, tau_h, alpha_h, the tempering slope s_h and the
     transition dt of every block (history['prior_weight'], ['tau_all'], ['alpha'], ['temper_slope'], ['transition_dt'],
+    and with the content-driven clock each head's mean step ['clock_rate'], window clock time T_L ['clock_window'] and
+    the layer's window penalty ['clock_penalty'],
     ['zeta'], ['step'], [n_blocks, H] arrays).
     """
     model.train()

@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .clock import Clock, window_penalty
 from .config import DKAConfig
 from .init import (inv_softplus_exact as inv_softplus, init_complex_matrix, init_complex_linear_,
                    init_rope, init_spectrally_coupled_rope, init_decay_per_head)
@@ -188,6 +189,9 @@ class MultiheadIsotropicDKA(nn.Module):
         else:
             self.transition_dt = nn.Parameter(torch.tensor(float(c.transition_dt)))
 
+        # --- Content-driven clock (dka/clock.py): per-head clock times replace the token positions ---
+        self.clock = Clock(c.d_model, H) if c.clock is not None else None
+
         # --- Key evidence: a_h = e^{alpha_h} - 1 scales the previous layer's evidence share into each key's noise ---
         self.key_evidence_alpha = nn.Parameter(torch.zeros(H)) if c.key_evidence else None
         # --- Key gain (key_gain_cap): log g_j = cap * sigmoid(u_h . K_j + b_h), starting near zero (b = -6) ---
@@ -335,7 +339,12 @@ class MultiheadIsotropicDKA(nn.Module):
         B, N, _ = Z_q.shape
         p = self.sde_params()
 
-        if t_measure is None:
+        clock_s = None
+        if self.clock is not None:          # per-head clock times T [B, N, H] (float32) in place of the positions
+            if t_measure is not None:
+                raise ValueError("the content-driven clock replaces the positions; t_measure must be None")
+            t, clock_s = self.clock(Z_q, p["mu"])
+        elif t_measure is None:
             t = torch.arange(N, device=Z_q.device, dtype=p["mu"].dtype)[None]
         else:
             t = t_measure.to(p["mu"].dtype)
@@ -416,6 +425,11 @@ class MultiheadIsotropicDKA(nn.Module):
 
         info = self._param_summary(p)
         info["step_mean"] = step.detach().mean(dim=(0, 1))   # per-head mean step over batch and positions
+        if clock_s is not None:              # per head: mean clock step, and clock time over the window (T_L)
+            info["clock_rate"] = clock_s.detach().mean(dim=(0, 1))
+            info["clock_window"] = t[:, -1].detach().mean(dim=0)
+            if self.training and c.clock_weight > 0:
+                info["clock_penalty"] = c.clock_weight * window_penalty(t, p["mu"], c.clock_k)
         if c.key_evidence:
             info["share"] = step                                                # for the next layer's keys
         if return_metadata:
@@ -423,16 +437,18 @@ class MultiheadIsotropicDKA(nn.Module):
             info.update(self._metadata(p, A_hat, null, S, S_eff, m, denom, dV))
         return out, info
 
-    def _tau(self, p, t, i0, i1):
+    def _tau(self, p, t, i0, i1, m_eff=None):
         """The inverse temperature of query rows i0..i1-1: tau_h [H] (None without temperature), or with length
         tempering tau_h(i) = tau_h + s_h log m_eff,i [B|1, nq, H], m_eff,i = sum_{j <= i} E_ij^2 (i + 1 in a static
-        head, saturating at 1 / (1 - e^{-2 mu}) in a decaying one; unit spacing)."""
+        head, saturating at 1 / (1 - e^{-2 mu}) in a decaying one; unit spacing). m_eff [B, nq, H]: given (the
+        content-driven clock, where it is the sum of h_ij in clock time) instead of the closed form."""
         tau = torch.exp(self.log_tau) if self.log_tau is not None else None
         if self.temper_slope is None:
             return tau
-        n = (t[:, i0:i1] - t[:, :1] + 1)[..., None]                             # keys up to query i [B|1, nq, 1]
-        two_mu = 2 * p["mu"]
-        m_eff = torch.where(two_mu > 0, torch.expm1(-two_mu * n) / torch.expm1(-two_mu).clamp_max(-1e-12), n)
+        if m_eff is None:
+            n = (t[:, i0:i1] - t[:, :1] + 1)[..., None]                         # keys up to query i [B|1, nq, 1]
+            two_mu = 2 * p["mu"]
+            m_eff = torch.where(two_mu > 0, torch.expm1(-two_mu * n) / torch.expm1(-two_mu).clamp_max(-1e-12), n)
         return tau + F.softplus(self.temper_slope) * self.temper_mask * torch.log(m_eff)
 
     def _rows(self, p, t, Q, K, V, V_rot, cos, sin, i0, i1, causal, d_eta=None, log_gain=None, null_q=None):
@@ -444,7 +460,10 @@ class MultiheadIsotropicDKA(nn.Module):
         N = K.shape[1]
 
         # --- Dynamics and conditioned measurement model (all [B|1, nq, N, H]) ---
-        lags = (t[:, i0:i1, None] - t[:, None, :]).abs()[..., None]
+        if t.dim() == 3:                     # per-head clock times [B, N, H] -> [B, nq, N, H]
+            lags = (t[:, i0:i1, None, :] - t[:, None, :, :]).abs()
+        else:                                # positions [B|1, N] -> [B|1, nq, N, 1]
+            lags = (t[:, i0:i1, None] - t[:, None, :]).abs()[..., None]
         E = torch.exp(-p["mu"] * lags)
         log_h, c_noise = inflation_terms(p["theta"], p["mu"], lags)
         h = E * E if p["theta"] is None else torch.exp(log_h)
@@ -487,7 +506,11 @@ class MultiheadIsotropicDKA(nn.Module):
         else:
             R_sq = dka_residual_norm_sq(Q[:, i0:i1], K, E, h, c_noise)
         R_sq = _graph_break(R_sq)     # always: other variants (static heads, no lift, gates) hit the same NaN
-        tau = self._tau(p, t, i0, i1)
+        m_eff = None
+        if t.dim() == 3 and self.temper_slope is not None:   # clock: m_eff,i = sum_{j <= i} h_ij in clock time
+            keep = torch.arange(N, device=K.device)[None, :] <= torch.arange(i0, i1, device=K.device)[:, None]
+            m_eff = (h * keep[None, :, :, None]).sum(dim=2)                     # [B, nq, H] (j <= i, as the closed form)
+        tau = self._tau(p, t, i0, i1, m_eff)
         if tau is not None and tau.dim() == 3:
             tau = _graph_break(tau[:, :, None, :])                              # [B|1, nq, 1, H]
         if c.weight == "mixture":                                              # w = P(relevant | key)
