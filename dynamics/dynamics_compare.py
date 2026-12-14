@@ -1,5 +1,5 @@
 """
-Stage 5 check of DKA on the dynamics simulation of the RFA notebook (Main - Dynamics Training.ipynb, in the RFA
+Stage 5 check of DKA-C on the dynamics simulation of the RFA notebook (Main - Dynamics Training.ipynb, in the RFA
 repository): a noisy 2D linear spiral (eigenvalues -0.1 +- i, Euler steps of 0.01, measured every 0.1 time units
 with unit measurement noise, x0 at radius 20 +- 3), embedded in d_e = 256 dimensions, and one attention layer (one head
 of width 256, RoPE frequencies, learned rotations, fixed decay mu) trained to predict the next measurement.
@@ -8,24 +8,30 @@ Every training step draws fresh trajectories (a pool of steps x batch distinct t
 training loss measures generalization. Models (same data, seed, optimizer and schedule):
     rfa       RFA layer, output = W_o V_bar (the estimate; as in the notebook and the published runs)
     rfa_inn   x + RFA layer with the innovation output W_o (V_bar - V)
-    dka       x + DKA layer (output W_o dV)
-    dka_z     x + DKA layer with learned variance inflation (zeta = 0.5 at init)
+    dkac      x + DKA-C layer (output W_o dV)
+    dkac_z    x + DKA-C layer with learned variance inflation (zeta = 0.5 at init)
+    dka       x + DKA layer (DKA-C's parameters and scores, exact pooling by a Kalman filter per query)
+    dka_obs   x + DKA layer, observation variant (the current estimate is the row's last observation)
+    dka_frz   x + DKA layer with the frozen variance (stick-breaking with DKA's logits)
+    sb        x + stick-breaking attention with RoPE (one head of width 512; DKA's weights without dynamics)
 
 References, computed on the test trajectories without training:
     kalman    the optimal one-step predictor of the true system
-    oracle    the mechanisms with the true dynamics and noise, values = measurements, no learning: one DKA step
+    oracle    the mechanisms with the true dynamics and noise, values = measurements, no learning: one DKA-C step
               from the current measurement, every past measurement transported to the current time and treated
-              as an independent measurement of the current state (DKA's conditioned model, Eq. 8, with
-              past-state prior N(0, V_inf + m I)). m = 0 is DKA, m -> infinity RFA's flat prior, m in between
-              DKA with inflation zeta = m / (v_inf + m). Weights either Gaussian (the layer's rule as
+              as an independent measurement of the current state (DKA-C's conditioned model, Eq. 8, with
+              past-state prior N(0, V_inf + m I)). m = 0 is DKA-C, m -> infinity RFA's flat prior, m in between
+              DKA-C with inflation zeta = m / (v_inf + m). Weights either Gaussian (the layer's rule as
               nu -> infinity) or 1 (pure precision weighting: the composite-likelihood estimate).
 
     python dynamics/dynamics_compare.py                                   # writes runs/dynamics_compare/<date>_v2/
     python dynamics/dynamics_compare.py --data stationary --test-length 400 --out-dir runs/dynamics_compare/stationary_extrap
                                     # stationary data (x0 from the stationary law), trained at length 101, tested
                                     # at 400: positions beyond 101 measure length extrapolation
-    python dynamics/dynamics_compare.py --steps 300 --seeds 0 --decays 0.01 --models dka   # quick test
+    python dynamics/dynamics_compare.py --steps 300 --seeds 0 --decays 0.01 --models dkac   # quick test
     python dynamics/dynamics_compare.py --check                           # oracle vs dka.reference
+    python dynamics/dynamics_compare.py --models rfa dkac dka dka_frz sb --data stationary --test-length 400 --seeds 0
+                                    # DKA against DKA-C, RFA and stick-breaking (E1 of notes/dka_handover_notes.md)
 """
 
 import os as _os, sys as _sys
@@ -45,12 +51,18 @@ import torch.nn as nn
 from matplotlib import pyplot as plt
 
 from dka.model import build_rfa_layer
+from dka.model.baselines import MultiHeadAttentionLayer
+from dka.model.config import AttentionConfig
 from dka.training.presets import make_args
 from dka.utils import complex_matmul, seed_everything
 
-MODELS = ("rfa", "rfa_inn", "dka", "dka_z")
-LABELS = {"rfa": "RFA (estimate)", "rfa_inn": "RFA (innovation)", "dka": "DKA", "dka_z": "DKA + inflation"}
-COLORS = {"rfa": "#1f77b4", "rfa_inn": "#17becf", "dka": "#d62728", "dka_z": "#ff7f0e"}
+MODELS = ("rfa", "rfa_inn", "dkac", "dkac_z", "dka", "dka_obs", "dka_frz", "sb")
+DEFAULT_MODELS = ("rfa", "rfa_inn", "dkac", "dkac_z")
+LABELS = {"rfa": "RFA (estimate)", "rfa_inn": "RFA (innovation)", "dkac": "DKA-C", "dkac_z": "DKA-C + inflation",
+          "dka": "DKA", "dka_obs": "DKA (observation)", "dka_frz": "DKA (frozen variance)",
+          "sb": "stick-breaking + RoPE"}
+COLORS = {"rfa": "#1f77b4", "rfa_inn": "#17becf", "dkac": "#d62728", "dkac_z": "#ff7f0e", "dka": "#2ca02c",
+          "dka_obs": "#98df8a", "dka_frz": "#8c564b", "sb": "#9467bd"}
 SDE_KEYS = ("sigma_", "eta_", "gamma_")   # noise parameters: the notebook's slower optimizer group
 F64 = torch.float64
 
@@ -124,7 +136,7 @@ def embed(Z):
 
 
 # ---------------------------------------------------------------------------------------------------
-# References: Kalman predictor and composite-likelihood (DKA / RFA) oracles
+# References: Kalman predictor and composite-likelihood (DKA-C / RFA) oracles
 # ---------------------------------------------------------------------------------------------------
 
 def stationary_cov(Phi, Q):
@@ -167,7 +179,7 @@ def measurement_models(Phis, Vs, V_inf, R, inflation):
 
 def composite_estimates(Z, models, gated):
     """
-    One DKA step from the current measurement, with values = queries = keys = the measurements (C = I):
+    One DKA-C step from the current measurement, with values = queries = keys = the measurements (C = I):
 
         x_i = z_i + J_i^-1 sum_{k <= i} w_ik H_k^T P_k (Phi_k z_{i-k} - H_k z_i),   J_i = sum_k w_ik H_k^T P_k H_k,
 
@@ -202,10 +214,10 @@ def oracle_predictions(Z, inflation, gated):
 
 def check_oracle():
     """
-    composite_estimates(gated=True) equals z_i + dV_i of dka.reference.dka_update (nu -> infinity, flat
+    composite_estimates(gated=True) equals z_i + dV_i of dka.reference.dkac_update (nu -> infinity, flat
     proximal prior); gated=False equals the weighted least-squares solution over all transported measurements.
     """
-    from dka.reference import dka_update, transition, dle_covariance, stationary_covariance
+    from dka.reference import dkac_update, transition, dle_covariance, stationary_covariance
     torch.manual_seed(0)
     A = spiral_matrix().to(torch.complex128)
     Q, R = 0.3 * torch.eye(2, dtype=torch.complex128), torch.eye(2, dtype=torch.complex128)
@@ -219,7 +231,7 @@ def check_oracle():
         plain = composite_estimates(Z, models, gated=False)
         for b in range(3):
             z = Z[b].to(torch.complex128)
-            ref = dka_update(z, z, z, t, A, Q, R, 1e12 * torch.eye(2, dtype=torch.complex128), nu=1e8, inflation=m)
+            ref = dkac_update(z, z, z, t, A, Q, R, 1e12 * torch.eye(2, dtype=torch.complex128), nu=1e8, inflation=m)
             err = (mine[b] - (Z[b] + ref["dV"].real)).abs().max().item()
             assert err < 1e-6, (m, b, err)
             for i in range(8):     # stacked least squares: rows P_k^(1/2) H_k x = P_k^(1/2) Phi_k z_{i-k}
@@ -231,7 +243,7 @@ def check_oracle():
                     rhs.append(Ls @ Phi @ Z[b, i - k])
                 x = torch.linalg.lstsq(torch.cat(rows), torch.cat(rhs)).solution
                 assert (x - plain[b, i]).abs().max() < 1e-8, (m, b, i)
-    print("oracle matches dka.reference.dka_update (Gaussian weights) and least squares (unit weights)")
+    print("oracle matches dka.reference.dkac_update (Gaussian weights) and least squares (unit weights)")
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -245,7 +257,9 @@ def model_args(name, decay):
                   learn_rotations=True, use_ss_process_noise=True, target_ss_process_var=0.1,
                   target_measurement_var=1.0, min_exponent=-30)
     extra = {"rfa": dict(rfa_output="estimate"), "rfa_inn": dict(rfa_output="innovation"),
-             "dka": dict(attention_type="dka"), "dka_z": dict(attention_type="dka", dka_inflation=0.5)}[name]
+             "dkac": dict(attention_type="dkac"), "dkac_z": dict(attention_type="dkac", dka_inflation=0.5),
+             "dka": dict(attention_type="dka"), "dka_obs": dict(attention_type="dka", dka_anchor="observation"),
+             "dka_frz": dict(attention_type="dka", dka_variance="frozen")}[name]
     return make_args("M1", **common, **extra)
 
 
@@ -254,13 +268,20 @@ class DynamicsModel(nn.Module):
 
     def __init__(self, name, decay):
         super().__init__()
-        self.layer = build_rfa_layer(model_args(name, decay), n_heads=1, input_dim=D_E, query_key_dim_total=D_E,
-                                     value_dim_total=D_E)
-        assert torch.allclose(self.layer.mu, torch.tensor([decay])), self.layer.mu   # mu = damping * omega_max, omega_max = 1
+        self.baseline = name == "sb"
+        if self.baseline:      # decay is not used: stick-breaking has no dynamics
+            self.layer = MultiHeadAttentionLayer(AttentionConfig(d_model=D_E, n_heads=1, width=2 * D_E, rope="rope",
+                                                                 stick_breaking=True))
+        else:
+            self.layer = build_rfa_layer(model_args(name, decay), n_heads=1, input_dim=D_E, query_key_dim_total=D_E,
+                                         value_dim_total=D_E)
+            assert torch.allclose(self.layer.mu, torch.tensor([decay])), self.layer.mu   # mu = damping * omega_max = decay
         self.residual = name != "rfa"
 
     def forward(self, x, return_metadata=False):
         out, info = self.layer(x, causal=True, return_metadata=return_metadata)
+        if self.baseline:      # [B, H, L, L] -> [B, L, L, H], the RFA layers' layout
+            info = {"attn_mat": info["attn_mat"].permute(0, 2, 3, 1)}
         return (x + out if self.residual else out), info
 
 
@@ -293,7 +314,8 @@ def train(name, decay, seed, steps, batch, lr, device, log_every, stationary=Fal
         hist["loss"].append(loss.item())
         if step % log_every == 0 or step == steps - 1:
             hist["it"].append(step)
-            hist["omega"].append(model.layer.sde_params()["omega"][0, ::2].detach().cpu().numpy().copy())
+            if not model.baseline:
+                hist["omega"].append(model.layer.sde_params()["omega"][0, ::2].detach().cpu().numpy().copy())
             for key in LOG_KEYS:
                 if key in info:
                     hist.setdefault(key, []).append(info[key].detach().float().cpu().numpy().copy())
@@ -303,10 +325,17 @@ def train(name, decay, seed, steps, batch, lr, device, log_every, stationary=Fal
 
 
 @torch.no_grad()
-def evaluate(model, test):
+def evaluate(model, test, batch=128):
+    """Test predictions in batches (DKA's row recursion at the test length does not fit all samples at once);
+    the metadata (attention maps, steps, for the figures) are those of the first batch."""
     model.eval()
-    pred, meta = model(embed(test["Z"][:, :-1]), return_metadata=True)
-    pred2 = pred[..., :2]
+    Z = embed(test["Z"][:, :-1])
+    preds, meta = [], None
+    for b in range(0, len(Z), batch):
+        pred, m = model(Z[b:b + batch], return_metadata=meta is None)
+        preds.append(pred[..., :2])
+        meta = m if meta is None else meta
+    pred2 = torch.cat(preds)
     mse = ((pred2 - test["X"][:, 1:]) ** 2).sum(-1).mean(0)
     return pred2.cpu(), mse.cpu().numpy(), {k: (v.cpu() if torch.is_tensor(v) else v) for k, v in meta.items()}
 
@@ -415,7 +444,7 @@ def plot_decay(results, refs, test, out_dir, show_idx=1):
         ax.set_xlabel("key j"); ax.set_ylabel("query i")
     fig.tight_layout(); fig.savefig(os.path.join(out_dir, "4_attention.png"), dpi=110); plt.close(fig)
 
-    # 5. Lag profile (mean over queries i >= 50 and test trajectories) and DKA step / null share by position
+    # 5. Lag profile (mean over queries i >= 50 and test trajectories) and DKA-C step / null share by position
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.8))
     for n in names:
         meta = first[n]["meta"]
@@ -428,14 +457,14 @@ def plot_decay(results, refs, test, out_dir, show_idx=1):
                          label=LABELS[n] + ": null share")
     axes[0].set_yscale("log"); axes[0].set_xlabel("lag i - j"); axes[0].set_ylabel("mean weight (queries i >= 50)")
     axes[0].grid(True, alpha=0.3); axes[0].legend(frameon=False, fontsize=9)
-    axes[1].set_xlabel("position i"); axes[1].set_ylabel("DKA step S/(gamma^-2+S), null share")
+    axes[1].set_xlabel("position i"); axes[1].set_ylabel("DKA-C step S/(gamma^-2+S), null share")
     axes[1].set_ylim(0, 1); axes[1].grid(True, alpha=0.3); axes[1].legend(frameon=False, fontsize=9)
     fig.tight_layout(); fig.savefig(os.path.join(out_dir, "5_lag_profile_and_step.png"), dpi=110); plt.close(fig)
 
     # 6. Parameters over training, all seeds
     keys = [("sigma_tilde_sq_v", "v_inf (stationary var.)"), ("eta_sq_v", "eta^2"), ("nu_over_d", "nu / d"),
-            ("gamma_sq_v", "gamma^2 (RFA floor; DKA 1/prior prec.)"), ("tau", "tau (RFA)"),
-            ("prior_weight", "c_h (DKA prior, tokens)"), ("zeta", "zeta (inflation)"), ("step_mean", "mean step (DKA)")]
+            ("gamma_sq_v", "gamma^2 (RFA floor; DKA-C 1/prior prec.)"), ("tau", "tau (RFA)"),
+            ("prior_weight", "c_h (DKA-C prior, tokens)"), ("zeta", "zeta (inflation)"), ("step_mean", "mean step (DKA-C)")]
     fig, axes = plt.subplots(2, 4, figsize=(18, 7.5))
     for ax, (k, title) in zip(axes.flat, keys):
         for n in names:
@@ -450,9 +479,12 @@ def plot_decay(results, refs, test, out_dir, show_idx=1):
 
     # 7. Eigenvalues: learned frequencies (seed 0) and the fitted plane map of every model and reference
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.8))
-    for n in names:
+    learned = [n for n in names if first[n]["hist"]["omega"]]
+    for n in learned:
         axes[0].plot(np.sort(np.abs(first[n]["hist"]["omega"][-1]))[::-1], color=COLORS[n], label=LABELS[n])
-    axes[0].plot(np.sort(np.abs(first[names[0]]["hist"]["omega"][0]))[::-1], color="gray", ls=":", label="init (RoPE)")
+    if learned:
+        axes[0].plot(np.sort(np.abs(first[learned[0]]["hist"]["omega"][0]))[::-1], color="gray", ls=":",
+                     label="init (RoPE)")
     axes[0].axhline(0.1, color="k", ls="--", lw=1, label="true omega dt = 0.1")
     axes[0].set_yscale("log"); axes[0].set_xlabel("frequency index (sorted)"); axes[0].set_ylabel("|omega| per step")
     axes[0].grid(True, alpha=0.3); axes[0].legend(frameon=False, fontsize=9)
@@ -490,7 +522,7 @@ def plot_summary(table, refs, path, ylabel="squared error vs true next state (me
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--models", nargs="*", default=list(MODELS), choices=MODELS)
+    p.add_argument("--models", nargs="*", default=list(DEFAULT_MODELS), choices=MODELS)
     p.add_argument("--decays", nargs="*", type=float, default=[0.005, 0.01],
                    help="fixed decay mu per step (the notebook used 0.005; the true system decays at ~0.01)")
     p.add_argument("--seeds", nargs="*", type=int, default=[0, 1, 2])
@@ -534,13 +566,13 @@ def main():
                 mse = mse_vs(oracle_predictions(Zin, infl(z), gated), test)
                 sweep[(gated, z)] = in_window(mse)
                 if z in (0.0, 1.0):
-                    mses[f"{'DKA' if z == 0 else 'RFA'} oracle, {'Gaussian weights' if gated else 'w = 1'}"] = mse
+                    mses[f"{'DKA-C' if z == 0 else 'RFA'} oracle, {'Gaussian weights' if gated else 'w = 1'}"] = mse
         ref_tables[kind] = {k: in_window(v) for k, v in mses.items()}
         if cli.test_length > TRAIN_LEN:
             ref_tables[kind]["beyond_training_length"] = {k: beyond(v) for k, v in mses.items()}
         ref_tables[kind]["zeta_sweep"] = {f"{'gauss' if g else 'w1'}_zeta={z:g}": v for (g, z), v in sweep.items()}
-        styles = {"Kalman (optimal)": "k--", "last measurement": "k:", "DKA oracle, w = 1": "r-",
-                  "DKA oracle, Gaussian weights": "r--", "RFA oracle, w = 1": "b-", "RFA oracle, Gaussian weights": "b--"}
+        styles = {"Kalman (optimal)": "k--", "last measurement": "k:", "DKA-C oracle, w = 1": "r-",
+                  "DKA-C oracle, Gaussian weights": "r--", "RFA oracle, w = 1": "b-", "RFA oracle, Gaussian weights": "b--"}
         plot_references({k: (v, styles[k]) for k, v in mses.items()}, os.path.join(cli.out_dir, f"0_references_{kind}.png"),
                         f"untrained references, {kind} data (means over positions 10-100)")
         fig, ax = plt.subplots(figsize=(7, 4.5))
@@ -550,14 +582,14 @@ def main():
         ax.axhline(ref_tables[kind]["Kalman (optimal)"], color="k", ls="--", lw=1, label="Kalman")
         ax.set_xticks(range(len(zetas)))
         ax.set_xticklabels([f"{z:g}" for z in zetas])
-        ax.set_xlabel("inflation zeta (0 = DKA, 1 = RFA)")
+        ax.set_xlabel("inflation zeta (0 = DKA-C, 1 = RFA)")
         ax.set_ylabel("mean squared error, positions 10-100")
         ax.set_yscale("log"); ax.grid(True, alpha=0.3); ax.legend(frameon=False)
         ax.set_title(f"oracle estimators vs inflation, {kind} data", fontsize=11)
         fig.tight_layout(); fig.savefig(os.path.join(cli.out_dir, f"0_oracle_vs_zeta_{kind}.png"), dpi=110); plt.close(fig)
         if kind == cli.data:
             refs = {"Kalman (optimal)": (mses["Kalman (optimal)"], "k--"),
-                    "DKA oracle": (mses["DKA oracle, Gaussian weights"], "k-."),
+                    "DKA-C oracle": (mses["DKA-C oracle, Gaussian weights"], "k-."),
                     "RFA oracle": (mses["RFA oracle, Gaussian weights"], "k:")}
             test["ref_eigs"] = {"true one-step map": (np.linalg.eigvals(Phi.numpy()), "x"),
                                 "Kalman (same fit)": (plane_eigs(kalman_predictions(Zin, P0), test["Z"]), "+")}

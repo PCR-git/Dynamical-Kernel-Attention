@@ -1,5 +1,5 @@
 """
-Checks of the vectorized DKA kernels in dka/kernels.py against the literal reference (dka/reference.py),
+Checks of the vectorized DKA-C kernels in dka/kernels.py against the literal reference (dka/reference.py),
 their limits, and their numerical behavior in float32.
 
     python tests/test_dka_kernels.py
@@ -14,7 +14,7 @@ import torch
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from dka.kernels import (rotate, rotation_angles, forcing_variance, inflation_terms, dka_covariance,
+from dka.kernels import (rotate, rotation_angles, forcing_variance, inflation_terms, dkac_covariance,
                          dka_residual_norm_sq, calibrated_evidence)
 from dka.reference import measurement_model, dle_covariance
 
@@ -53,7 +53,7 @@ def test_measurement_model_matches_reference():
     """h and h * Sigma_n are the reference's H and Sigma, with (theta) and without (None) inflation."""
     for theta in (None, THETA):
         log_h, c = inflation_terms(theta, MU, LAGS)
-        Sigma_n = dka_covariance(MU, SIGMA_SQ, ETA_SQ, LAGS, c)
+        Sigma_n = dkac_covariance(MU, SIGMA_SQ, ETA_SQ, LAGS, c)
         for h in range(len(MU)):
             A, Q, R, v_inf = reference_head(h)
             m = 0.0 if theta is None else v_inf * math.exp(theta[h].item())   # zeta = m / (v_inf + m) = sigmoid(theta)
@@ -64,7 +64,7 @@ def test_measurement_model_matches_reference():
 
 
 def test_inflation_limits():
-    """theta -> -inf is DKA (no inflation); theta -> +inf is RFA's flat prior: h = 1, Sigma_n = V + eta^2 E^2."""
+    """theta -> -inf is DKA-C (no inflation); theta -> +inf is RFA's flat prior: h = 1, Sigma_n = V + eta^2 E^2."""
     lo, c_lo = inflation_terms(torch.full_like(MU, -60.0), MU, LAGS)
     ref, _ = inflation_terms(None, MU, LAGS)
     close(lo, ref, 1e-12)
@@ -72,7 +72,7 @@ def test_inflation_limits():
     hi, c_hi = inflation_terms(torch.full_like(MU, 200.0), MU, LAGS)   # theta / (2 mu) far beyond every lag
     E_sq = torch.exp(-2 * MU * LAGS)
     close(hi, 0.0, 1e-12)
-    close(dka_covariance(MU, SIGMA_SQ, ETA_SQ, LAGS, c_hi), forcing_variance(MU, SIGMA_SQ, LAGS) + ETA_SQ * E_sq, 1e-12)
+    close(dkac_covariance(MU, SIGMA_SQ, ETA_SQ, LAGS, c_hi), forcing_variance(MU, SIGMA_SQ, LAGS) + ETA_SQ * E_sq, 1e-12)
 
 
 def test_zero_decay_limit():
@@ -103,7 +103,7 @@ def test_residual_matches_reference_distance():
     E = torch.exp(-MU * lags)
     for theta in (None, THETA):
         log_h, c = inflation_terms(theta, MU, lags)
-        d2 = dka_residual_norm_sq(Q_rot, K_rot, E, torch.exp(log_h), c) / dka_covariance(MU, SIGMA_SQ, ETA_SQ, lags, c)
+        d2 = dka_residual_norm_sq(Q_rot, K_rot, E, torch.exp(log_h), c) / dkac_covariance(MU, SIGMA_SQ, ETA_SQ, lags, c)
         for b in range(B):
             for h in range(n_heads):
                 A = torch.diag(torch.complex(-MU[h].expand(D), omega_full[h]))
@@ -153,7 +153,7 @@ def test_float32_extremes():
     lags = torch.tensor([0.0, 1.0, 37.0, 4096.0, 1e5])[:, None]
     for th in (None, theta):
         log_h, c = inflation_terms(th, mu, lags)
-        Sigma_n = dka_covariance(mu, sigma_sq, eta_sq, lags, c)
+        Sigma_n = dkac_covariance(mu, sigma_sq, eta_sq, lags, c)
         S_bar = calibrated_evidence(mu, sigma_sq, eta_sq, 512, th)
         h = torch.exp(log_h)
         for x in (log_h, h, Sigma_n, S_bar):

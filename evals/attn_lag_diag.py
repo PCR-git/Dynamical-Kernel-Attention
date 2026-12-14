@@ -1,4 +1,4 @@
-"""Where does a DKA head's attention go beyond the training length: dilution, or out-of-distribution matches?
+"""Where does a DKA-C head's attention go beyond the training length: dilution, or out-of-distribution matches?
 
 Beyond the training length L, a rotating head's joint phase pattern e^{i w_k l} (all its frequencies at once) is as far
 from every pattern seen in training as random phases are, even in heads whose every frequency completes a period
@@ -7,7 +7,7 @@ head treats a far key like a key at a mid lag (L/2 < l <= L, whose joint phases 
 
 For the last --queries queries of test windows of each length (PG-19: within books, as in eval_long.py; WikiText-103:
 the test split grouped as in eval_extrapolation.py, across articles), every
-DKA head's normalized weights over keys and the null slot are summarized per layer and head:
+DKA-C head's normalized weights over keys and the null slot are summarized per layer and head:
 
     far        attention mass on far keys (lag > L)
     null       weight of the null slot
@@ -34,7 +34,7 @@ from eval_long import book_spans, load
 from dka.training.lm_data import load_tokenizer, pg19_tokens
 
 
-def dka_layers(model):
+def dkac_layers(model):
     return [m for m in model.modules() if hasattr(m, "_rows") and hasattr(m, "sde_params")]
 
 
@@ -101,7 +101,7 @@ def main():
     for run in cli.runs:
         model, ckpt, args = load(run, device, fused=False, query_chunk=cli.query_chunk)
         L = args.seq_len
-        layers = dka_layers(model)
+        layers = dkac_layers(model)
         inputs = {}
         hooks = [l.register_forward_pre_hook(lambda mod, a, kw, i=i: inputs.__setitem__(i, a[0] if a else kw["Z_q"]),
                                              with_kwargs=True) for i, l in enumerate(layers)]

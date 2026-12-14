@@ -23,15 +23,19 @@ class RoPE(nn.Module):
     than the training length, with s = L / yarn_original_length, frequency theta_k is interpolated to theta_k / s when its
     wavelength is long compared with the training length and kept when it is short ("NTK-by-parts", alpha = 1,
     beta = 32), and the logits are scaled by (0.1 ln s + 1)^2 (yarn_logit_scale). Shorter sequences are unchanged.
+
+    keep_fraction p < 1: p-RoPE (Barbero et al., 2025): only the int(p D / 2) highest frequencies rotate; the lowest
+    are set to 0, so their feature pairs are unrotated (NoPE), as in the paper's apply_p_rope.
     """
 
     yarn_alpha, yarn_beta = 1.0, 32.0
 
-    def __init__(self, dim: int, base: float = 10000.0, yarn_original_length=None):
+    def __init__(self, dim: int, base: float = 10000.0, yarn_original_length=None, keep_fraction: float = 1.0):
         super().__init__()
         if dim % 2 != 0:
             raise ValueError(f"RoPE dimension must be even, got {dim}")
-        theta = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))  # [D/2]
+        theta = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))  # [D/2], highest frequency first
+        theta[int(keep_fraction * dim // 2):] = 0.0                       # p-RoPE: the lowest frequencies unrotated
         self.register_buffer("theta", theta)
         self.yarn_original_length = yarn_original_length
 

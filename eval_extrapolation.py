@@ -3,7 +3,7 @@ Length extrapolation: test perplexity of trained language models at context leng
 
     python eval_extrapolation.py --dataset wikitext103 runs/wikitext103/M2__2026-10-18 ...
     python eval_extrapolation.py --dataset wikitext103 --lengths 512 1024 2048 4096 8192 <run dirs>
-    (DKA layers process sequences longer than --query-chunk, default 4096, in blocks of queries)
+    (DKA-C layers process sequences longer than --query-chunk, default 4096, in blocks of queries)
 
 Protocol of the paper (Test LMs notebook): the test split is cut into non-overlapping blocks of L tokens,
 each block is one sequence (batch size 1), and the perplexity covers every next-token prediction in it.
@@ -70,7 +70,7 @@ def main():
                    help="override fields of the checkpoint's args, e.g. yarn_original_length=512 (YaRN for RoPE)")
     p.add_argument("--label", default=None, help="suffix for the model name and extrapolation_<label>.txt")
     p.add_argument("--query-chunk", type=int, default=4096,
-                   help="DKA layers process longer sequences in blocks of this many queries (same result, less memory)")
+                   help="DKA-C layers process longer sequences in blocks of this many queries (same result, less memory)")
     cli = p.parse_args()
     overrides = {}
     for pair in cli.set:

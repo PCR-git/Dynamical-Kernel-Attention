@@ -1,5 +1,5 @@
 """
-DKA attention maps with the null slot (Appendix, "Attention Maps"), into images/attn_mats/:
+DKA-C attention maps with the null slot (Appendix, "Attention Maps"), into images/attn_mats/:
 
     dka_attn_<name>_<start>_to_<end>.png
 
@@ -27,7 +27,7 @@ from dka.training.lm_data import load_tokenizer
 
 @torch.no_grad()
 def last_layer(model, input_ids):
-    """Weights [H, N, N] of the last block; for DKA also the null share [H, N] and horizons 1/mu [H] (else None)."""
+    """Weights [H, N, N] of the last block; for DKA-C also the null share [H, N] and horizons 1/mu [H] (else None)."""
     _, infos = model(input_ids, causal=True, return_metadata=True)
     info = infos[-1]
     if "null_share" not in info:                                       # baseline: softmax weights [B, H, N, N]

@@ -1,5 +1,5 @@
 """
-Stage 4 checks: DKA inside the model code (Block / Backbone / LanguageModel, the notebook constructors, the
+Stage 4 checks: DKA-C inside the model code (Block / Backbone / LanguageModel, the notebook constructors, the
 presets, training logs and diagnostics), torch.compile, gradient checkpointing and bf16, and the RFA
 innovation presets.
 
@@ -19,7 +19,7 @@ import torch.nn as nn
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from dka import MultiheadIsotropicDKA, MultiheadIsotropicRFA, DKAConfig
+from dka import MultiheadIsotropicDKAC, MultiheadIsotropicRFA, DKACConfig
 from dka.init import init_spectrally_coupled_rope
 from dka.kernels import robust_logits, temper_content
 from dka.model.baselines import MultiHeadAttentionLayer, RoPE, XPos
@@ -28,7 +28,7 @@ from dka.model import (Backbone, BackboneConfig, LanguageModel, RFATransformerNe
 from dka.training import single_epoch_lm
 from dka.training.presets import make_args, build_backbone, build_language_model
 
-DKA_PRESETS = ("D1", "D2", "D3", "D2.Z", "D3.Z", "D2.S", "D3.S")
+DKAC_PRESETS = ("D1", "D2", "D3", "D2.Z", "D3.Z", "D2.S", "D3.S")
 
 
 def small(preset, **kw):
@@ -37,18 +37,18 @@ def small(preset, **kw):
 
 
 def attn_layers(model):
-    return [m for m in model.modules() if isinstance(m, (MultiheadIsotropicDKA, MultiheadIsotropicRFA))]
+    return [m for m in model.modules() if isinstance(m, (MultiheadIsotropicDKAC, MultiheadIsotropicRFA))]
 
 
 def test_presets_build_dka():
-    """The D presets build DKA layers with the intended settings: no zero-decay heads, the per-token prior,
+    """The D presets build DKA-C layers with the intended settings: no zero-decay heads, the per-token prior,
     calibration over the training length, SC decays mu = b omega_max, inflation in the .Z variants and evidence
     saturation in the .S variants."""
-    for preset in DKA_PRESETS:
+    for preset in DKAC_PRESETS:
         args = small(preset)
         net = build_backbone(args)
         layers = attn_layers(net)
-        assert len(layers) == 2 and all(isinstance(m, MultiheadIsotropicDKA) for m in layers), preset
+        assert len(layers) == 2 and all(isinstance(m, MultiheadIsotropicDKAC) for m in layers), preset
         c = layers[0].config
         v_inf = layers[0]._param_summary(layers[0].sde_params())["sigma_tilde_sq_v"]
         assert torch.allclose(v_inf, torch.full_like(v_inf, args.target_ss_process_var), rtol=1e-4), (preset, v_inf)
@@ -73,7 +73,7 @@ def test_spectrum_presets():
         args = make_args(d, device="cpu")
         dka = attn_layers(build_backbone(args))[0]
         rfa = attn_layers(build_backbone(make_args(m, device="cpu")))[0]
-        assert isinstance(dka, MultiheadIsotropicDKA) and isinstance(rfa, MultiheadIsotropicRFA)
+        assert isinstance(dka, MultiheadIsotropicDKAC) and isinstance(rfa, MultiheadIsotropicRFA)
         assert args.damping == b and abs(1 / dka.mu[0].item() - 625) < 1e-2, (d, 1 / dka.mu)
         assert dka.config.temperature and dka.log_tau is not None, d
         assert not attn_layers(build_backbone(make_args(d + ".noT", device="cpu")))[0].config.temperature, d
@@ -255,7 +255,7 @@ def test_b6_kerple_log():
 
 
 def test_b5_coupled_linear_bias():
-    """B5 = SC-RoPE with the bias -2 mu_h |i - j| before the softmax, mu_h = b omega_h,max (DKA's log h at zeta = 0):
+    """B5 = SC-RoPE with the bias -2 mu_h |i - j| before the softmax, mu_h = b omega_h,max (DKA-C's log h at zeta = 0):
     its weights are those of the same layer without the bias, times exp(-2 mu_h dt), renormalized."""
     args = small("B5")
     net = build_backbone(args).eval()
@@ -276,7 +276,7 @@ def test_b5_coupled_linear_bias():
 
 
 def test_typed_backbone_matches_notebook_classes():
-    """The presets' typed Backbone equals the notebook constructor RFATransformerNetwork for DKA args."""
+    """The presets' typed Backbone equals the notebook constructor RFATransformerNetwork for DKA-C args."""
     for preset in ("D2", "D3.Z"):
         args = small(preset)
         torch.manual_seed(0)
@@ -292,14 +292,14 @@ def test_typed_backbone_matches_notebook_classes():
 
 
 def test_rfa_only_flags_raise():
-    """RFA ablation flags with no DKA counterpart are refused rather than silently ignored (rotate_values and
-    zero_rotations have DKA counterparts and are checked in test_dka_layer.py)."""
+    """RFA ablation flags with no DKA-C counterpart are refused rather than silently ignored (rotate_values and
+    zero_rotations have DKA-C counterparts and are checked in test_dka_layer.py)."""
     for flag, value in (("additive_bias_type", 0), ("lambda_real_zero", True), ("use_full_residual_norm", 0)):
         try:
             build_backbone(small("D2", **{flag: value}))
         except ValueError:
             continue
-        raise AssertionError(f"{flag}={value} should raise for DKA")
+        raise AssertionError(f"{flag}={value} should raise for DKA-C")
     try:
         build_backbone(small("M2", attention_type="dkaa"))
     except ValueError:
@@ -435,7 +435,7 @@ def test_chunked_loss_and_checkpointing_are_exact():
 
 
 def test_training_logs():
-    """single_epoch_lm logs c_h, zeta or n_sat and the mean step of every block for DKA; RFA's history is unchanged."""
+    """single_epoch_lm logs c_h, zeta or n_sat and the mean step of every block for DKA-C; RFA's history is unchanged."""
     ids = torch.randint(0, 100, (2, 16))
     batches = [{"input_ids": ids, "labels": ids}] * 3
     for preset in ("D2.Z", "D2.S", "M2"):
@@ -469,7 +469,7 @@ def test_metadata_and_diagnostics():
 
 
 def test_compiled_matches_eager():
-    """In-place torch.compile of a DKA backbone: same loss, float32-level gradients, unchanged state_dict keys."""
+    """In-place torch.compile of a DKA-C backbone: same loss, float32-level gradients, unchanged state_dict keys."""
     if not torch.cuda.is_available():
         print("  (no GPU, skipped)")
         return
@@ -505,7 +505,7 @@ def test_bf16_autocast():
 
 
 def test_gpu_paper_size():
-    """Forward/backward at the paper's size (d=256, 8 heads, 6 blocks, L=512, B=16): DKA vs RFA."""
+    """Forward/backward at the paper's size (d=256, 8 heads, 6 blocks, L=512, B=16): DKA-C vs RFA."""
     if not torch.cuda.is_available():
         print("  (no GPU, skipped)")
         return

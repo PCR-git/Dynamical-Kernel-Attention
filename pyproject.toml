@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dynamical-kernel-attention"
 version = "0.1.0"
-description = "Dynamical Kernel Attention (DKA), built on Robust Filter Attention (RFA)"
+description = "Dynamical Kernel Attention: DKA (exact pooling) and DKA-C (composite pooling), built on Robust Filter Attention (RFA)"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Peter Racioppo" }]

@@ -1,5 +1,5 @@
 """
-Slow, literal reference implementation of the DKA model (Dynamical_Kernel_Attention.tex, Section 3).
+Slow, literal reference implementation of the DKA-C model (Dynamical_Kernel_Attention.tex, Section 3).
 
 Everything here works with explicit complex matrices and derives each quantity from first principles
 (matrix exponentials, Gaussian conditioning, per-pair loops) rather than from the closed forms of the
@@ -61,7 +61,7 @@ def measurement_model(A, Q, R, dt, inflation=0.0):
     The transported estimate x_hat_ij = Phi (x_j + eps_j) as a linear measurement of the current state,
     x_hat_ij | x_i ~ N(H x_i, Sigma), by Gaussian conditioning on the joint distribution of (x_hat_ij, x_i).
 
-    The past state has prior N(0, V_inf + inflation * I): inflation = 0 is DKA's stationary prior (Eq. 8),
+    The past state has prior N(0, V_inf + inflation * I): inflation = 0 is DKA-C's stationary prior (Eq. 8),
     inflation -> infinity the flat prior of RFA (Appendix F).
 
     Returns (Phi, H, Sigma).
@@ -82,9 +82,9 @@ def student_t_weight(d2, nu, d):
     return (1 + d2 / nu) ** (-(nu + d) / d)
 
 
-def dka_update(Xq, Xk, Xv, t, A, Q, R, U, nu, inflation=0.0, saturation=None):
+def dkac_update(Xq, Xk, Xv, t, A, Q, R, U, nu, inflation=0.0, saturation=None):
     """
-    One DKA layer for a single head, literally per Eqs. 9-10 with p = 1 (absorbed into U).
+    One DKA-C layer for a single head, literally per Eqs. 9-10 with p = 1 (absorbed into U).
 
     Xq, Xk, Xv: complex [N, d], the current estimates read through the query, key and value projections.
     t: [N] increasing times. U: proximal prior covariance [d, d]. nu: Student-t degrees of freedom.

@@ -6,8 +6,8 @@ images/eviction/eviction_curve.pdf (and .png):
 
 Reads the eviction_*.txt / .log sweeps written by eval_eviction.py (rows "model policy [param] cache ppl ...") and
 plots perplexity on positions 2048-4096 against kept keys per head: lines for sliding windows (RoPE, ALiBi, RFA,
-DKA; DKA's also at the per-head policies' cache sizes), calibrated windows (eps sweep, fitted on validation blocks)
-for ALiBi and DKA, ALiBi's slope windows, DKA's windows of k horizons (lags < k / mu_h, from the decay rates
+DKA-C; DKA-C's also at the per-head policies' cache sizes), calibrated windows (eps sweep, fitted on validation blocks)
+for ALiBi and DKA-C, ALiBi's slope windows, DKA-C's windows of k horizons (lags < k / mu_h, from the decay rates
 alone; also capped at the training length), the worst-case bound of Proposition 2 at eps = 0.01 as one point, and
 dotted horizontal lines at each model's full-context perplexity. No GPU needed.
 """
@@ -23,15 +23,15 @@ from common import IMAGES
 SOURCES = {
     "eviction_sweep.txt": {("B2", "uniform"), ("B2", "full"), ("B2", "thresh")},
     "eviction_b1_rerun.txt": {("B1", "uniform")},                       # RoPE: seed 2025 rerun on the current code
-    "eviction_b1.txt": {("DKA", "uniform"), ("DKA", "full"), ("DKA", "bound"), ("DKA", "boundcap")},
+    "eviction_b1.txt": {("DKA-C", "uniform"), ("DKA-C", "full"), ("DKA-C", "bound"), ("DKA-C", "boundcap")},
     "eviction_b1_others.txt": {("RFA", "uniform"), ("RFA", "full")},
-    "eviction_b1_matched.txt": {("DKA", "uniform")},                                # W at the per-head cache sizes
-    "eviction_b1_val_part1.log": {("DKA", "cal"), ("RFA", "cal"), ("DKA", "calcap")},
+    "eviction_b1_matched.txt": {("DKA-C", "uniform")},                                # W at the per-head cache sizes
+    "eviction_b1_val_part1.log": {("DKA-C", "cal"), ("RFA", "cal"), ("DKA-C", "calcap")},
     "eviction_b1_val2.txt": {("ALiBi", "cal")},
-    "eviction_horizon.txt": {("DKA", "horizon"), ("DKA", "horizoncap")},              # k horizons, lags < k / mu_h
+    "eviction_horizon.txt": {("DKA-C", "horizon"), ("DKA-C", "horizoncap")},              # k horizons, lags < k / mu_h
 }
-NAMES = {"B1": "RoPE", "B2": "ALiBi", "ALiBi": "ALiBi", "RFA": "RFA", "DKA": "DKA"}
-COLORS = {"RoPE": "#E69F00", "ALiBi": "#0072B2", "RFA": "#CC79A7", "DKA": "#000000"}
+NAMES = {"B1": "RoPE", "B2": "ALiBi", "ALiBi": "ALiBi", "RFA": "RFA", "DKA-C": "DKA-C"}
+COLORS = {"RoPE": "#E69F00", "ALiBi": "#0072B2", "RFA": "#CC79A7", "DKA-C": "#000000"}
 ROW = re.compile(r"^(\w+)\s+(?:(full)|(uniform|calcap|cal|boundcap|bound|thresh|horizoncap|horizon)\s+([\d.e-]+))"
                  r"\s+([\d.]+)\s+([\d.]+)\s")
 
@@ -58,7 +58,7 @@ def main():
 
     fig, ax = plt.subplots(figsize=(5.5, 3.6))
     xy = lambda pts: tuple(zip(*[(c, p) for c, p, _ in pts]))
-    for model in ("RoPE", "ALiBi", "RFA", "DKA"):
+    for model in ("RoPE", "ALiBi", "RFA", "DKA-C"):
         c = COLORS[model]
         x, y = xy(rows[(model, "uniform")])
         ax.plot(x, y, "-o", color=c, ms=3.5, lw=1.4, label=f"{model}, sliding window")
@@ -66,25 +66,25 @@ def main():
             y_full = rows[(model, "full")][0][1]
             ax.axhline(y_full, color=c, ls=":", lw=1.0)
             ax.text(3200, y_full + 0.05, f"{model}, full context", color=c, fontsize=6.5, ha="right", va="bottom")
-    for model, marker in (("ALiBi", "^"), ("DKA", "s")):
+    for model, marker in (("ALiBi", "^"), ("DKA-C", "s")):
         x, y = xy(rows[(model, "cal")])
         ax.plot(x, y, marker, color=COLORS[model], mfc="white", ms=6, mew=1.3, ls="--", lw=0.8,
                 label=f"{model}, calibrated")
-    hz = [pt for pt in rows[("DKA", "horizon")] if pt[1] < 26.0]       # k horizons per head; k = 1 is off the axis
+    hz = [pt for pt in rows[("DKA-C", "horizon")] if pt[1] < 26.0]       # k horizons per head; k = 1 is off the axis
     x, y = xy(hz)
-    ax.plot(x, y, "-D", color=COLORS["DKA"], ms=5, lw=1.0, label="DKA, $k$ horizons")
+    ax.plot(x, y, "-D", color=COLORS["DKA-C"], ms=5, lw=1.0, label="DKA-C, $k$ horizons")
     offsets = {1.5: (5, 2), 2: (5, 2), 3: (-4, -11), 5: (-2, 6)}
     for cache, ppl, k in hz:
         if k in offsets:
             ax.annotate(f"$k$={k:g}", (cache, ppl), textcoords="offset points", xytext=offsets[k], fontsize=6)
-    bound = [pt for pt in rows[("DKA", "bound")] if abs(pt[2] - 0.01) < 1e-9]       # the worst-case bound, eps = 0.01
+    bound = [pt for pt in rows[("DKA-C", "bound")] if abs(pt[2] - 0.01) < 1e-9]       # the worst-case bound, eps = 0.01
     x, y = xy(bound)
-    ax.plot(x, y, "*", color=COLORS["DKA"], ms=9, ls="none", label=r"DKA, worst-case bound ($\varepsilon$=0.01)")
+    ax.plot(x, y, "*", color=COLORS["DKA-C"], ms=9, ls="none", label=r"DKA-C, worst-case bound ($\varepsilon$=0.01)")
     x, y = xy(rows[("ALiBi", "thresh")])
     ax.plot(x, y, "v", color=COLORS["ALiBi"], ms=5.5, ls="none", label="ALiBi, slope windows")
-    cap = [pt for pt in rows[("DKA", "horizoncap")] if pt[1] < 26.0]
+    cap = [pt for pt in rows[("DKA-C", "horizoncap")] if pt[1] < 26.0]
     x, y = xy(cap)
-    ax.plot(x, y, "P", color=COLORS["DKA"], ms=6, ls="none", label="DKA, $k$ horizons capped at 512")
+    ax.plot(x, y, "P", color=COLORS["DKA-C"], ms=6, ls="none", label="DKA-C, $k$ horizons capped at 512")
     for cache, ppl, k in cap:
         ax.annotate(f"{k:g}", (cache, ppl), textcoords="offset points", xytext=(-3, -10), fontsize=6)
 

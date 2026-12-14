@@ -15,14 +15,14 @@ import torch
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from dka import DKAConfig
+from dka import DKACConfig
 from dka.clock import window_penalty
-from dka.dka_attention import MultiheadIsotropicDKA
+from dka.dkac_attention import MultiheadIsotropicDKAC
 
 F64 = torch.float64
 D_MODEL, H, D = 12, 3, 4
 
-# The variants the clock runs under: the full DKA (Student-t weight, Sigma_n growing with lag), and the lean DKA of
+# The variants the clock runs under: the full DKA-C (Student-t weight, Sigma_n growing with lag), and the lean DKA-C of
 # the clock experiments (flat precision, exponential weight) with a static head, tempered in it or in every head
 CONFIGS = {
     "full": dict(temperature=True),
@@ -42,7 +42,7 @@ def make_pair(kw, seed=0, random_clock=False):
     """(clocked, token-clock) float64 layers with the same weights; per-head scalars randomized, the static heads'
     mu = 0 kept. random_clock: clock weights drawn so that the steps vary from token to token (about 0.1 to 5)."""
     torch.manual_seed(seed)
-    clocked = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=D, clock="shared", **kw)).double()
+    clocked = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=D, clock="shared", **kw)).double()
     g = torch.Generator().manual_seed(seed + 100)
     with torch.no_grad():
         for name in ("sigma_raw", "eta_raw", "nu_raw", "log_c", "log_tau"):
@@ -56,7 +56,7 @@ def make_pair(kw, seed=0, random_clock=False):
         if random_clock:
             clocked.clock.proj.weight.copy_(0.4 * torch.randn(H, D_MODEL, generator=g, dtype=F64))
             clocked.clock.proj.bias.copy_(0.3 * torch.randn(H, generator=g, dtype=F64))
-    ref = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=D, **kw)).double()
+    ref = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=D, **kw)).double()
     missing, unexpected = ref.load_state_dict(clocked.state_dict(), strict=False)
     assert not missing and all(k.startswith("clock.") for k in unexpected), (missing, unexpected)
     return clocked, ref
@@ -186,7 +186,7 @@ def test_clock_guards():
     for bad in (dict(kernel="triton", flat_precision=True, robust_weight=False), dict(kernel="flex"),
                 dict(clock_weight=-1.0)):
         try:
-            DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=D, clock="shared", **bad)
+            DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=D, clock="shared", **bad)
             raise AssertionError(f"accepted {bad}")
         except ValueError:
             pass

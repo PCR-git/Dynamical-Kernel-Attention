@@ -1,7 +1,7 @@
 import torch
 from tqdm import tqdm
 
-from dka import MultiheadIsotropicRFA, MultiheadIsotropicDKA
+from dka import MultiheadIsotropicRFA, MultiheadIsotropicDKAC
 
 ##########################################################################################
 ##########################################################################################
@@ -95,12 +95,12 @@ def autoregressive_sample(model, start_seq, max_gen_len, t_measure=None, t_equal
 ##########################################################################################
 
 def get_rfa_layers(model):
-    """The RFA and DKA attention layers of a model, in order."""
-    return [m for m in model.modules() if isinstance(m, (MultiheadIsotropicRFA, MultiheadIsotropicDKA))]
+    """The RFA and DKA-C attention layers of a model, in order."""
+    return [m for m in model.modules() if isinstance(m, (MultiheadIsotropicRFA, MultiheadIsotropicDKAC))]
 
 
 def get_model_sde_snapshots(model):
-    """Per-layer dict of the physical per-head SDE parameters (numpy arrays). RFA has tau; DKA has prior_weight
+    """Per-layer dict of the physical per-head SDE parameters (numpy arrays). RFA has tau; DKA-C has prior_weight
     (c_h) and, with variance inflation, zeta."""
     snapshot = {}
     with torch.no_grad():

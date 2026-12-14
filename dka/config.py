@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from typing import Literal, Optional
 
 
@@ -68,10 +68,10 @@ class RFAConfig:
     full_residual_norm: bool = True  # False = use only the cross term (dot-product attention)
     rotate_values: bool = True       # False = aggregate values without rotation or counter-rotation (M2.4)
 
-    # --- Output: "innovation" = W_o (V_bar - V), as in the paper's Algorithm 1 (comparable with DKA);
-    # "estimate" = W_o V_bar, as in the paper's experiments and all checkpoints trained before DKA ---
+    # --- Output: "innovation" = W_o (V_bar - V), as in the paper's Algorithm 1 (comparable with DKA-C);
+    # "estimate" = W_o V_bar, as in the paper's experiments and all checkpoints trained before DKA-C ---
     output: Literal["innovation", "estimate"] = "innovation"
-    # --- Prior on the current state: "flat" = maximum likelihood (the paper's RFA); "tokens" = DKA's proximal prior,
+    # --- Prior on the current state: "flat" = maximum likelihood (the paper's RFA); "tokens" = DKA-C's proximal prior,
     # a null slot gamma^-2 worth c_h agreeing lag-0 tokens, giving dV = (M - S V) / (gamma^-2 + S) with S = sum a ---
     prior: Literal["flat", "tokens"] = "flat"
     init_prior_weight: float = 1.0
@@ -165,9 +165,9 @@ class RFAConfig:
 
 
 @dataclass(frozen=True)
-class DKAConfig:
+class DKACConfig:
     """
-    Configuration of a multi-head Isotropic DKA layer (Dynamical_Kernel_Attention.tex, Algorithm 1).
+    Configuration of a multi-head Isotropic DKA-C layer (Dynamical_Kernel_Attention.tex, Algorithm 1).
 
     Shapes as in RFAConfig: each head works in a complex space of dimension head_dim, so the projections
     map d_model -> 2 * n_heads * head_dim.
@@ -178,10 +178,11 @@ class DKAConfig:
     head_dim: int
 
     # --- Dynamics: eigenvalues lambda_k = -mu + i*omega_k (per head); as in RFAConfig ---
-    frequency_init: Literal["rope", "spectral"] = "spectral"  # "spectral" = SC-DKA
-    decay_init: Literal["spectral", "log_linear"] = "spectral"  # "spectral": mu_h = damping * omega_h,max
+    frequency_init: Literal["rope", "spectral"] = "spectral"  # "spectral" = SC-DKA-C
+    decay_init: Literal["spectral", "log_linear", "alibi"] = "spectral"  # "spectral": mu_h = damping * omega_h,max
+    # "alibi": mu_h = m_h / 2 with ALiBi's slopes m_h (head 0 the steepest), so that log h = -2 mu_h dt is ALiBi's bias
     damping: float = 0.05
-    zero_decay_frac: float = 0.0     # DKA uses slow heads rather than mu = 0 (the mu = 0 path is supported)
+    zero_decay_frac: float = 0.0     # DKA-C uses slow heads rather than mu = 0 (the mu = 0 path is supported)
     decay_scale: float = 1.0
     omega_rescale: float = 1.0
     rope_base: float = 10000.0
@@ -221,7 +222,7 @@ class DKAConfig:
     calibration_length: int = 512    # prior="window": context length over which S_bar is summed (the training length)
     init_prior_var: float = 1.0      # initial gamma^2 for prior="direct"
 
-    # --- Variance inflation (Appendix F): None = DKA's stationary prior; zeta in [0, 1) = initial inflation ---
+    # --- Variance inflation (Appendix F): None = DKA-C's stationary prior; zeta in [0, 1) = initial inflation ---
     inflation: Optional[float] = None
     learn_inflation: bool = True
 
@@ -252,10 +253,15 @@ class DKAConfig:
     # --- Length tempering (eq:tempering): tau_h(i) = delta_h + s_h log m_eff,i, m_eff,i = sum_{j <= i} E_ij^2 (i + 1 in
     # a static head, saturating at the memory length in a decaying one), delta_h = the learned tau_h, s_h = softplus(raw)
     # from 0.01 (softplus, not weight-decayed). "static": s_h in the static heads only; "all": in every head; None: off.
-    # "default" (DKA-S): "static" when there are static heads and temperature=True, else None; tempering every head
+    # "default" (DKA-C-S): "static" when there are static heads and temperature=True, else None; tempering every head
     # costs ~10% in the fused kernel and is not expected to help the decaying heads. Needs temperature=True and kernel
     # 'explicit' or 'triton' (per-row kappa in dka/fused.py) ---
     length_temper: Optional[Literal["static", "all", "default"]] = "default"
+    # --- Length prior: the static heads' null logit log gamma^-2 + log m_eff,i, m_eff,i = i + 1 keys at query i (N if
+    # not causal), i.e. a prior 1 / m_eff that any one key is the match. The clutter's evidence grows with the number of
+    # keys; against a null slot scaled by it, its share stays constant with length (as in a softmax). Needs static_heads
+    # >= 1; not with kernel 'flex' (no static heads there) ---
+    length_prior: bool = False
 
     # --- Output: "innovation" = W_o dV (the paper); "estimate" = W_o (V + dV), the new estimate itself, as in RFA's
     # published runs (an abstaining head then passes its own value through) ---
@@ -279,7 +285,7 @@ class DKAConfig:
     transition_paper: bool = False
     # --- Content-driven clock (paper, Appendix "Content-Driven Clock"; dka/clock.py): each decaying head advances by
     # s_l = softplus(w_h . z_l + b_h) per token (1 at initialization) and every lag becomes the clock lag T_i - T_j,
-    # T_i = sum_{l <= i} s_l. "shared": one clock drives the decay and the rotation (DKA-C). None = the token clock.
+    # T_i = sum_{l <= i} s_l. "shared": one clock drives the decay and the rotation (DKA-Clock). None = the token clock.
     # clock_weight (lambda) > 0 adds the window rule lambda sum_h E[relu(min(L, clock_k / mu_h) - T_L)] in training
     # (0 = off, the default). Explicit kernel only ---
     clock: Optional[Literal["shared"]] = None
@@ -305,7 +311,7 @@ class DKAConfig:
     # "polar_obs" = the polar appendix with the test and the information separated: d^2 = 2 kappa^obs (1 - cos), with
     # kappa^obs = m_j^2 / Sigma_{n,t} in the key's own units (no E), information E^2 kappa^obs, null c_h kappa_ii
     residual: Literal["euclidean", "polar", "dot", "dot_noE", "polar_obs"] = "euclidean"
-    # polar_obs forcing in Sigma_{n,t}: "constant" v_inf (1 - E^2) as in DKA, or "magnitude" m_j^2 (1 - E^2) / 2d
+    # polar_obs forcing in Sigma_{n,t}: "constant" v_inf (1 - E^2) as in DKA-C, or "magnitude" m_j^2 (1 - E^2) / 2d
     polar_forcing: Literal["constant", "magnitude"] = "constant"
     init_rho_sq: float = 1e-3        # polar_obs: initial rho^2 (measurement noise rho^2 m^2 next to eta^2)
     # polar_obs magnitude: "token" m_j^2 = |K_j|^2 (magnitude as confidence), or "constant" a learned m_h^2 per head
@@ -332,7 +338,7 @@ class DKAConfig:
     plain_values: bool = False
     # Key evidence: each key's measurement noise takes the previous layer's evidence share s_j = S_j / (gamma^-2 +
     # S_j) of the head with the same index (same horizon), eta_j^2 = eta^2 / (1 + a_h s_j), a_h = e^{alpha_h} - 1
-    # learned from alpha_h = 0 (exactly DKA at the start; a_h > -1 keeps the noise positive). First layer: s = 0
+    # learned from alpha_h = 0 (exactly DKA-C at the start; a_h > -1 keeps the noise positive). First layer: s = 0
     key_evidence: bool = False
     # Key gain: each key's information is multiplied by g_j, log g_j = key_gain_cap * sigmoid(u_h . K_j + b_h) (nats),
     # computed from the unrotated key when it is written; the robust test and the null slot are unchanged. A capped
@@ -353,7 +359,7 @@ class DKAConfig:
     # Test scale: "sigma_n" tests the residual against its full variance Sigma_n (the paper); "measurement" tests it
     # against the measurement noise eta^2 alone, w(R^2 / (nu eta^2)), while the influence keeps 1/Sigma_n; "split"
     # tests it against Sigma_test = v_inf,test (1 - E^2) + eta^2 with its own forcing, initialized equal to the
-    # influence's (exactly DKA at the start; v_inf,test = 0 is "measurement"). A selective (redescending) weight with a
+    # influence's (exactly DKA-C at the start; v_inf,test = 0 is "measurement"). A selective (redescending) weight with a
     # test scale that grows with lag favors distant keys with large residuals
     test_scale: Literal["sigma_n", "measurement", "split"] = "sigma_n"
     # Learned decay: mu_h = omega_max,h (b_floor,h + softplus(beta_h / 10)), starting at the coupled mu. Heads whose
@@ -426,6 +432,8 @@ class DKAConfig:
         if self.length_temper is not None and (not self.temperature or self.kernel not in ("explicit", "triton")):
             raise ValueError("length_temper needs temperature=True and kernel 'explicit' or 'triton' (tau varies by "
                              "query)")
+        if self.length_prior and (self.static_heads < 1 or self.kernel == "flex"):
+            raise ValueError("length_prior needs static_heads >= 1 and a kernel other than 'flex'")
         if self.length_temper == "static" and self.static_heads < 1:
             raise ValueError("length_temper='static' needs static_heads >= 1")
         if self.clock is not None and self.kernel != "explicit":
@@ -480,13 +488,13 @@ class DKAConfig:
     def from_args(cls, args, d_model, n_heads, head_dim):
         """
         Build a config from the argparse-style `args` of the presets and notebooks. The dynamics and noise
-        flags are shared with RFAConfig.from_args; DKA's own are dka_prior, dka_init_prior_weight,
+        flags are shared with RFAConfig.from_args; DKA-C's own are dka_prior, dka_init_prior_weight,
         dka_init_prior_var, dka_inflation, dka_learn_inflation, dka_saturation and dka_learn_saturation. The S_bar calibration ("window") uses
         the training length args.seq_len.
         """
         for name, default in _RFA_ONLY_ARGS.items():
             if getattr(args, name, default) != default:
-                raise ValueError(f"args.{name}={getattr(args, name)!r} is an RFA ablation with no DKA counterpart.")
+                raise ValueError(f"args.{name}={getattr(args, name)!r} is an RFA ablation with no DKA-C counterpart.")
         if getattr(args, "scale_decay_by_time_interval", False):
             decay_scale = args.max_fixed_decay / (args.seq_len - 1)
         else:
@@ -495,7 +503,8 @@ class DKAConfig:
         return cls(
             d_model=d_model, n_heads=n_heads, head_dim=head_dim,
             frequency_init="spectral" if use_sc else "rope",
-            decay_init="log_linear" if (args.use_log_linear_decay and not use_sc) else "spectral",
+            decay_init=getattr(args, "dka_decay_init", None)
+                       or ("log_linear" if (args.use_log_linear_decay and not use_sc) else "spectral"),
             damping=args.damping,
             zero_decay_frac=args.zero_frac,
             decay_scale=decay_scale,
@@ -521,6 +530,7 @@ class DKAConfig:
             static_heads=getattr(args, "dka_static_heads", 0),
             brownian_static=getattr(args, "dka_brownian_static", False),
             length_temper=getattr(args, "dka_length_temper", "default"),
+            length_prior=getattr(args, "dka_length_prior", False),
             temperature=getattr(args, "dka_temperature", False),
             output=getattr(args, "dka_output", "innovation"),
             step_gain=getattr(args, "dka_step_gain", False),
@@ -560,7 +570,71 @@ class DKAConfig:
         )
 
 
-# RFA ablation flags (args name -> RFA default) that have no DKA counterpart
+# DKA-C options that the exact estimator does not implement: each must keep its DKACConfig default
+_DKA_UNSUPPORTED = ("weight", "inflation", "saturation", "far_evidence", "static_heads", "brownian_static",
+                    "length_prior", "transition_dt", "clock", "residual", "polar_forcing", "polar_magnitude",
+                    "polar_test", "test_scale", "zero_decay", "pure_rotation", "plain_values", "key_evidence",
+                    "key_gain_cap", "key_noise", "query_prior", "token_step", "kernel", "lean_params",
+                    "zero_decay_frac")
+
+
+@dataclass(frozen=True)
+class DKAConfig(DKACConfig):
+    """
+    Configuration of a multi-head Isotropic DKA layer, the exact estimator (Dynamical_Kernel_Attention.tex, Section
+    "Exact Estimator (DKA)" and Algorithm "DKA"; derivations in Kalman Kernel Attention.tex, where it was called KKA).
+    DKA shares DKA-C's dynamics, noise model, residual, robust weights, proximal prior, temperature and step gain, so
+    every DKACConfig field it supports keeps its meaning; DKA differs in how retained evidence is pooled (a Kalman
+    filter along each query's row). Decaying heads only, explicit computation (no fused kernel yet). The lean variant
+    (flat_precision with the exponential weight, robust_weight=False) tests each residual against eta^2 at every lag
+    with the weight exp(-tau R^2 / (nu eta^2)), as DKA-C's; unlike DKA-C's, the forcing (v_inf) still matters, in the
+    filter, so lean_params does not apply.
+
+        variance: the row recursion. "chunked" = exact, as a chunked Moebius scan (default); "loop" = exact, one key
+                  at a time (reference); "adjoint" = "chunked" with a hand-written backward (the adjoint
+                  recursion), the same values and gradients with much less memory; "frozen" = the
+                  unit-reliability filter's variance shared by all rows, so each gain depends only on its pair
+                  (stick-breaking with DKA's logits; the paper's frozen-variance variant)
+        chunk:    chunk size of the "chunked" and "adjoint" scans
+        anchor:   "proximal" = the current estimate is a proximal prior and the update is the proximal step with
+                  the exact information (the paper); "observation" = the current estimate is the row's last
+                  observation with noise gamma^2, and the output is the filter's mean (an ablation, not in the paper)
+    """
+
+    damping: float = 1.0             # the default spectrum: RoPE's base with b = 1 (DKACConfig keeps 0.05)
+    variance: Literal["chunked", "loop", "adjoint", "frozen"] = "chunked"
+    chunk: int = 16
+    anchor: Literal["proximal", "observation"] = "proximal"
+
+    def __post_init__(self):
+        super().__post_init__()
+        defaults = {f.name: f.default for f in fields(DKACConfig)}
+        changed = [n for n in _DKA_UNSUPPORTED if getattr(self, n) != defaults[n]]
+        if changed:
+            raise ValueError(f"DKA (exact pooling) does not implement the DKA-C options {changed}")
+        if self.length_temper is not None:
+            raise ValueError("length tempering is DKA-C-only (it needs static heads)")
+        if self.prior == "window":
+            raise ValueError("prior='window' calibrates DKA-C's composite evidence; use 'tokens' or 'direct'")
+        if self.anchor == "observation" and (self.prior == "none" or self.output != "innovation"
+                                             or self.flat_precision):
+            raise ValueError("the observation variant needs gamma^2 (the anchor's noise; prior='none' has none), "
+                             "outputs the innovation m_i - V_i, and scores against Sigma_n (no flat precision)")
+        if self.variance not in ("chunked", "loop", "adjoint", "frozen") or self.anchor not in ("proximal", "observation"):
+            raise ValueError(f"unknown variance {self.variance!r} or anchor {self.anchor!r}")
+        if self.chunk < 1:
+            raise ValueError(f"chunk must be positive, got {self.chunk}")
+
+    @classmethod
+    def from_args(cls, args, d_model, n_heads, head_dim):
+        """DKACConfig.from_args (the dynamics, noise, prior, temperature and step-gain flags are shared), plus
+        dka_variance, dka_chunk and dka_anchor."""
+        base = super().from_args(args, d_model, n_heads, head_dim)
+        return replace(base, variance=getattr(args, "dka_variance", "chunked"), chunk=getattr(args, "dka_chunk", 16),
+                       anchor=getattr(args, "dka_anchor", "proximal"))
+
+
+# RFA ablation flags (args name -> RFA default) that have no DKA-C counterpart
 _RFA_ONLY_ARGS = {"additive_bias_type": 1, "multiplicative_bias_type": 1, "use_full_residual_norm": 1,
                   "lambda_real_zero": False,
                   "zero_process_noise": False, "zero_key_measurement_noise": False}

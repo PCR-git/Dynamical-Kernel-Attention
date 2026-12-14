@@ -22,7 +22,7 @@ import sys
 
 import torch
 
-from eval_eviction import (CUT, MultiHeadAttentionLayer, MultiheadIsotropicDKA, MultiheadIsotropicRFA, load_tokenizer,
+from eval_eviction import (CUT, MultiHeadAttentionLayer, MultiheadIsotropicDKAC, MultiheadIsotropicRFA, load_tokenizer,
                            run, test_blocks)
 from eval_positions import load
 
@@ -54,7 +54,7 @@ def main():
     for name, run_dir in runs:
         model = load(run_dir, dev)
         for m in model.modules():
-            if isinstance(m, (MultiheadIsotropicDKA, MultiheadIsotropicRFA, MultiHeadAttentionLayer)):
+            if isinstance(m, (MultiheadIsotropicDKAC, MultiheadIsotropicRFA, MultiHeadAttentionLayer)):
                 m.register_forward_pre_hook(lambda mod, inp: CUT.update(layer=mod))
         for setting in ("full", "window"):
             CUT.update(policy=None if setting == "full" else "uniform", W=W)

@@ -1,5 +1,5 @@
 """
-Windowed DKA kernel, stage 4: time and memory of one attention core (no projections), bf16, causal, one sequence of
+Windowed DKA-C kernel, stage 4: time and memory of one attention core (no projections), bf16, causal, one sequence of
 12 heads of width 128 (the 124M / 153M PG-19 shapes), at 4k to 32k tokens, forward and forward + backward:
 
   dka full      the lean Triton kernel, full context (dka/fused.py)

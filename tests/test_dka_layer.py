@@ -1,5 +1,5 @@
 """
-Checks of the DKA attention layer (dka/dka_attention.py): against the literal reference (dka/reference.py),
+Checks of the DKA-C attention layer (dka/dkac_attention.py): against the literal reference (dka/reference.py),
 against RFA in the flat-prior limit, the limits of Section 3.4 and Appendix E, Proposition 3, and numerics.
 
     python tests/test_dka_layer.py
@@ -15,9 +15,9 @@ import torch.nn.functional as F
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from dka import DKAConfig, MultiheadIsotropicDKA, RFAConfig, MultiheadIsotropicRFA
+from dka import DKACConfig, MultiheadIsotropicDKAC, RFAConfig, MultiheadIsotropicRFA
 from dka.kernels import rotate, rotation_angles
-from dka.reference import dka_update
+from dka.reference import dkac_update
 
 C128, F64 = torch.complex128, torch.float64
 D_MODEL, H, D = 12, 3, 4
@@ -35,9 +35,9 @@ def cplx(x):
 
 
 def make_layer(seed=0, mu=(0.08, 0.3, 0.7), **kw):
-    """A float64 DKA layer with randomized per-head parameters (so that no default value hides a mistake)."""
+    """A float64 DKA-C layer with randomized per-head parameters (so that no default value hides a mistake)."""
     torch.manual_seed(seed)
-    layer = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=D, **kw)).double()
+    layer = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=D, **kw)).double()
     g = torch.Generator().manual_seed(seed + 100)
     rnd = lambda lo, hi: lo + (hi - lo) * torch.rand(H, generator=g, dtype=F64)
     with torch.no_grad():
@@ -69,7 +69,7 @@ def inputs(B=2, N=6, seed=1, irregular=True):
 # ---------------------------------------------------------------------------------------------------
 
 def test_matches_reference():
-    """dV of the layer equals the literal per-pair update of Eqs. 9-10 (dka.reference.dka_update), per head."""
+    """dV of the layer equals the literal per-pair update of Eqs. 9-10 (dka.reference.dkac_update), per head."""
     for kw in (dict(), dict(inflation=0.3), dict(prior="direct"), dict(prior="window"),
                dict(process_noise="steady_state", inflation=0.6), dict(saturation=1.0), dict(saturation=1.0, inflation=0.3)):
         layer = make_layer(**kw)
@@ -84,7 +84,7 @@ def test_matches_reference():
                 I = torch.eye(D, dtype=C128)
                 m = 0.0 if p["theta"] is None else s2 / (2 * mu) * math.exp(p["theta"][h].item())
                 s_max = None if p["log_saturation"] is None else math.exp(p["log_saturation"][h].item())
-                ref = dka_update(Xq[b, :, h], Xk[b, :, h], Xv[b, :, h], t[b], A, s2 * I, p["eta_sq"][h].item() * I,
+                ref = dkac_update(Xq[b, :, h], Xk[b, :, h], Xv[b, :, h], t[b], A, s2 * I, p["eta_sq"][h].item() * I,
                                  math.exp(-p["log_prior_precision"][h].item()) * I, p["nu"][h].item(), inflation=m,
                                  saturation=s_max)
                 close(cplx(meta["dV"][b, :, h]), ref["dV"], 1e-10)
@@ -243,8 +243,8 @@ def test_estimate_output():
 
 def test_rotation_ablations():
     """zero_rotations zeroes omega and keeps mu; rotate_values=False changes the output only when omega != 0."""
-    layer = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=D, zero_rotations=True))
-    ref = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=D))
+    layer = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=D, zero_rotations=True))
+    ref = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=D))
     assert (layer.omega == 0).all() and torch.equal(layer.mu, ref.mu)
     x, t = inputs(N=8)
     rot, norot = make_layer(), make_layer(rotate_values=False)
@@ -313,8 +313,8 @@ def test_query_chunk():
 def test_prope():
     """prope_length: heads with horizon above it lose the frequencies with period above it; other heads keep all."""
     L = 512.0
-    layer = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=8, head_dim=32, damping=1.0, prope_length=L))
-    ref = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=8, head_dim=32, damping=1.0))
+    layer = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=8, head_dim=32, damping=1.0, prope_length=L))
+    ref = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=8, head_dim=32, damping=1.0))
     slow = (1 / ref.mu > L)[:, None]
     low = 2 * math.pi / ref.omega > L
     assert slow.any() and not slow.all()
@@ -323,8 +323,8 @@ def test_prope():
 
 def test_decay_cap():
     """decay_cap: mu_h = min(mu_h, cap); frequencies and the heads below the cap are unchanged."""
-    ref = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=8, head_dim=32, damping=1.0))
-    cap = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=8, head_dim=32, damping=1.0, decay_cap=3 / 512))
+    ref = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=8, head_dim=32, damping=1.0))
+    cap = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=8, head_dim=32, damping=1.0, decay_cap=3 / 512))
     assert torch.equal(cap.mu, ref.mu.clamp(max=3 / 512)) and torch.equal(cap.omega, ref.omega)
     assert (ref.mu > 3 / 512).any() and (ref.mu < 3 / 512).any()
 
@@ -372,8 +372,8 @@ def test_flat_precision_and_zero_decay():
     close(flat(x, t_measure=t * 5)[0], out, 1e-12)
     out.square().mean().backward()
     assert all(p.grad is None or torch.isfinite(p.grad).all() for p in flat.parameters())
-    zd = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=D, damping=1.0, zero_decay=True))
-    ref = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=D, damping=1.0))
+    zd = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=D, damping=1.0, zero_decay=True))
+    ref = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=D, damping=1.0))
     assert (zd.mu == 0).all() and (ref.mu > 0).all()
     close(zd.sde_params()["sigma_sq"], ref.sde_params()["sigma_sq"], 1e-6)
 
@@ -518,7 +518,7 @@ def test_measurement_test_scale():
     """test_scale='measurement': logits -log Sigma_n - tau kappa log(1 + R^2 / (nu eta^2)), checked against the
     formula from the layer's own Q and K; equal to the default when the forcing vanishes (Sigma_n = eta^2); and a
     key's weight a = w / Sigma_n then falls as the forcing grows for every residual, unlike the default."""
-    from dka.kernels import dka_covariance, dka_residual_norm_sq
+    from dka.kernels import dkac_covariance, dka_residual_norm_sq
     x, t = inputs(N=8)
     layer = make_layer(test_scale="measurement", temperature=True)
     with torch.no_grad():
@@ -531,7 +531,7 @@ def test_measurement_test_scale():
         K = rotate(layer._project_in(layer.W_k, x), cos, -sin)
         lags = (t[:, :, None] - t[:, None, :]).abs()[..., None]
         E = torch.exp(-p["mu"] * lags)
-        Sigma = dka_covariance(p["mu"], p["sigma_sq"], p["eta_sq"], lags)
+        Sigma = dkac_covariance(p["mu"], p["sigma_sq"], p["eta_sq"], lags)
         R_sq = dka_residual_norm_sq(Q, K, E, E * E)
         kappa = (p["nu"] + D) / D
         logits = -torch.log(Sigma) - torch.exp(layer.log_tau) * kappa * torch.log1p(R_sq / (p["nu"] * p["eta_sq"]))
@@ -683,10 +683,10 @@ def test_blocked_reference():
 
 
 def test_blocked_gradcheck():
-    """The hand-written backward of BlockedDKA against finite differences, for all three outputs (o1, lse1, lse2)
+    """The hand-written backward of BlockedDKAC against finite differences, for all three outputs (o1, lse1, lse2)
     and every differentiable input (q, k, v and the five per-head constants), Student-t and exponential weight,
     causal and not, irregular positions."""
-    from dka.fused_reference import BlockedDKA
+    from dka.fused_reference import BlockedDKAC
     g = torch.Generator().manual_seed(3)
     B, H, N, D2, Dv = 1, 2, 7, 4, 3
     q, k, v = (0.5 * torch.randn(B, H, N, n, generator=g, dtype=F64) for n in (D2, D2, Dv))
@@ -700,7 +700,7 @@ def test_blocked_gradcheck():
     for robust in (True, False):
         for causal in (True, False):
             args = [x.clone().requires_grad_() for x in inputs_]
-            fn = lambda q, k, v, mu, v_inf, s_inf, inv_nu, coef: BlockedDKA.apply(
+            fn = lambda q, k, v, mu, v_inf, s_inf, inv_nu, coef: BlockedDKAC.apply(
                 q, k, v, t, mu, v_inf, s_inf, inv_nu, coef, robust, causal, 3, 2)
             assert torch.autograd.gradcheck(fn, args, eps=1e-6, atol=1e-7, rtol=1e-5), (robust, causal)
 
@@ -744,7 +744,7 @@ def test_fused_lean_backward_gpu():
     except Exception:
         print("        (skipped: no GPU or Triton)")
         return
-    from dka.fused_reference import BlockedDKA
+    from dka.fused_reference import BlockedDKAC
     g = torch.Generator().manual_seed(0)
     B, H, N = 2, 3, 150
     q0, k0, v0 = (0.4 * torch.randn(B, H, N, 32, generator=g) for _ in range(3))
@@ -754,7 +754,7 @@ def test_fused_lean_backward_gpu():
     one, zero = torch.ones(H, dtype=F64), torch.zeros(H, dtype=F64)
     for causal in (True, False):
         ref_in = [x.double().clone().requires_grad_() for x in (q0, k0, v0, mu0, kappa0)]
-        outs = BlockedDKA.apply(*ref_in[:3], t.double(), ref_in[3], zero, one, ref_in[4], one, False, causal, 32, 32)
+        outs = BlockedDKAC.apply(*ref_in[:3], t.double(), ref_in[3], zero, one, ref_in[4], one, False, causal, 32, 32)
         sum((o * wi.double()).sum() for o, wi in zip(outs, w)).backward()
         gpu_in = [x.cuda().clone().requires_grad_() for x in (q0, k0, v0, mu0, kappa0)]
         outs = FusedLean.apply(*gpu_in[:3], t.cuda(), gpu_in[3], gpu_in[4], causal)
@@ -779,8 +779,8 @@ def test_triton_layer_gpu():
     for kw in (dict(temperature=True), dict(output="estimate")):
         for t_m, causal in ((None, True), (t, True), (t, False)):
             torch.manual_seed(0)
-            ref = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean, **kw)).cuda()
-            fast = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean, **kw,
+            ref = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean, **kw)).cuda()
+            fast = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean, **kw,
                                                    kernel="triton")).cuda()
             fast.load_state_dict(ref.state_dict())
             with torch.no_grad():
@@ -799,6 +799,48 @@ def test_triton_layer_gpu():
                           a.grad.double() / a.grad.abs().max().clamp_min(1e-12), 1e-4)
 
 
+def test_length_prior():
+    """length_prior adds log m_eff,i (i + 1, or N if not causal) to the static heads' null logit: with r = S_i / gamma^-2
+    of the same layer without it, the step becomes r / (m_eff + r) in the static head and is unchanged in the others;
+    kernel='blocked' (through the fused kernels' combine) equals the explicit layer, outputs and gradients; it needs
+    static heads."""
+    import dka.fused_reference as fr
+    x, t = inputs(N=10)
+    lean = dict(flat_precision=True, robust_weight=False, temperature=True, static_heads=1, length_temper=None)
+    for t_m, causal in ((None, True), (t, True), (t, False)):
+        base, lp = make_layer(**lean), make_layer(**lean, length_prior=True)
+        lp.load_state_dict(base.state_dict())
+        with torch.no_grad():
+            _, i_b = base(x, t_measure=t_m, causal=causal, return_metadata=True)
+            o_l, i_l = lp(x, t_measure=t_m, causal=causal, return_metadata=True)
+        N = x.shape[1]
+        m = torch.arange(1, N + 1, dtype=F64) if causal else torch.full((N,), float(N), dtype=F64)
+        static = lp.prior_mask.bool()
+        r = i_b["step"] / i_b["null_share"]                                   # S / gamma^-2  [B, N, H]
+        expect = torch.where(static, r / (m[None, :, None] + r), i_b["step"])
+        close(i_l["step"], expect, 1e-10)
+        blocks = (fr.BLOCK_M, fr.BLOCK_N)
+        for fr.BLOCK_M, fr.BLOCK_N in ((4, 3), (16, 16)):
+            fast = make_layer(**lean, length_prior=True, kernel="blocked")
+            fast.load_state_dict(lp.state_dict())
+            ref = make_layer(**lean, length_prior=True)
+            ref.load_state_dict(lp.state_dict())
+            o_r, _ = ref(x, t_measure=t_m, causal=causal)
+            o_f, _ = fast(x, t_measure=t_m, causal=causal)
+            close(o_f, o_r, 1e-10)
+            o_r.square().mean().backward()
+            o_f.square().mean().backward()
+            for (n, a), (_, b) in zip(ref.named_parameters(), fast.named_parameters()):
+                if a.grad is not None:
+                    close(b.grad, a.grad, 1e-9)
+        fr.BLOCK_M, fr.BLOCK_N = blocks
+    try:
+        DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=D, length_prior=True)
+        raise AssertionError("length_prior without static heads should raise")
+    except ValueError:
+        pass
+
+
 def test_triton_length_temper_gpu():
     """Length tempering (a per-row kappa in the fused kernel) with kernel='triton' equals the explicit layer in float32,
     outputs and every parameter gradient (the slopes s_h included): one static head, tempering in the static head and
@@ -815,9 +857,9 @@ def test_triton_length_temper_gpu():
     for temper in ("static", "all"):
         for t_m, causal in ((None, True), (t, True), (t, False)):
             torch.manual_seed(0)
-            ref = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean,
+            ref = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean,
                                                   length_temper=temper)).cuda()
-            fast = MultiheadIsotropicDKA(DKAConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean,
+            fast = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean,
                                                    length_temper=temper, kernel="triton")).cuda()
             fast.load_state_dict(ref.state_dict())
             with torch.no_grad():
@@ -1017,13 +1059,13 @@ def _flex_cpu_cases():
 
 
 def test_learn_decay():
-    """learn_decay: starts at the coupled decay (the layer equals DKA); heads whose slowest period fits in L are
+    """learn_decay: starts at the coupled decay (the layer equals DKA-C); heads whose slowest period fits in L are
     covered, may slow down to horizon L but not beyond; the others may only decay faster; beta gets a gradient."""
     cfg = dict(d_model=D_MODEL, n_heads=8, head_dim=16, damping=1.0, calibration_length=512)
     torch.manual_seed(0)
-    ref = MultiheadIsotropicDKA(DKAConfig(**cfg)).double()
+    ref = MultiheadIsotropicDKAC(DKACConfig(**cfg)).double()
     torch.manual_seed(0)
-    lrn = MultiheadIsotropicDKA(DKAConfig(**cfg, learn_decay=True)).double()
+    lrn = MultiheadIsotropicDKAC(DKACConfig(**cfg, learn_decay=True)).double()
     close(lrn.sde_params()["mu"] / ref.sde_params()["mu"], 1.0, 1e-6)   # beta is set in float32 at construction
     x = torch.randn(2, 12, D_MODEL, dtype=F64, generator=torch.Generator().manual_seed(3))
     close(lrn(x)[0], ref(x)[0], 1e-6)
@@ -1052,9 +1094,9 @@ def test_learn_decay_cap():
     heads allowed to slow start away from their floor, where beta is not in softplus's flat tail."""
     cfg = dict(d_model=D_MODEL, n_heads=8, head_dim=16, damping=1.0, calibration_length=512)
     torch.manual_seed(0)
-    ref = MultiheadIsotropicDKA(DKAConfig(**cfg)).double()
+    ref = MultiheadIsotropicDKAC(DKACConfig(**cfg)).double()
     torch.manual_seed(0)
-    lrn = MultiheadIsotropicDKA(DKAConfig(**cfg, learn_decay=True, learn_decay_cap=0.5)).double()
+    lrn = MultiheadIsotropicDKAC(DKACConfig(**cfg, learn_decay=True, learn_decay_cap=0.5)).double()
     close(lrn.sde_params()["mu"] / ref.sde_params()["mu"], 1.0, 1e-6)
     x = torch.randn(2, 12, D_MODEL, dtype=F64, generator=torch.Generator().manual_seed(3))
     close(lrn(x)[0], ref(x)[0], 1e-6)
@@ -1075,7 +1117,7 @@ def test_learn_decay_cap():
         else:
             close(mu[k] / ref.mu[k], 0.999, 1e-6)                       # already slower: as without the cap
     try:
-        DKAConfig(**cfg, learn_decay_cap=0.5)                           # the cap needs learn_decay
+        DKACConfig(**cfg, learn_decay_cap=0.5)                           # the cap needs learn_decay
         raise AssertionError("learn_decay_cap without learn_decay accepted")
     except ValueError:
         pass
@@ -1088,9 +1130,9 @@ def test_learn_decay_log_init():
     cfg = dict(d_model=D_MODEL, n_heads=8, head_dim=16, damping=1.0, calibration_length=512, learn_decay=True,
                learn_decay_cap=0.5)
     torch.manual_seed(0)
-    soft = MultiheadIsotropicDKA(DKAConfig(**cfg)).double()
+    soft = MultiheadIsotropicDKAC(DKACConfig(**cfg)).double()
     torch.manual_seed(0)
-    lrn = MultiheadIsotropicDKA(DKAConfig(**cfg, learn_decay_param="log", learn_decay_init=0.1)).double()
+    lrn = MultiheadIsotropicDKAC(DKACConfig(**cfg, learn_decay_param="log", learn_decay_init=0.1)).double()
     covered = (2 * math.pi / lrn.omega.abs().min(-1).values <= 512)
     b = lrn.sde_params()["mu"] / lrn.decay_w_max
     close(b[covered], 0.1, 1e-6)                                        # covered heads start weak
@@ -1104,15 +1146,15 @@ def test_learn_decay_log_init():
     lrn(x)[0].square().mean().backward()
     assert torch.isfinite(lrn.decay_beta.grad).all() and (lrn.decay_beta.grad != 0).any()
     try:
-        MultiheadIsotropicDKA(DKAConfig(**cfg, learn_decay_init=1e-4))   # below the covered heads' floor
+        MultiheadIsotropicDKAC(DKACConfig(**cfg, learn_decay_init=1e-4))   # below the covered heads' floor
         raise AssertionError("learn_decay_init below a covered floor accepted")
     except ValueError:
         pass
 
 
 def test_key_gain():
-    """key_gain_cap: log g_j = cap * sigmoid(u_h . K_j + b_h) from the unrotated key. With b -> -inf the layer is DKA;
-    with u = 0 and b -> +inf every key's log gain is the cap, which equals DKA with log c_h lowered by the cap (the
+    """key_gain_cap: log g_j = cap * sigmoid(u_h . K_j + b_h) from the unrotated key. With b -> -inf the layer is DKA-C;
+    with u = 0 and b -> +inf every key's log gain is the cap, which equals DKA-C with log c_h lowered by the cap (the
     gain multiplies the keys' information against the null slot); the gain does not depend on position (shifting t
     leaves it unchanged); u and b get finite gradients."""
     x, t = inputs(N=6)
@@ -1121,7 +1163,7 @@ def test_key_gain():
     with torch.no_grad():
         gain.log_tau.copy_(ref.log_tau)
         gain.gain_b.fill_(-1e4)
-    close(gain(x, t_measure=t)[0], ref(x, t_measure=t)[0], 1e-12)            # no gain: DKA
+    close(gain(x, t_measure=t)[0], ref(x, t_measure=t)[0], 1e-12)            # no gain: DKA-C
     with torch.no_grad():
         gain.gain_b.fill_(1e4)
         lowered = make_layer(temperature=True)
@@ -1145,10 +1187,10 @@ def test_key_gain():
 
 
 def test_split_test_scale():
-    """test_scale='split': the test's own forcing starts equal to the influence's, so the layer starts as DKA; with
+    """test_scale='split': the test's own forcing starts equal to the influence's, so the layer starts as DKA-C; with
     no test forcing it is test_scale='measurement'; in general the logits are -log Sigma_n - tau kappa
     log(1 + R^2 / (nu Sigma_test)), Sigma_test = v_inf,test (1 - E^2) + eta^2 (checked from the layer's Q and K)."""
-    from dka.kernels import dka_covariance, dka_residual_norm_sq
+    from dka.kernels import dkac_covariance, dka_residual_norm_sq
     x, t = inputs(N=8)
     ref, split, meas = make_layer(), make_layer(test_scale="split"), make_layer(test_scale="measurement")
     with torch.no_grad():                       # make_layer randomizes sigma_raw after the test forcing copied it
@@ -1167,8 +1209,8 @@ def test_split_test_scale():
         K = rotate(split._project_in(split.W_k, x), cos, -sin)
         lags = (t[:, :, None] - t[:, None, :]).abs()[..., None]
         E = torch.exp(-p["mu"] * lags)
-        Sigma = dka_covariance(p["mu"], p["sigma_sq"], p["eta_sq"], lags)
-        Sigma_test = dka_covariance(p["mu"], p["sigma_sq_test"], p["eta_sq"], lags)
+        Sigma = dkac_covariance(p["mu"], p["sigma_sq"], p["eta_sq"], lags)
+        Sigma_test = dkac_covariance(p["mu"], p["sigma_sq_test"], p["eta_sq"], lags)
         R_sq = dka_residual_norm_sq(Q, K, E, E * E)
         logits = -torch.log(Sigma) - (p["nu"] + D) / D * torch.log1p(R_sq / (p["nu"] * Sigma_test))
         A = torch.exp(logits).masked_fill(~torch.ones(8, 8, dtype=torch.bool).tril()[None, :, :, None], 0)
@@ -1179,7 +1221,7 @@ def test_split_test_scale():
 
 
 def test_key_evidence():
-    """key_evidence: with alpha = 0 the layer is DKA whatever the previous layer's share; with a = e^alpha - 1 and a
+    """key_evidence: with alpha = 0 the layer is DKA-C whatever the previous layer's share; with a = e^alpha - 1 and a
     constant share s, every key's noise is eta^2 / (1 + a s), which equals a plain layer with eta^2 scaled by
     1 / (1 + a s) and c_h scaled the same way (so that the null slot c_h / eta^2 is unchanged)."""
     x, t = inputs(N=8)
@@ -1200,7 +1242,7 @@ def test_key_evidence():
 
 
 def test_key_evidence_model():
-    """The model passes each layer's share to the next; with alpha = 0 its logits equal DKA's with the same weights."""
+    """The model passes each layer's share to the next; with alpha = 0 its logits equal DKA-C's with the same weights."""
     from dka.training.presets import make_args, build_language_model
     torch.manual_seed(0)
     small = dict(device="cpu", batch_size=1, num_blocks=2, seq_len=16)
@@ -1216,8 +1258,8 @@ def test_key_evidence_model():
 
 
 def test_b1_equivalence():
-    """DKA reduces exactly to RoPE attention (B1) with zero decay (E = h = 1), flat precision, the dot-product score
-    without attenuation, the exponential weight, no null slot, the estimate output and no value rotation. DKA's
+    """DKA-C reduces exactly to RoPE attention (B1) with zero decay (E = h = 1), flat precision, the dot-product score
+    without attenuation, the exponential weight, no null slot, the estimate output and no value rotation. DKA-C's
     coordinate with frequency -theta_k is rotated by e^{+i theta_k t}, as RoPE's pair (2k, 2k+1); B1's weights are
     copied there, the +theta_k coordinates get zero weights, and W_q is scaled by nu eta^2 / (2 sqrt d) so that the
     content logit 2 <Q~, K~> / (nu eta^2) equals RoPE's q.k / sqrt(d)."""
@@ -1230,7 +1272,7 @@ def test_b1_equivalence():
     with torch.no_grad():
         dka.omega.copy_(rope.rope.theta.double().expand(H, D // 2))
         p = dka.sde_params()
-        rows = torch.tensor([part * H * D + h * D + 2 * k + 1                    # DKA row of B1's row h D + 2k + part
+        rows = torch.tensor([part * H * D + h * D + 2 * k + 1                    # DKA-C row of B1's row h D + 2k + part
                              for h in range(H) for k in range(D // 2) for part in range(2)])
         for W, Wb, s in ((dka.W_q, rope.query_projection, (p["nu"] * p["eta_sq"]).repeat_interleave(D) / (2 * D ** 0.5)),
                          (dka.W_k, rope.key_projection, 1.0), (dka.W_v, rope.value_projection, 1.0)):
@@ -1249,7 +1291,7 @@ def test_b1_equivalence():
 
 def test_rfa_null_slot():
     """RFA with the proximal prior (prior="tokens"): a vanishing c_h recovers RFA's innovation output, and with full
-    inflation (zeta -> 1, h = 1) DKA with the same null slot equals it exactly (tau = 1, no floor)."""
+    inflation (zeta -> 1, h = 1) DKA-C with the same null slot equals it exactly (tau = 1, no floor)."""
     x, t = inputs(N=8)
     cfg = dict(d_model=D_MODEL, n_heads=H, head_dim=D, output="innovation")
     flat = MultiheadIsotropicRFA(RFAConfig(**cfg)).double()
@@ -1458,7 +1500,9 @@ def test_fused_baselines_cpu():
     fa._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
     cases = (dict(), dict(yarn_original_length=8), dict(rope=None, alibi=True), dict(rope="sc_rope", bias_damping=1.0),
              dict(softmax_plus_one=True), dict(output="innovation"), dict(output="innovation", learned_null=True),
-             dict(rope=None, alibi=True, output="innovation", learned_null=True))
+             dict(rope=None, alibi=True, output="innovation", learned_null=True),
+             dict(static_heads=1, length_temper=True), dict(rope=None, alibi=True, static_heads=1, length_temper=True),
+             dict(rope_fraction=0.75))
     try:
         for kw in cases:
             for causal in (True, False):
@@ -1490,6 +1534,93 @@ def test_fused_baselines_cpu():
             pass
     finally:
         fa._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = debug
+
+
+def test_baseline_static_heads():
+    """static_heads in dot-product attention: the static heads are NoPE (RoPE: the last head, unrotated; ALiBi: its
+    slowest head, slope 0, which with 3 heads is not the last) and the others unchanged; length_temper multiplies the
+    static heads' scores by tau(i) = 1 + s_h log(i + 1), from s = 0.01. ALiBi at 12 heads makes the 2^-8 head static."""
+    from dka.model.baselines.attention import MultiHeadAttentionLayer
+    from dka.model.baselines.pos_encoding import get_alibi_slopes
+    from dka.model.config import AttentionConfig
+    make = lambda **kw: MultiHeadAttentionLayer(AttentionConfig(d_model=D_MODEL, n_heads=H, width=H * D, **kw)).double()
+    x = torch.randn(2, 10, D_MODEL, dtype=F64, generator=torch.Generator().manual_seed(1))
+    for pos in (dict(), dict(rope=None, alibi=True)):
+        torch.manual_seed(0)
+        ref, nope, static = make(**pos), make(rope=None), make(**pos, static_heads=1)
+        j = int(static.static_mask.nonzero())                               # the static head
+        assert j == (int(get_alibi_slopes(H).flatten().argmin()) if pos else H - 1)
+        o = [h for h in range(H) if h != j]
+        weights = dict(ref.named_parameters())                                # parameters only (not ALiBi's slopes)
+        nope.load_state_dict(weights, strict=False), static.load_state_dict(weights, strict=False)
+        w, w_ref, w_nope = (m(x)[1]["attn_mat"] for m in (static, ref, nope))
+        close(w[:, o], w_ref[:, o], 1e-12)                                    # the other heads as before
+        close(w[:, j], w_nope[:, j], 1e-12)                                   # the static head NoPE
+        assert (w[:, j] - w_ref[:, j]).abs().max() > 1e-6
+        tempered = make(**pos, static_heads=1, length_temper=True)
+        tempered.load_state_dict(weights, strict=False)
+        with torch.no_grad():
+            tempered.temper_slope.copy_(torch.tensor([0.3, -1.0, 0.5], dtype=F64))
+        w_t = tempered(x)[1]["attn_mat"]
+        close(w_t[:, o], w_ref[:, o], 1e-12)                                  # the slope enters the static head only
+        Q = ref.query_projection(x).view(2, 10, H, D)[:, :, j]
+        K = ref.key_projection(x).view(2, 10, H, D)[:, :, j]
+        tau = 1 + F.softplus(tempered.temper_slope[j].detach()) * torch.log(torch.arange(1, 11, dtype=F64))
+        scores = (Q @ K.transpose(-1, -2)) / math.sqrt(D) * tau[:, None]
+        scores = scores.masked_fill(torch.ones(10, 10, dtype=torch.bool).triu(1), float("-inf"))
+        close(w_t[:, j], torch.softmax(scores, -1), 1e-12)
+        tempered(x)[0].square().mean().backward()
+        g = tempered.temper_slope.grad
+        assert g[j] != 0 and (g[o] == 0).all()
+    wide = MultiHeadAttentionLayer(AttentionConfig(d_model=48, n_heads=12, width=48, rope=None, alibi=True,
+                                                   static_heads=1))
+    assert wide.static_mask.nonzero().flatten().tolist() == [7] and wide.alibi_slopes.flatten()[7] == 0
+    for bad in (dict(static_heads=H), dict(rope="sc_rope", static_heads=1), dict(length_temper=True)):
+        try:
+            make(**bad)
+            raise AssertionError(f"{bad} accepted")
+        except ValueError:
+            pass
+
+
+def test_alibi_coupling():
+    """alibi_coupled gives SC-RoPE's heads ALiBi's slopes in ascending order (the smallest on head 0, the lowest
+    frequencies; it needs sc_rope); DKA-C's decay_init='alibi' sets mu_h = m_h / 2, so log h = -2 mu_h dt is ALiBi's bias."""
+    from dka.model.baselines.attention import MultiHeadAttentionLayer
+    from dka.model.baselines.pos_encoding import get_alibi_slopes
+    from dka.model.config import AttentionConfig
+    m = get_alibi_slopes(8).flatten()
+    sc = MultiHeadAttentionLayer(AttentionConfig(d_model=64, n_heads=8, width=64, rope="sc_rope", alibi=True,
+                                                 alibi_coupled=True))
+    assert (sc.alibi_slopes.flatten() == m.flip(0)).all()
+    assert (sc.rope.theta.amax(-1).diff() > 0).all()                      # head 0: the lowest frequencies
+    try:
+        AttentionConfig(d_model=64, n_heads=8, width=64, rope="rope", alibi=True, alibi_coupled=True)
+        raise AssertionError("alibi_coupled without sc_rope accepted")
+    except ValueError:
+        pass
+    layer = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=8, head_dim=D, frequency_init="rope",
+                                            decay_init="alibi"))
+    close(layer.mu.double(), m.double() / 2, 1e-7)
+
+
+def test_baseline_prope():
+    """rope_fraction p (p-RoPE): the lowest (1 - p) of RoPE's frequencies are 0, so with p = 0.75 and D / 2 = 4 the
+    last feature pair is unrotated and the others rotate as in RoPE; it needs rope='rope' and 0 < p < 1."""
+    from dka.model.baselines.pos_encoding import RoPE
+    from dka.model.config import AttentionConfig
+    full, p = RoPE(8), RoPE(8, keep_fraction=0.75)
+    assert (p.theta[:3] == full.theta[:3]).all() and p.theta[3] == 0
+    x = torch.randn(1, 6, 2, 8, dtype=F64, generator=torch.Generator().manual_seed(2))
+    y, y_full = p(x), full(x)
+    close(y[..., 6:], x[..., 6:], 1e-15)                                     # the lowest frequency pair unrotated
+    close(y[..., :6], y_full[..., :6], 1e-15)
+    for bad in (dict(rope_fraction=0.75, rope=None, alibi=True), dict(rope_fraction=1.5), dict(rope_fraction=0.0)):
+        try:
+            AttentionConfig(d_model=16, n_heads=2, width=16, **bad)
+            raise AssertionError(f"{bad} accepted")
+        except ValueError:
+            pass
 
 
 if __name__ == "__main__":

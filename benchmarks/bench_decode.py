@@ -1,8 +1,8 @@
 """
-Windowed DKA kernel, stage 6: decoding speed and cache size.
+Windowed DKA-C kernel, stage 6: decoding speed and cache size.
 
   (a) one layer's attention step (one query per head against the cache), batch --batch, 12 heads of width 128, bf16, at
-      context n = 4k .. 32k: DKA with windows of k horizons capped at 512 (dka/decode.py, packed ring buffers), DKA
+      context n = 4k .. 32k: DKA-C with windows of k horizons capped at 512 (dka/decode.py, packed ring buffers), DKA-C
       with the full cache (the same kernel, rings of n + 1), and softmax attention through SDPA against a 512-key
       window and against the full cache. Median microseconds over 200 calls; keys held per layer.
   (b) whole-model tokens per second of a trained lean checkpoint (--run): prefill --prompt tokens, then decode --gen
@@ -71,14 +71,14 @@ def attention_step(lengths, ks, cap, B=1):
 def model_tokens_per_second(run, prompt, gen, k, cap, bf16):
     from eval_extrapolation import latest_checkpoint, test_blocks
     from dka.training.lm_data import load_tokenizer
-    from dka.training.presets import build_language_model
+    from dka.training.presets import build_language_model, checkpoint_args
     ckpt = torch.load(latest_checkpoint(run), map_location="cpu", weights_only=False)
     ids = test_blocks("wikitext103", load_tokenizer(), prompt, "datasets", 4)[0][None].cuda()
     print(f"\n(b) {os.path.basename(run)}: prompt {prompt} tokens, {gen} tokens decoded greedily, "
           f"{'bf16' if bf16 else 'float32'}")
     print(f"{'cache':<26} {'keys/layer':>11} {'prefill s':>10} {'tokens/s':>9}  first tokens")
     for label, kk, cc in ((f"{k:g} horizons, cap {cap}", k, cap), ("full (no window)", 1e6, None)):
-        args = ckpt["args"]
+        args = checkpoint_args(ckpt)
         args.device = "cuda"
         args.dka_kernel, args.dka_window_horizons, args.dka_window_cap = "triton_window", kk, cc
         lm = build_language_model(args)

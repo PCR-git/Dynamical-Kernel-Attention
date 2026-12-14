@@ -75,7 +75,7 @@ class MultiheadIsotropicRFA(nn.Module):
         self.tau_raw = nn.Parameter(torch.ones(H))
         self.nu_raw = nn.Parameter(torch.full((H,), c.init_nu_over_d))
 
-        # --- Proximal prior on the current state (null slot), as in DKA ---
+        # --- Proximal prior on the current state (null slot), as in DKA-C ---
         if c.prior == "tokens":
             self.log_c = nn.Parameter(torch.full((H,), math.log(c.init_prior_weight)))
 
@@ -201,7 +201,7 @@ class MultiheadIsotropicRFA(nn.Module):
             if c.rotate_values:
                 est = rotate(est, cos_q, sin_q)
 
-            # --- Innovation V_bar - V (or, for checkpoints trained before DKA, the estimate V_bar) ---
+            # --- Innovation V_bar - V (or, for checkpoints trained before DKA-C, the estimate V_bar) ---
             delta = est - V_q if c.output == "innovation" else est
         else:
             null_logit = self._null_logit(p)

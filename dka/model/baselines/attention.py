@@ -19,6 +19,26 @@ def softmax_plus_one(scores, null_logit=0.0):
     return e / (e.sum(dim=-1, keepdim=True) + torch.exp(b - m))
 
 
+def stick_breaking(scores, i0=0):
+    """
+    Stick-breaking attention weights (Tan et al., 2025) of queries i = i0 .. i0 + nq - 1 over keys j (last two dims):
+
+        A_ij = sigmoid(s_ij) prod_{j < k <= i} (1 - sigmoid(s_ik)),   j <= i,
+
+    in log space; unnormalized (the weight left over goes nowhere). The query's own key is included (k = i). It is
+    DKA's unrolled Kalman weights with no transport, a frozen variance and a dot product in place of the log-weight
+    (Dynamical_Kernel_Attention.tex, "Limits of the exact estimator"). scores [..., nq, L] must be finite everywhere:
+    the causal mask is applied here.
+    """
+    nq, L = scores.shape[-2:]
+    C = torch.cumsum(F.logsigmoid(-scores), dim=-1)                          # sum_{k <= j} log(1 - sigmoid(s_ik))
+    rows = torch.arange(nq, device=scores.device)
+    C_ii = C[..., rows, rows + i0][..., None]                                # the sum up to each query's own key
+    log_A = F.logsigmoid(scores) + C_ii - C
+    future = torch.arange(L, device=scores.device)[None, :] > (rows + i0)[:, None]
+    return torch.exp(log_A.masked_fill(future, float("-inf")))
+
+
 # scaled_dot_product_attention's backends in order of preference. PyTorch's own choice falls back to the
 # memory-efficient kernel where flash attention is not built (e.g. compute capability 12.0, RTX 50xx), although
 # cuDNN's is 2-3x faster there; math is the reference (CPU, float64)
@@ -27,7 +47,7 @@ _SDPA_PRIORITY = [SDPBackend.FLASH_ATTENTION, SDPBackend.CUDNN_ATTENTION, SDPBac
 
 
 class MultiHeadAttentionLayer(nn.Module):
-    """Baseline multi-head dot-product attention (presets B1-B10); see AttentionConfig for the options."""
+    """Baseline multi-head dot-product attention (presets B1-B11); see AttentionConfig for the options."""
 
     def __init__(self, config: AttentionConfig):
         super().__init__()
@@ -43,7 +63,8 @@ class MultiHeadAttentionLayer(nn.Module):
         self.output_projection = nn.Linear(c.width, c.d_model)
 
         if c.rope == "rope":
-            self.rope = RoPE(self.head_dim, base=c.rope_base, yarn_original_length=c.yarn_original_length)
+            self.rope = RoPE(self.head_dim, base=c.rope_base, yarn_original_length=c.yarn_original_length,
+                             keep_fraction=c.rope_fraction)
         elif c.rope == "sc_rope":
             self.rope = SCRoPE(self.head_dim, n_heads=c.n_heads, base=c.rope_base,
                                yarn_original_length=c.yarn_original_length)
@@ -52,8 +73,21 @@ class MultiHeadAttentionLayer(nn.Module):
         else:
             self.rope = None
 
+        # Static heads, without rotation or distance bias; length tempering in them. With ALiBi, the heads of smallest
+        # slope (not monotone in the head index unless n_heads is a power of 2: 12 heads end on 2^-3.5); else the last
+        static = torch.arange(c.n_heads) >= c.n_heads - c.static_heads
+        if c.alibi and c.static_heads:
+            static = torch.zeros(c.n_heads, dtype=torch.bool)
+            static[get_alibi_slopes(c.n_heads).flatten().argsort()[:c.static_heads]] = True
+        self.register_buffer("static_mask", static if c.static_heads else None, persistent=False)
+        self.temper_slope = (nn.Parameter(torch.full((c.n_heads,), math.log(math.expm1(0.01))))
+                             if c.length_temper else None)
+
         if c.alibi:
-            self.register_buffer("alibi_slopes", get_alibi_slopes(c.n_heads))  # [1, H, 1, 1]
+            slopes = get_alibi_slopes(c.n_heads)                                  # [1, H, 1, 1]
+            if c.alibi_coupled:                       # ascending: the smallest slope to SC-RoPE's lowest frequencies
+                slopes = slopes.flatten().sort().values.view(1, -1, 1, 1)
+            self.register_buffer("alibi_slopes", slopes * (~static).to(slopes.dtype).view(1, -1, 1, 1))
 
         if c.decay_damping is not None:
             _, mu = init_spectrally_coupled_rope(c.n_heads, self.head_dim // 2, b=c.decay_damping, base=c.rope_base)
@@ -103,7 +137,11 @@ class MultiHeadAttentionLayer(nn.Module):
         if c.rope == "xpos":
             Q, K = self.rope(Q), self.rope(K, key=True)
         elif self.rope is not None:
-            Q, K = self.rope(Q), self.rope(K)
+            if self.static_mask is not None:         # the static heads keep their unrotated Q and K
+                keep = self.static_mask.view(1, 1, -1, 1)
+                Q, K = torch.where(keep, Q, self.rope(Q)), torch.where(keep, K, self.rope(K))
+            else:
+                Q, K = self.rope(Q), self.rope(K)
 
         # [B, H, L, D_head]
         Q, K, V = Q.transpose(1, 2), K.transpose(1, 2), V.transpose(1, 2)
@@ -111,6 +149,11 @@ class MultiHeadAttentionLayer(nn.Module):
             g = torch.exp(self.log_qk_gain) * math.sqrt(self.head_dim)
             Q = g * Q / Q.pow(2).sum(-1, keepdim=True).add(1e-6).sqrt()
             K = K / K.pow(2).sum(-1, keepdim=True).add(1e-6).sqrt()
+        if self.temper_slope is not None:            # static heads' scores times tau(i) = 1 + s_h log(i + 1)
+            log_m = torch.log(torch.arange(1, L + 1, device=Q.device,
+                                           dtype=torch.promote_types(Q.dtype, torch.float32)))
+            s = F.softplus(self.temper_slope) * self.static_mask
+            Q = Q * (1 + s[:, None] * log_m[None, :]).to(Q.dtype)[None, :, :, None]
         if c.kernel == "fused":
             context = self._fused(Q, K, V, causal).transpose(1, 2).reshape(B, L, c.width)
             return self.output_projection(context), {"attn_mat": None}
@@ -182,17 +225,21 @@ class MultiHeadAttentionLayer(nn.Module):
             scores = scores - p * torch.log1p(a * dist)
         if key_bias is not None:
             scores = scores + key_bias
-        if causal:
-            scores = scores.masked_fill(pos[None, :] > pos[i0:i1, None], float("-inf"))
-
-        if c.softmax_plus_one:                       # an extra null logit 0: weights sum to at most 1
-            attn_weights = softmax_plus_one(scores)
-        elif c.learned_null:                         # null logit b_h, whose value is V_i (enters below)
-            attn_weights = softmax_plus_one(scores, self.null_logit)
-        elif log_null is not None:                   # null logit log n_i per query, value V_i
-            attn_weights = softmax_plus_one(scores, log_null[:, :, i0:i1])
+        if c.stick_breaking:                         # causal by construction (the mask is applied inside)
+            if not causal:
+                raise ValueError("stick-breaking attention is causal")
+            attn_weights = stick_breaking(scores, i0)
         else:
-            attn_weights = F.softmax(scores, dim=-1)
+            if causal:
+                scores = scores.masked_fill(pos[None, :] > pos[i0:i1, None], float("-inf"))
+            if c.softmax_plus_one:                   # an extra null logit 0: weights sum to at most 1
+                attn_weights = softmax_plus_one(scores)
+            elif c.learned_null:                     # null logit b_h, whose value is V_i (enters below)
+                attn_weights = softmax_plus_one(scores, self.null_logit)
+            elif log_null is not None:               # null logit log n_i per query, value V_i
+                attn_weights = softmax_plus_one(scores, log_null[:, :, i0:i1])
+            else:
+                attn_weights = F.softmax(scores, dim=-1)
         if c.decay_damping is not None:
             attn_weights = attn_weights * torch.exp(-self.mu.view(1, -1, 1, 1) * dist)
         context = torch.matmul(attn_weights, V)

@@ -1,5 +1,5 @@
 """
-DKA's update as two attention passes: the form a fused kernel (FlexAttention) computes.
+DKA-C's update as two attention passes: the form a fused kernel (FlexAttention) computes.
 
 With logits L_ij (the robust logits of the key-frame residual) and E_ij = e^{-mu lag}, the update
 
@@ -12,7 +12,7 @@ needs two sums with different weights on the same keys, which two softmax passes
 
     dV_i = (w1 Phi+_i * o1 - s V_i) / (n + s),   (w1, s, n) = exp((lse1, lse2, log gamma^-2) - max of the three).
 
-dka_logit is the elementwise logit, written so that a FlexAttention score_mod can call it unchanged; the lag must
+dkac_logit is the elementwise logit, written so that a FlexAttention score_mod can call it unchanged; the lag must
 be clamped at zero there, since partly masked blocks evaluate future pairs too. two_pass_update materializes the
 weights (the reference for the fused kernel, checked against the layer's own computation).
 """
@@ -29,7 +29,7 @@ def _one_minus_exp_ratio(x):
     return torch.where(small, 1 - x / 2 + x * x / 6, -torch.expm1(-x_safe) / x_safe)
 
 
-def dka_logit(cross, lag, q_sq, k_sq, mu, sigma_sq, eta_sq, nu, tau, d, robust_weight):
+def dkac_logit(cross, lag, q_sq, k_sq, mu, sigma_sq, eta_sq, nu, tau, d, robust_weight):
     """
     Robust logit L of one query-key pair and log E (broadcastable tensors), as the layer computes them:
         R^2 = |K|^2 + E^2 |Q|^2 - 2 E Re<Q~, K~>  (clamped at 0),   Sigma_n = sigma^2 lag (1 - e^{-x}) / x + eta^2,
@@ -47,6 +47,12 @@ def dka_logit(cross, lag, q_sq, k_sq, mu, sigma_sq, eta_sq, nu, tau, d, robust_w
     if tau is not None:
         content = tau * content
     return -torch.log(Sigma) + content, log_E
+
+
+def null_logit(p):
+    """The null slot's logit log gamma^-2 [H], plus the length prior's log m_eff,i in the static heads ([1, N, H])."""
+    shift = p.get("null_shift")
+    return p["log_prior_precision"] if shift is None else p["log_prior_precision"] + shift
 
 
 def combine(o1, lse1, lse2, null_logit, V, cos=None, sin=None):
@@ -164,7 +170,7 @@ def flex_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
     o1 = o1.float().transpose(1, 2).reshape(B, N, H, D, 2)
     lse1, lse2 = lse1.float().transpose(1, 2), lse2.float().transpose(1, 2)              # [B, N, H]
     rot = (cos, sin) if config.rotate_values else (None, None)
-    return combine(o1, lse1, lse2, p["log_prior_precision"].float(), V.float(), *rot)
+    return combine(o1, lse1, lse2, null_logit(p).float(), V.float(), *rot)
 
 
 def two_pass_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
@@ -178,14 +184,14 @@ def two_pass_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
     lag = lag.abs()[..., None]                                   # non-causal attention uses |t_i - t_j|
     q_sq = Q.pow(2).sum(dim=(-1, -2))[:, :, None]                # [B, N, 1, H]
     k_sq = K.pow(2).sum(dim=(-1, -2))[:, None]                   # [B, 1, N, H]
-    L, log_E = dka_logit(cross_dot(Q, K), lag, q_sq, k_sq, p["mu"], p["sigma_sq"], p["eta_sq"], p["nu"], tau,
+    L, log_E = dkac_logit(cross_dot(Q, K), lag, q_sq, k_sq, p["mu"], p["sigma_sq"], p["eta_sq"], p["nu"], tau,
                          config.head_dim, config.robust_weight)
     L = L.masked_fill(future[..., None], float("-inf"))
     l1, l2 = L + log_E, L + 2 * log_E
     lse1, lse2 = torch.logsumexp(l1, dim=2), torch.logsumexp(l2, dim=2)   # [B, N, H]
     o1 = torch.einsum("bijh,bjhdc->bihdc", torch.softmax(l1, dim=2), V_rot)
     rot = (cos, sin) if config.rotate_values else (None, None)
-    return combine(o1, lse1, lse2, p["log_prior_precision"], V, *rot)
+    return combine(o1, lse1, lse2, null_logit(p), V, *rot)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -193,7 +199,7 @@ def two_pass_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
 # sum a, not sum a E: pass 1 (logits L + log E, values V~) gives o1 and lse1, pass 2 (logits L) gives lse0, and
 #     est = e^{lse1 - lse0} Phi+ o1                                                    (flat prior)
 #     dV = (w1 Phi+ o1 - s V) / (n + s),  (w1, s, n) = exp((lse1, lse0, null) - max)   (null slot: combine)
-# i.e. DKA's two passes with the powers (1, 0) of E instead of (1, 2).
+# i.e. DKA-C's two passes with the powers (1, 0) of E instead of (1, 2).
 # ----------------------------------------------------------------------------------------------------------------
 
 def rfa_logit(cross, lag, q_sq, k_sq, mu, process_var, eta_sq, gamma_sq, nu, tau, config):

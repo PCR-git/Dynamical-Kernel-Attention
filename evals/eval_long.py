@@ -7,7 +7,7 @@ covers every next-token prediction in them. Windows never cross a book boundary,
 same tokens (each window's first token is not predicted, so a length scores (L - 1) / L of them).
 
 Models are rebuilt from the args stored in their checkpoints. By default they run with the fused kernels
-(dka_kernel='flex': FlexAttention for DKA and RFA, flash / FlexAttention for the baselines; memory linear in the
+(dka_kernel='flex': FlexAttention for DKA-C and RFA, flash / FlexAttention for the baselines; memory linear in the
 length, exact in float32); a model whose configuration the fused path does not support (zero-decay heads, kerple,
 post-softmax decay) falls back to the explicit layers, in blocks of --query-chunk queries. Results go to
 <run dir>/long_context.txt and are printed as a table.
@@ -63,7 +63,7 @@ def load(run_dir, device, fused, query_chunk):
     args.device = device
     kernel = getattr(args, "dka_kernel", "explicit")
     model = None
-    if fused:                       # the lean DKA keeps its Triton kernel (flat precision has no FlexAttention path)
+    if fused:                       # the lean DKA-C keeps its Triton kernel (flat precision has no FlexAttention path)
         args.dka_kernel = "triton" if kernel == "triton" else "flex"
         try:
             model = build_language_model(args)

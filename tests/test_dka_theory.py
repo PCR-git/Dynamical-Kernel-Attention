@@ -1,5 +1,5 @@
 """
-Checks of the DKA model itself (Dynamical_Kernel_Attention.tex, Sections 3.1-3.5 and Appendices B, C, F),
+Checks of the DKA-C model itself (Dynamical_Kernel_Attention.tex, Sections 3.1-3.5 and Appendices B, C, F),
 using the literal reference implementation in dka/reference.py.
 
 Two kinds of check:
@@ -20,7 +20,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 from dka.reference import (transition, dle_covariance, stationary_covariance, measurement_model,
-                           dka_update, simulate_sde)
+                           dkac_update, simulate_sde)
 
 C128 = torch.complex128
 
@@ -188,7 +188,7 @@ def test_update_minimizes_objective():
     A, Q, R = random_system(seed=2)
     U = torch.diag(torch.tensor([0.5, 1.0, 2.0], dtype=C128))
     Xq, Xk, Xv, t = _random_tokens(6, 3, seed=3)
-    out = dka_update(Xq, Xk, Xv, t, A, Q, R, U, nu=5.0)
+    out = dkac_update(Xq, Xk, Xv, t, A, Q, R, U, nu=5.0)
     U_inv = torch.linalg.inv(U)
     for i in (0, 3, 5):
         terms = []
@@ -222,7 +222,7 @@ def test_isotropic_update_matches_paper():
     omega = torch.tensor([0.9, -0.9, 0.25, -0.25], dtype=torch.float64)
     A, Q, R = isotropic_system(mu, omega, sigma_sq, eta_sq)
     Xq, Xk, Xv, t = _random_tokens(N, d, seed=4)
-    ref = dka_update(Xq, Xk, Xv, t, A, Q, R, gamma_sq * torch.eye(d, dtype=C128), nu=nu_s * d)
+    ref = dkac_update(Xq, Xk, Xv, t, A, Q, R, gamma_sq * torch.eye(d, dtype=C128), nu=nu_s * d)
 
     v_inf = sigma_sq / (2 * mu)
     dt = t[:, None] - t[None, :]
@@ -269,7 +269,7 @@ def test_inflated_update_matches_appendix_f():
     omega = torch.tensor([0.6, -0.6], dtype=torch.float64)
     A, Q, R = isotropic_system(mu, omega, sigma_sq, eta_sq)
     Xq, Xk, Xv, t = _random_tokens(N, d, seed=5)
-    ref = dka_update(Xq, Xk, Xv, t, A, Q, R, gamma_sq * torch.eye(d, dtype=C128), nu=nu_s * d, inflation=m_infl)
+    ref = dkac_update(Xq, Xk, Xv, t, A, Q, R, gamma_sq * torch.eye(d, dtype=C128), nu=nu_s * d, inflation=m_infl)
 
     v_inf = sigma_sq / (2 * mu)
     zeta = m_infl / (v_inf + m_infl)
@@ -311,7 +311,7 @@ def test_proposition_1_evidence():
     s = v_inf * (1 - mu_bar)
     L = 1 / (1 - mu_bar)
     info = lambda dt: mu_bar**dt / (v_inf * (1 - mu_bar**dt) + eta_sq)
-    # DKA's per-token information is h^2 / Sigma of the reference measurement model
+    # DKA-C's per-token information is h^2 / Sigma of the reference measurement model
     A, Q, R = isotropic_system(mu, [0.0], 2 * mu * v_inf, eta_sq)
     for dt in (0, 1, 7):
         _, H, Sigma = measurement_model(A, Q, R, float(dt))

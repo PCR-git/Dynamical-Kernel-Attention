@@ -23,10 +23,10 @@ import torch
 import torch.nn.functional as F
 import eval_eviction as ev
 from dka.attention import MultiheadIsotropicRFA
-from dka.dka_attention import MultiheadIsotropicDKA
+from dka.dkac_attention import MultiheadIsotropicDKAC
 from dka.model.baselines import MultiHeadAttentionLayer
 from dka.training.lm_data import load_tokenizer
-from dka.training.presets import build_language_model
+from dka.training.presets import build_language_model, checkpoint_args
 from eval_extrapolation import test_blocks
 
 DISTANCES = (64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 3968)
@@ -79,13 +79,13 @@ def main():
         swa = path.endswith(":swa")
         path = path[:-4] if swa else path
         ckpt = torch.load(ev.latest(path), map_location="cpu", weights_only=False)
-        args = ckpt["args"]
+        args = checkpoint_args(ckpt)
         args.device = dev
         model = build_language_model(args).to(dev)
         model.load_state_dict(ckpt["model_state_dict"])
         model.eval()
         for m in model.modules():
-            if isinstance(m, (MultiheadIsotropicDKA, MultiheadIsotropicRFA, MultiHeadAttentionLayer)):
+            if isinstance(m, (MultiheadIsotropicDKAC, MultiheadIsotropicRFA, MultiHeadAttentionLayer)):
                 m.register_forward_pre_hook(lambda mod, inp: ev.CUT.update(layer=mod))
         ev.CUT.update(policy="uniform" if swa else None, W=512, kept=[])
         gain = torch.zeros(len(dists), trials.shape[1], dtype=torch.float64)

@@ -1,11 +1,11 @@
 """
-How DKA's steps change with depth, into images/dka_depth/ (not in the paper; a check of the reading of depth as
+How DKA-C's steps change with depth, into images/dka_depth/ (not in the paper; a check of the reading of depth as
 iterative denoising, under which early layers would take large steps and late layers small ones):
 
     dka_depth_c_h.pdf          c_h per layer, one line per head (log scale), with the geometric mean over heads
     dka_depth_share.pdf        the trained evidence share S_i / (gamma^-2 + S_i) per layer and head, with the mean
     dka_depth_update.pdf       the relative size of each layer's residual updates on test text, median over tokens of
-                               |update| / |residual stream entering the block|, for attention and the FFN, DKA and RoPE
+                               |update| / |residual stream entering the block|, for attention and the FFN, DKA-C and RoPE
 
     python figures/dka_depth.py [--blocks 16]          # CPU only
 
@@ -62,7 +62,7 @@ def main():
         horizon = (1 / model.backbone.blocks[0].attn.sde_params()["mu"]).numpy()
     share = np.array(history["step"], dtype=float)[-10:].mean(0)                                 # [layers, H]
     blocks = test_blocks("wikitext103", load_tokenizer(), 512, "datasets", 4)[:cli.blocks]
-    upd = {"DKA": relative_updates(model, blocks)}
+    upd = {"DKA-C": relative_updates(model, blocks)}
     rope, _ = load_model(ROPE_RUN, torch.device("cpu"))
     upd["RoPE"] = relative_updates(rope, blocks)
     layers = np.arange(1, c_h.shape[0] + 1)                     # numbered from 1, as in the paper
@@ -90,7 +90,7 @@ def main():
             plt.close(fig)
 
         fig, ax = plt.subplots(figsize=(4.6, 3.4), layout="constrained")
-        for model_name, color in (("DKA", "black"), ("RoPE", "#E69F00")):
+        for model_name, color in (("DKA-C", "black"), ("RoPE", "#E69F00")):
             ax.plot(layers, upd[model_name]["attn"], "-o", color=color, lw=1.6, ms=4, label=f"{model_name}, attention")
             ax.plot(layers, upd[model_name]["ffn"], "--s", color=color, lw=1.2, ms=4, mfc="white",
                     label=f"{model_name}, FFN")

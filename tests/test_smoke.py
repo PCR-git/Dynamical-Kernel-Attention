@@ -313,7 +313,7 @@ def test_gpu_paper_size():
 
 
 def test_query_chunk_models():
-    """query_chunk (RFA flat and null-slot priors, DKA, baselines with RoPE, ALiBi, coupled bias, softmax plus one)
+    """query_chunk (RFA flat and null-slot priors, DKA-C, baselines with RoPE, ALiBi, coupled bias, softmax plus one)
     gives the same logits as the full computation."""
     from dka.training.presets import make_args as preset_args, build_language_model
     x = torch.randint(0, 1000, (2, 37))

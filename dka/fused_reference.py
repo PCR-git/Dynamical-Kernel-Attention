@@ -1,5 +1,5 @@
 """
-Fused DKA kernel, stage 0: the specification, and a blocked PyTorch reference that computes exactly what the kernel
+Fused DKA-C kernel, stage 0: the specification, and a blocked PyTorch reference that computes exactly what the kernel
 will, tile by tile, with a hand-written backward pass.
 
 Per batch element and head, with q, k: [N, 2D] (the rotated queries and keys flattened to real vectors, so that
@@ -45,7 +45,7 @@ contribute nothing; their lag is clamped at zero so that nothing overflows.
 """
 import torch
 
-from .flex import combine
+from .flex import combine, null_logit
 
 BLOCK_M, BLOCK_N = 64, 64       # query and key block sizes of the reference (the tests use small odd ones)
 
@@ -146,7 +146,7 @@ def blocked_backward(q, k, v, t, consts, robust, causal, o1, lse1, lse2, do1, dl
     return dq, dk, dv, (dmu, dv_inf, ds_inf, dinv_nu, dcoef)
 
 
-class BlockedDKA(torch.autograd.Function):
+class BlockedDKAC(torch.autograd.Function):
     """(o1, lse1, lse2) with the blocked forward and the hand-written backward (the fused kernel's contract)."""
 
     @staticmethod
@@ -171,7 +171,7 @@ class BlockedDKA(torch.autograd.Function):
 
 
 def blocked_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
-    """The layer's dV (and step) through BlockedDKA: flex_update's interface, with the per-head constants passed once
+    """The layer's dV (and step) through BlockedDKAC: flex_update's interface, with the per-head constants passed once
     per head (the kernel reduces their gradients per block, so no per-row copies are needed)."""
     B, N, H, D, _ = Q.shape
     f32 = torch.promote_types(Q.dtype, torch.float32)
@@ -187,12 +187,12 @@ def blocked_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
     coef = (nu + config.head_dim) / config.head_dim if config.robust_weight else torch.ones_like(nu)
     if tau is not None:
         coef = coef * tau.to(f32)
-    o1, lse1, lse2 = BlockedDKA.apply(q, k, v, t.to(f32), mu, v_inf, s_inf, inv_nu, coef, config.robust_weight,
+    o1, lse1, lse2 = BlockedDKAC.apply(q, k, v, t.to(f32), mu, v_inf, s_inf, inv_nu, coef, config.robust_weight,
                                       causal, BLOCK_M, BLOCK_N)
     o1 = o1.transpose(1, 2).reshape(B, N, H, D, 2)
     lse1, lse2 = lse1.transpose(1, 2), lse2.transpose(1, 2)                          # [B, N, H]
     rot = (cos, sin) if config.rotate_values else (None, None)
-    return combine(o1, lse1, lse2, p["log_prior_precision"].to(f32), V.to(f32), *rot)
+    return combine(o1, lse1, lse2, null_logit(p).to(f32), V.to(f32), *rot)
 
 
 

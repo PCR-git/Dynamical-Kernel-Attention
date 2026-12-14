@@ -1,7 +1,7 @@
 """
 GPU benchmark for planning training runs: measures the constants of benchmarks/train_time.py on this GPU.
 
-All runs use bf16 autocast and the fused kernels (the .fx presets: FlexAttention for DKA, RFA and ALiBi, flash
+All runs use bf16 autocast and the fused kernels (the .fx presets: FlexAttention for DKA-C, RFA and ALiBi, flash
 attention for RoPE), at the target size (default 12 layers x 768, 12 heads):
 
   1. one attention layer of each model, forward + backward, at 512 to 8192 tokens with 8192 tokens per step,
@@ -25,7 +25,7 @@ import sys
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PRESETS = {"dka": "D3.b1.r1e4.fx", "rfa": "M3.b1.r1e4.fx", "rope": "B1.fx", "alibi": "B2.fx"}
+PRESETS = {"dkac": "D3.b1.r1e4.fx", "rfa": "M3.b1.r1e4.fx", "rope": "B1.fx", "alibi": "B2.fx"}
 LAYER_LENGTHS = (512, 1024, 2048, 4096, 8192)
 LAYER_TOKENS = 8192
 
@@ -41,7 +41,7 @@ def child(spec):
     import torch
     warnings.filterwarnings("ignore")
     sys.path.insert(0, REPO)
-    from dka import MultiheadIsotropicDKA, MultiheadIsotropicRFA
+    from dka import MultiheadIsotropicDKAC, MultiheadIsotropicRFA
     from dka.model.baselines import MultiHeadAttentionLayer
     from dka.training.presets import make_args, build_language_model
     dev = torch.device("cuda")
@@ -63,7 +63,7 @@ def child(spec):
             args = make_args(PRESETS[spec["model"]], device=dev, batch_size=B, seq_len=N,
                              **dict(size_overrides(spec), num_blocks=1))
             model = build_language_model(args).to(dev)
-            kinds = (MultiheadIsotropicDKA, MultiheadIsotropicRFA, MultiHeadAttentionLayer)
+            kinds = (MultiheadIsotropicDKAC, MultiheadIsotropicRFA, MultiHeadAttentionLayer)
             layer = next(m for m in model.modules() if isinstance(m, kinds))
             x = torch.randn(B, N, spec["width"], device=dev, requires_grad=True)
 
@@ -118,7 +118,7 @@ def fit_layer(rows, heads):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", help="JSON file for the results (train_time.py --constants)")
-    p.add_argument("--models", nargs="+", choices=sorted(PRESETS), default=["dka", "rfa", "rope", "alibi"])
+    p.add_argument("--models", nargs="+", choices=sorted(PRESETS), default=["dkac", "rfa", "rope", "alibi"])
     p.add_argument("--layers", type=int, default=12)
     p.add_argument("--width", type=int, default=768)
     p.add_argument("--heads", type=int, default=12)

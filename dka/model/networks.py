@@ -40,7 +40,7 @@ class Backbone(nn.Module):
         """
         x = self.input_proj(x)
         infos = []
-        share = None                       # DKA key_evidence: each layer's evidence share feeds the next layer's keys
+        share = None                       # DKA-C key_evidence: each layer's evidence share feeds the next layer's keys
         for block in self.blocks:
             if self.training and self.grad_checkpointing:
                 x, info = checkpoint(block, x, t_measure, causal, return_metadata, share, use_reentrant=False)

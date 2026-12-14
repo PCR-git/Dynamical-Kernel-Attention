@@ -1,5 +1,5 @@
 """
-Far memory test: replace one DKA head's weights at lags >= T with their expansion in E = e^(-mu lag) and measure
+Far memory test: replace one DKA-C head's weights at lags >= T with their expansion in E = e^(-mu lag) and measure
 the loss change on positions 2048-4096 of 4096-token test blocks, against exact attention (GPU, eager).
 
 For a far key, a_ij = g(R^2 / Sigma) / Sigma with R^2 = |K|^2 + E^2 |Q|^2 - 2 E x, x = Re<Q~_i, K~_j>, and
@@ -33,7 +33,7 @@ def main():
     budget = 60 * float(argv[argv.index("--budget-min") + 1]) if "--budget-min" in argv else 45 * 60
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from common import REPO, latest_run, load_model
-    import dka.dka_attention as da
+    import dka.dkac_attention as da
     from eval_extrapolation import test_blocks
     from dka.training.lm_data import load_tokenizer
 

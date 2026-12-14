@@ -6,13 +6,13 @@ Policies (every head, every layer; lag 0 is always kept):
   h2o W          keep lags < W/2 + the W/2 earlier keys with the largest attention accumulated over the queries so
                  far (H2O; scores from the unevicted attention, so this is an optimistic version of H2O)
   thresh eps     head h keeps lags < T_h = ln(1/eps) / s_h, where s_h is the decay rate of a key's weight in the
-                 output: mu_h for DKA (the numerator weights a E), 2 mu_h for B5 (bias slope), the ALiBi slope for B2.
-                 It ignores how the content logits vary with lag (e.g. DKA's logit floor, Sigma growing from eta^2).
+                 output: mu_h for DKA-C (the numerator weights a E), 2 mu_h for B5 (bias slope), the ALiBi slope for B2.
+                 It ignores how the content logits vary with lag (e.g. DKA-C's logit floor, Sigma growing from eta^2).
   cal eps        head h keeps lags < T_h, the smallest lag at which the head's measured weight beyond T_h, averaged
                  over queries, is below eps (calibrated on 8 validation blocks). Same rule for every model; for
-                 DKA the weights are the numerator shares softmax(L - mu dt), for RFA softmax(tau L - mu dt) (E
+                 DKA-C the weights are the numerator shares softmax(L - mu dt), for RFA softmax(tau L - mu dt) (E
                  multiplies the values after the softmax), for the baselines the softmax.
-  bound eps      DKA only, content-independent: the robust weight is at most its value in agreement, a <= 1/Sigma,
+  bound eps      DKA-C only, content-independent: the robust weight is at most its value in agreement, a <= 1/Sigma,
                  and the denominator is at least the null slot gamma^-2 = c / eta^2, so dropping every key at lag
                  >= T changes the head's update by at most (memory-window proposition)
                      B(T) = (eta^2 / c) sum_{lag >= T} (E + (2 + K) E^2) / Sigma     (in units of the value norm),
@@ -20,11 +20,19 @@ Policies (every head, every layer; lag 0 is always kept):
                  (E / Sigma from the numerator, E^2 / Sigma from S V, and K E^2 / Sigma from the denominator change
                  times the update, whose norm is at most 1 + K since sum a E can exceed gamma^-2 + S).
                  T_h = min T with B(T) <= eps. Uses only the learned mu, sigma^2, eta^2, c of each head.
-  horizon k      DKA only: head h keeps lags < k / mu_h, k of its horizons (thresh with eps = e^{-k}). Content-
+  horizon k      DKA-C only: head h keeps lags < k / mu_h, k of its horizons (thresh with eps = e^{-k}). Content-
                  independent per key: a key beyond the window has weight on the values a E <= e^{-mu lag} / eta^2,
                  at most e^{-k} times the largest weight any key can have, whatever the input.
   boundcap / calcap / horizoncap   the bound / calibrated / horizon windows capped at the training length (512), so no head keeps more than a
                  sliding window of the training length.
+
+DKA (exact pooling) and stick-breaking (B11): an evicted key is given reliability 0 (DKA) or score -inf
+(stick-breaking), so it takes no share of the weight and does not discount the older keys. Under DKA's stationary
+prior a step without a measurement leaves the row's variance at v_inf, so this is exactly the filter restarted at
+the oldest kept key. The calibrated windows use the shares of the decayed Kalman weights alpha E (DKA) or of the
+stick-breaking weights. DKA's horizon windows rest on its fading-influence bound (a token's weight in the filter's
+estimate is at most E). Not supported: h2o for DKA (its weights exist only after the row recursion) and bound (no
+DKA bound with an explicit constant yet); bound and thresh for stick-breaking.
 
 The cache size reported is measured: kept keys per head, averaged over heads, layers and queries in 2048-4096.
 dNLL p99 / p99.9: percentiles of the per-token change in NLL from full context, over tokens at positions >= 512.
@@ -34,8 +42,8 @@ usage: python evals/eval_eviction.py <out.txt> <name=run_dir> [...] [--blocks N]
 Window sizes for the uniform, stream and h2o policies: SWEEP_W="32,64,128,256,512" (environment variable).
 SWEEP_BOUND_EPS / SWEEP_BOUNDCAP_EPS override the bound / boundcap eps lists; SWEEP_POLICIES="bound,cal" runs only
 those policies (and full context).
-Eviction is applied by masking the logits of the attention modules (DKA, RFA and baselines) in place, so the
-models run unchanged; this measures quality, not memory or speed.
+Eviction is applied by masking the logits (DKA-C, RFA, baselines), the reliabilities (DKA) or the scores
+(stick-breaking) of the attention modules in place, so the models run unchanged; this measures quality, not memory or speed.
 """
 import os as _os, sys as _sys
 _ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
@@ -48,14 +56,16 @@ import sys
 import torch
 import torch.nn.functional as F
 import dka.attention as ra
-import dka.dka_attention as da
+import dka.dkac_attention as da
+import dka.dka_attention as ka
 from dka.kernels import temper_content
 from dka.attention import MultiheadIsotropicRFA
 import dka.model.baselines.attention as bl
+from dka.dkac_attention import MultiheadIsotropicDKAC
 from dka.dka_attention import MultiheadIsotropicDKA
 from dka.model.baselines import MultiHeadAttentionLayer
 from dka.training.lm_data import load_tokenizer
-from dka.training.presets import build_language_model
+from dka.training.presets import build_language_model, checkpoint_args
 from eval_extrapolation import test_blocks
 
 WINDOWS = tuple(int(x) for x in os.environ.get("SWEEP_W", "32,64,128,256,512").split(","))
@@ -103,7 +113,7 @@ def calibrated_T(eps, N, n_cal):
 
 def slopes(module):
     """[H] log-weight slope per head, or None (RoPE)."""
-    if isinstance(module, (MultiheadIsotropicDKA, MultiheadIsotropicRFA)):
+    if isinstance(module, (MultiheadIsotropicDKAC, MultiheadIsotropicRFA)):
         with torch.no_grad():
             return module.sde_params()["mu"].flatten().float()
     if getattr(module, "bias_slopes", None) is not None:
@@ -114,7 +124,7 @@ def slopes(module):
 
 
 def bound_T(module, eps, N):
-    """Content-independent window of a DKA head (see 'bound eps' above). [H] long."""
+    """Content-independent window of a DKA-C head (see 'bound eps' above). [H] long."""
     with torch.no_grad():
         p = module.sde_params()
         p = {k: v.detach().cpu() for k, v in p.items() if torch.is_tensor(v)}
@@ -169,7 +179,7 @@ def keep_mask(X, key_dim, head_dim, log_w=None):
     return keep
 
 
-def wrap_logits(fn):                     # DKA logits [B, Nq, Nk, H]
+def wrap_logits(fn):                     # DKA-C logits [B, Nq, Nk, H]
     def g(*a, **kw):
         L = fn(*a, **kw)
         if CUT["policy"] is None or L.dim() < 4:     # RFA's null logit (prior="tokens") is not a key matrix
@@ -183,7 +193,7 @@ def wrap_logits(fn):                     # DKA logits [B, Nq, Nk, H]
             if isinstance(CUT["layer"], MultiheadIsotropicRFA):
                 with torch.no_grad():
                     L_eff = CUT["layer"].sde_params()["tau"].to(L.device) * L
-            elif getattr(CUT["layer"], "log_tau", None) is not None:           # DKA, tempered content term
+            elif getattr(CUT["layer"], "log_tau", None) is not None:           # DKA-C, tempered content term
                 L_eff = temper_content(L, a[1], torch.exp(CUT["layer"].log_tau.detach()).to(L.device))
             else:
                 L_eff = L
@@ -231,6 +241,51 @@ def softmax_plus_one(x, null_logit=0.0):  # baselines with a null logit (B9, B10
 bl.softmax_plus_one = softmax_plus_one
 
 
+def wrap_dka_reliability(fn):            # DKA log-reliabilities [B, Nq, Nk, H]: an evicted key gets w = 0
+    def g(*a, **kw):
+        log_w = fn(*a, **kw)
+        if CUT["policy"] is None or CUT["policy"] == "profile":
+            return log_w
+        if CUT["policy"] in ("h2o", "bound", "boundcap"):
+            raise NotImplementedError(f"policy {CUT['policy']!r} is not implemented for DKA")
+        return log_w.masked_fill(~keep_mask(log_w, 2, 3), float("-inf"))
+    return g
+
+
+def wrap_dka_weights(fn):                # DKA log alpha [B, Nq, Nk, H]: profile the shares of alpha E
+    def g(*a, **kw):
+        log_alpha = fn(*a, **kw)
+        if CUT["policy"] == "profile":
+            N = log_alpha.shape[1]
+            i = torch.arange(N, device=log_alpha.device)
+            lag = (i[:, None] - i[None, :]).clamp(min=0).float()
+            s = slopes(CUT["layer"]).to(log_alpha.device)
+            record_profile((log_alpha - lag[None, :, :, None] * s).log_softmax(dim=2), 3)
+        return log_alpha
+    return g
+
+
+ka.log_reliability = wrap_dka_reliability(ka.log_reliability)
+ka.kalman_log_weights = wrap_dka_weights(ka.kalman_log_weights)
+_stick_breaking = bl.stick_breaking
+
+
+def stick_breaking(scores, i0=0):        # B11 scores [B, H, Nq, Nk]: an evicted key gets score -inf (weight 0)
+    if CUT["policy"] is None:
+        return _stick_breaking(scores, i0)
+    A = _stick_breaking(scores, i0)
+    log_w = torch.log(A / A.sum(dim=-1, keepdim=True))           # shares of the unevicted weights
+    if CUT["policy"] == "profile":
+        record_profile(log_w, 1)
+        return A
+    if CUT["policy"] in ("bound", "boundcap", "thresh"):
+        raise NotImplementedError(f"policy {CUT['policy']!r} is not implemented for stick-breaking")
+    return _stick_breaking(scores.masked_fill(~keep_mask(scores, 3, 1, log_w), float("-inf")), i0)
+
+
+bl.stick_breaking = stick_breaking
+
+
 def latest(run_dir):
     files = glob.glob(os.path.join(run_dir, "lm_epoch_*.pt"))
     return max(files, key=lambda f: int(re.search(r"lm_epoch_(\d+)\.pt$", f).group(1)))
@@ -269,27 +324,31 @@ def main():
     print("\n".join(lines), flush=True)
     for name, run_dir in runs:
         ckpt = torch.load(latest(run_dir), map_location="cpu", weights_only=False)
-        args = ckpt["args"]
+        args = checkpoint_args(ckpt)
         args.device = dev
         model = build_language_model(args).to(dev)
         model.load_state_dict(ckpt["model_state_dict"])
         model.eval()
         attn = [m for m in model.modules()
-                if isinstance(m, (MultiheadIsotropicDKA, MultiheadIsotropicRFA, MultiHeadAttentionLayer))]
+                if isinstance(m, (MultiheadIsotropicDKAC, MultiheadIsotropicRFA, MultiHeadAttentionLayer))]
         for m in attn:
             m.register_forward_pre_hook(lambda mod, inp: CUT.update(layer=mod))
         has_slopes = slopes(attn[0]) is not None
-        settings = [(None, None)] + [("uniform", w) for w in WINDOWS] + [("h2o", w) for w in WINDOWS]
+        is_dka = isinstance(attn[0], MultiheadIsotropicDKA)
+        settings = [(None, None)] + [("uniform", w) for w in WINDOWS]
+        if not is_dka:                   # DKA's weights exist only after the row recursion
+            settings += [("h2o", w) for w in WINDOWS]
         if not has_slopes or name.startswith("B2"):
             settings += [("stream", w) for w in WINDOWS]
         if has_slopes:
             settings += [("thresh", e) for e in EPS]
         settings += [("cal", e) for e in CAL_EPS] + [("calcap", e) for e in (0.03, 0.01)]
-        if isinstance(attn[0], MultiheadIsotropicDKA):
+        if isinstance(attn[0], MultiheadIsotropicDKAC) and not is_dka:     # DKA-C's bound (DKA has none yet)
             settings += [("bound", e) for e in BOUND_EPS] + [("boundcap", e) for e in BOUNDCAP_EPS]
-            settings += [("horizon", k) for k in HORIZON_K] + [("horizoncap", k) for k in HORIZONCAP_K]
             for m in attn:
                 print(f"   bound T at eps=0.01: {bound_T(m, 0.01, N).tolist()}", flush=True)
+        if isinstance(attn[0], MultiheadIsotropicDKAC):   # DKA too: a token's weight in its estimate is at most E
+            settings += [("horizon", k) for k in HORIZON_K] + [("horizoncap", k) for k in HORIZONCAP_K]
         if POLICIES:
             settings = [x for x in settings if x[0] is None or x[0] in POLICIES.split(",")]
         CUT.update(policy="profile", prof={})

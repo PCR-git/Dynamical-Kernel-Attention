@@ -11,7 +11,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [REPO, os.path.join(REPO, "evals")]   # the repo's packages and the evaluation scripts
 
 from eval_extrapolation import latest_checkpoint  # noqa: E402
-from dka.training.presets import build_language_model  # noqa: E402
+from dka.training.presets import build_language_model, checkpoint_args  # noqa: E402
 
 RUNS = os.environ.get("DKA_RUNS_DIR", os.path.join(REPO, "runs"))
 IMAGES = os.path.join(REPO, "images")
@@ -43,7 +43,7 @@ def load_checkpoint(run_dir):
 def load_model(run_dir, device):
     """Model of the run's latest checkpoint, rebuilt from the args stored in it, in eval mode."""
     ckpt = load_checkpoint(run_dir)
-    args = ckpt["args"]
+    args = checkpoint_args(ckpt)
     args.device = device
     model = build_language_model(args).to(device)
     model.load_state_dict(ckpt["model_state_dict"])

@@ -1,5 +1,5 @@
 """
-Does DKA's evidence S_i measure how much the context supports a token? Two tests on the trained model (CPU):
+Does DKA-C's evidence S_i measure how much the context supports a token? Two tests on the trained model (CPU):
 
 1. Evidence against loss: over WikiText-103 test blocks of 512 tokens, each head's log S_i at query i against the
    loss of predicting token i+1, as a rank (Spearman) correlation per head, raw and partial given position and the

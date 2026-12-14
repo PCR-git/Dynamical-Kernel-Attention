@@ -1,5 +1,5 @@
 """
-Two tests of what DKA's evidence S_i means (CPU; prints tables, caches C:/dka_runs/evidence_checks_<name>.npz):
+Two tests of what DKA-C's evidence S_i means (CPU; prints tables, caches C:/dka_runs/evidence_checks_<name>.npz):
 
 1. Induction: on the repeated-text trials of eval_retrieval at D = 128 (64 trials, 512 tokens), each head's weight
    from a second-copy token at t onto key t - D + 1 (the token after the earlier occurrence of the current token,

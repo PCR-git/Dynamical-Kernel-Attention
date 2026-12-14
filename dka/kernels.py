@@ -1,5 +1,5 @@
 """
-Pure functions implementing the Isotropic RFA and DKA computations.
+Pure functions implementing the Isotropic RFA and DKA-C computations.
 
 Layout conventions:
     complex vectors     [..., D, 2]   (last dim = real, imaginary)
@@ -135,7 +135,7 @@ def temper_content(logits, Sigma, tau):
 
 
 # ---------------------------------------------------------------------------------------------------
-# DKA (Dynamical_Kernel_Attention.tex)
+# DKA-C (Dynamical_Kernel_Attention.tex)
 # ---------------------------------------------------------------------------------------------------
 
 def _one_minus_exp_ratio(x):
@@ -164,7 +164,7 @@ def inflation_terms(theta, mu, lags):
     The past state's prior variance is inflated from v_inf to v_inf + m, with zeta = m / (v_inf + m) =
     sigmoid(theta):
         log h = log sigmoid(theta - 2 mu dt) - log sigmoid(theta),   c = sigmoid(-theta) + sigmoid(theta) E^2,
-    so h = E^2 / c. theta=None is DKA's stationary prior (zeta = 0): log h = -2 mu dt and c = 1.
+    so h = E^2 / c. theta=None is DKA-C's stationary prior (zeta = 0): log h = -2 mu dt and c = 1.
     theta -> +inf gives RFA's flat prior (h = 1, c = E^2).
 
     theta, mu: [H]; lags: [..., 1]. Returns (log_h [..., H], c [..., H] or the float 1.0).
@@ -177,7 +177,7 @@ def inflation_terms(theta, mu, lags):
     return log_h, c
 
 
-def dka_covariance(mu, sigma_sq, eta_sq, lags, c=1.0):
+def dkac_covariance(mu, sigma_sq, eta_sq, lags, c=1.0):
     """
     Sigma_n = V(dt) + c eta^2 (Eq. 14; Sigma_zeta of Appendix F when c != 1). The covariance of the
     transported measurement is h Sigma_n, and the factor h cancels from the Mahalanobis distance.
@@ -255,4 +255,4 @@ def calibrated_evidence(mu, sigma_sq, eta_sq, length, theta=None):
     """
     lags = torch.arange(length, dtype=mu.dtype, device=mu.device)[:, None]
     log_h, c = inflation_terms(theta, mu, lags)
-    return (torch.exp(log_h) / dka_covariance(mu, sigma_sq, eta_sq, lags, c)).sum(0)
+    return (torch.exp(log_h) / dkac_covariance(mu, sigma_sq, eta_sq, lags, c)).sum(0)

@@ -18,12 +18,12 @@ import torch
 
 from eval_extrapolation import latest_checkpoint, test_blocks
 from dka.training.lm_data import load_tokenizer
-from dka.training.presets import build_language_model
+from dka.training.presets import build_language_model, checkpoint_args
 
 
 def load(run_dir, device):
     ckpt = torch.load(latest_checkpoint(run_dir), map_location="cpu", weights_only=False)
-    args = ckpt["args"]
+    args = checkpoint_args(ckpt)
     args.device = device
     args.dka_kernel = "explicit"                      # the CPU has no fused kernels
     model = build_language_model(args)

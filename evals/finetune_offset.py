@@ -26,7 +26,7 @@ import sys
 import time
 import torch
 import eval_eviction as ev
-from dka.training.presets import build_language_model, make_args
+from dka.training.presets import build_language_model, make_args, checkpoint_args
 from dka.utils import seed_everything
 
 SEQ_LEN, N_SYMBOLS = 512, 512
@@ -125,7 +125,7 @@ def main():
             model = build_language_model(args).to(dev)
         else:
             ckpt = torch.load(ev.latest(path), map_location="cpu", weights_only=False)
-            args = ckpt["args"]
+            args = checkpoint_args(ckpt)
             args.device = dev
             model = build_language_model(args).to(dev)
             if not scratch:

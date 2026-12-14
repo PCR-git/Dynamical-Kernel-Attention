@@ -1,5 +1,5 @@
 """
-Checks of the per-head windowed DKA kernel (dka/fused_window.py) and its reference and window policy
+Checks of the per-head windowed DKA-C kernel (dka/fused_window.py) and its reference and window policy
 (dka/fused_window_reference.py). GPU tests are skipped without a GPU.
 
     python tests/test_dka_window.py
@@ -13,7 +13,7 @@ import torch
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [REPO, os.path.join(REPO, "evals")]
 
-from dka import DKAConfig, MultiheadIsotropicDKA
+from dka import DKACConfig, MultiheadIsotropicDKAC
 from dka.fused_reference import blocked_forward
 from dka.fused_window_reference import horizon_windows, window_reference, window_sizes
 
@@ -110,7 +110,7 @@ def test_window_sizes_match_bound():
     windows grow as eps falls and are at least 1."""
     from eval_eviction import bound_T
     torch.manual_seed(0)
-    layer = MultiheadIsotropicDKA(DKAConfig(d_model=64, n_heads=8, head_dim=16, frequency_init="spectral", damping=1.0))
+    layer = MultiheadIsotropicDKAC(DKACConfig(d_model=64, n_heads=8, head_dim=16, frequency_init="spectral", damping=1.0))
     with torch.no_grad():
         layer.log_c.copy_(torch.linspace(-5, -1, 8))
     p = layer.sde_params()
@@ -293,8 +293,8 @@ def test_window_layer_gpu():
 
     def pair(**kw):
         torch.manual_seed(0)
-        ref = MultiheadIsotropicDKA(DKAConfig(**lean)).cuda()
-        win = MultiheadIsotropicDKA(DKAConfig(**lean, kernel="triton_window", **kw)).cuda()
+        ref = MultiheadIsotropicDKAC(DKACConfig(**lean)).cuda()
+        win = MultiheadIsotropicDKAC(DKACConfig(**lean, kernel="triton_window", **kw)).cuda()
         win.load_state_dict(ref.state_dict())
         with torch.no_grad():
             for m in (ref, win):
@@ -381,7 +381,7 @@ def test_decode_attention_gpu():
 
 
 def test_decoder_matches_forward_gpu():
-    """A small lean DKA language model (kernel="triton_window", windows of 1 horizon capped at 48, so the slow heads'
+    """A small lean DKA-C language model (kernel="triton_window", windows of 1 horizon capped at 48, so the slow heads'
     rings wrap) decoded token by token equals its windowed forward pass: the prefill logits on the prompt and each
     step's logits for the next 150 positions (float32, 1e-4 of the largest logit). Also with no cap (rings of
     max_len)."""

@@ -46,7 +46,7 @@ def main():
     bins = BINS + (((512, L),) if L > 512 else ())
     from eval_extrapolation import latest_checkpoint, test_blocks
     from dka.training.lm_data import load_tokenizer
-    from dka.training.presets import build_language_model
+    from dka.training.presets import build_language_model, checkpoint_args
     dev = torch.device("cpu" if cpu or not torch.cuda.is_available() else "cuda")
     blocks = test_blocks(opt["--dataset"], load_tokenizer(), L, "datasets", 4)
     if opt["--blocks"] is not None:
@@ -54,7 +54,7 @@ def main():
     nll = {}
     for name, run_dir in runs:
         ck = torch.load(latest_checkpoint(run_dir), map_location="cpu", weights_only=False)
-        args = ck["args"]
+        args = checkpoint_args(ck)
         args.device = dev
         model = build_language_model(args).to(dev).eval()
         model.load_state_dict(ck["model_state_dict"])

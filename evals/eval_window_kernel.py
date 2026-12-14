@@ -1,5 +1,5 @@
 """
-Windowed DKA kernel, stage 5: a trained lean DKA (flat precision, exponential weight) run through the per-head
+Windowed DKA-C kernel, stage 5: a trained lean DKA-C (flat precision, exponential weight) run through the per-head
 windowed Triton kernel (kernel="triton_window", dka/fused_window.py) against the full Triton kernel, on the test
 blocks of evals/eval_eviction.py (WikiText-103, the first --blocks blocks of --length tokens): perplexity on
 positions L/2..L and on every position, kept keys per query, and time per block (the whole model's forward pass,
@@ -22,14 +22,14 @@ import torch
 import torch.nn.functional as F
 
 from eval_extrapolation import latest_checkpoint, test_blocks
-from dka.dka_attention import MultiheadIsotropicDKA
+from dka.dkac_attention import MultiheadIsotropicDKAC
 from dka.training.lm_data import load_tokenizer
-from dka.training.presets import build_language_model
+from dka.training.presets import build_language_model, checkpoint_args
 
 
 def load(run_dir, device, kernel, k=None, cap=None):
     ckpt = torch.load(latest_checkpoint(run_dir), map_location="cpu", weights_only=False)
-    args = ckpt["args"]
+    args = checkpoint_args(ckpt)
     args.device = device
     args.dka_kernel = kernel
     if k is not None:
@@ -60,7 +60,7 @@ def kept_keys(model, N):
     pos = torch.arange(N // 2, N, dtype=torch.float64) + 1
     out = []
     for m in model.modules():
-        if isinstance(m, MultiheadIsotropicDKA):
+        if isinstance(m, MultiheadIsotropicDKAC):
             if m.config.kernel != "triton_window":
                 out.append(pos.mean().item())
                 continue

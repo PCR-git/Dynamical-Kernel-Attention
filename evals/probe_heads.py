@@ -1,4 +1,4 @@
-"""Per-head far-context probe: does each head's weight on keys beyond the training length help or hurt? (DKA, and the
+"""Per-head far-context probe: does each head's weight on keys beyond the training length help or hurt? (DKA-C, and the
 baselines through their softmax, e.g. D15 = B5: rotary attention with the coupled decay bias.)
 
 At test length N (default 4096), one head at a time (or one head index in every layer, a "band") drops every key at
@@ -19,7 +19,7 @@ import math
 import sys
 import torch
 import eval_eviction as ev
-from dka.dka_attention import MultiheadIsotropicDKA
+from dka.dkac_attention import MultiheadIsotropicDKAC
 from dka.model.baselines import MultiHeadAttentionLayer
 from dka.training.lm_data import load_tokenizer
 from dka.training.presets import build_language_model, checkpoint_args
@@ -59,7 +59,7 @@ def main():
         model = build_language_model(args).to(dev)
         model.load_state_dict(ckpt["model_state_dict"])
         model.eval()
-        attn = [m for m in model.modules() if isinstance(m, (MultiheadIsotropicDKA, MultiHeadAttentionLayer))]
+        attn = [m for m in model.modules() if isinstance(m, (MultiheadIsotropicDKAC, MultiHeadAttentionLayer))]
         for m in attn:
             m.register_forward_pre_hook(lambda mod, inp: ev.CUT.update(layer=mod))
         H = attn[0].config.n_heads
@@ -75,7 +75,7 @@ def main():
         ev.CUT.update(policy=None)
         base, _ = ev.run(model, blocks, dev)
         with torch.no_grad():                                  # 1 / mu (baselines: bias slopes 2 mu, else none)
-            horizons = [(1 / m.sde_params()["mu"]).flatten().tolist() if isinstance(m, MultiheadIsotropicDKA)
+            horizons = [(1 / m.sde_params()["mu"]).flatten().tolist() if isinstance(m, MultiheadIsotropicDKAC)
                         else (2 / m.bias_slopes.flatten()).tolist() if hasattr(m, "bias_slopes")
                         else [float("inf")] * H for m in attn]
         lines += ["", f"{name}: {ev.latest(run_dir)}", f"full context: ppl over positions >= {T} = "

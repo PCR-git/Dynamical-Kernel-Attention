@@ -1,5 +1,5 @@
 """
-Training-time and memory calculator for DKA / RFA / RoPE / ALiBi language models, from the constants that
+Training-time and memory calculator for DKA-C / RFA / RoPE / ALiBi language models, from the constants that
 benchmarks/bench_gpu.py measures on a GPU (default: benchmarks/bench_rtx5080.json).
 
 Time per token (training, bf16, fused kernels):
@@ -48,7 +48,7 @@ def main():
     p.add_argument("--tokens", type=float, default=None, help="training tokens (default: 20 per parameter)")
     p.add_argument("--micro-batch", type=int, default=2, help="sequences per micro-batch (for the memory estimate)")
     p.add_argument("--gpus", type=int, default=1, help="data-parallel GPUs (assumes 90%% scaling efficiency)")
-    p.add_argument("--models", nargs="+", default=["dka", "rfa", "rope", "alibi"])
+    p.add_argument("--models", nargs="+", default=["dkac", "rfa", "rope", "alibi"])
     p.add_argument("--constants", default=os.path.join(HERE, "bench_rtx5080.json"),
                    help="bench_gpu.py output for the GPU")
     cli = p.parse_args()

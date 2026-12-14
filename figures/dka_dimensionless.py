@@ -1,5 +1,5 @@
 """
-DKA's learned parameters through dimensionless quantities only (Appendix, "Learned Parameters"), one PDF per panel
+DKA-C's learned parameters through dimensionless quantities only (Appendix, "Learned Parameters"), one PDF per panel
 into images/dka_params/ (assembled into one figure in LaTeX):
 
     dka_params_a_snr_traces.pdf          v_inf / eta^2 of the last block over training, one line per head
@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from common import IMAGES, REPO, latest_run, load_checkpoint, load_model   # puts the repo on sys.path
-import dka.dka_attention as da
+import dka.dkac_attention as da
 from eval_extrapolation import test_blocks
 from dka.training.lm_data import load_tokenizer
 

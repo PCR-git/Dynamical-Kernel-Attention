@@ -1,5 +1,5 @@
 """
-Windowed DKA kernel, stage 6: token-by-token decoding of a lean DKA language model (flat precision, exponential
+Windowed DKA-C kernel, stage 6: token-by-token decoding of a lean DKA-C language model (flat precision, exponential
 weight) with a per-head key-value cache sized by the heads' windows.
 
 Head h keeps the keys at lag below W_h (kernel="triton_window": ceil(window_horizons / mu_h), capped at window_cap),
@@ -12,7 +12,7 @@ use. Positions are regular (0, 1, 2, ...).
                      returns them for the last row (dka/fused_window.py); one program per head for rings of up to
                      1024 slots in use (one launch), else split over programs and reduced by log-sum-exp
   LayerCache         a layer's packed ring buffers (rotated keys and values)
-  layer_step         one token through one MultiheadIsotropicDKA layer (the same projections as its forward, through
+  layer_step         one token through one MultiheadIsotropicDKAC layer (the same projections as its forward, through
                      _frame, and the same null-slot combination, flex.combine)
   Decoder            prefill (the windowed forward over the prompt, filling the caches) and step (one token through
                      the whole LanguageModel: embedding, blocks, final norm, head)
@@ -189,7 +189,7 @@ class _Consts:
 
 
 def layer_step(layer, consts, cache, z, n):
-    """One token at position n through a MultiheadIsotropicDKA layer: z [B, 1, d_model] -> [B, 1, d_model], writing
+    """One token at position n through a MultiheadIsotropicDKAC layer: z [B, 1, d_model] -> [B, 1, d_model], writing
     its key and value into the cache first (lag 0 is always kept)."""
     c = layer.config
     B = z.shape[0]
@@ -212,10 +212,10 @@ def layer_step(layer, consts, cache, z, n):
 
 
 class Decoder:
-    """Prefill and token-by-token decoding of a lean DKA LanguageModel built with kernel="triton_window"."""
+    """Prefill and token-by-token decoding of a lean DKA-C LanguageModel built with kernel="triton_window"."""
 
     def __init__(self, model, B, max_len, dtype=None):
-        from .dka_attention import MultiheadIsotropicDKA
+        from .dkac_attention import MultiheadIsotropicDKAC
         self.model = model
         self.blocks = model.backbone.blocks
         self.n = 0
@@ -224,8 +224,8 @@ class Decoder:
         dtype = dtype or param.dtype
         for block in self.blocks:
             layer = block.attn
-            if not isinstance(layer, MultiheadIsotropicDKA) or layer.config.kernel != "triton_window":
-                raise ValueError("Decoder needs DKA layers with kernel='triton_window'")
+            if not isinstance(layer, MultiheadIsotropicDKAC) or layer.config.kernel != "triton_window":
+                raise ValueError("Decoder needs DKA-C layers with kernel='triton_window'")
             consts = _Consts(layer)
             W = layer._windows(consts.p, max_len)
             D2 = 2 * layer.config.head_dim

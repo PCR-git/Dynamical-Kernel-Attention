@@ -1,7 +1,7 @@
 # GPU benchmark and training-time calculator
 
 `bench_gpu.py` measures, on one GPU, the two constants that set training time: the attention cost per
-query-key pair of each model (DKA, RFA, RoPE, ALiBi) and the effective dense throughput, plus peak memory.
+query-key pair of each model (DKA-C, RFA, RoPE, ALiBi) and the effective dense throughput, plus peak memory.
 `train_time.py` turns them into hours and memory for any size, context, token budget and number of GPUs.
 `bench_rtx5080.json` holds the constants measured on the RTX 5080 (the default for `train_time.py`).
 

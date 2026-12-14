@@ -79,9 +79,9 @@ def main():
                    "positions, phases, the residual's cross term and the elementwise kernels stay float32)")
     p.add_argument("--tf32", action="store_true", help="TF32 tensor cores for float32 matmuls")
     p.add_argument("--kernel", choices=("explicit", "flex", "triton"), default=None, help="how attention is computed; flex = "
-                   "fused kernels, weights never materialized (DKA, RFA: FlexAttention; baselines: flash / memory-efficient "
+                   "fused kernels, weights never materialized (DKA-C, RFA: FlexAttention; baselines: flash / memory-efficient "
                    "attention, FlexAttention with a distance bias or null slot); triton = the fused kernels of the lean "
-                   "DKA and RFA (flat precision, exponential weight), the others as with flex; needs CUDA; default explicit")
+                   "DKA-C and RFA (flat precision, exponential weight), the others as with flex; needs CUDA; default explicit")
     p.add_argument("--small-embed-init", action="store_true", help="embedding init std 0.02 instead of the published "
                    "N(0,1) (default: the preset's train_embed_init_std)")
     p.add_argument("--max-steps", type=int, default=None, help="limit train/eval batches per epoch (quick tests)")
@@ -141,11 +141,11 @@ def main():
     model = build_language_model(args, embed_init_std=embed_init_std).to(device)
     print(f"{cli.preset}: {type(model.backbone).__name__}, {count_parameters(model):,} parameters")
     if cli.kernel not in (None, "explicit"):
-        from dka import MultiheadIsotropicDKA, MultiheadIsotropicRFA
+        from dka import MultiheadIsotropicDKAC, MultiheadIsotropicRFA
         from dka.model.baselines import MultiHeadAttentionLayer
-        kinds = (MultiheadIsotropicDKA, MultiheadIsotropicRFA, MultiHeadAttentionLayer)
+        kinds = (MultiheadIsotropicDKAC, MultiheadIsotropicRFA, MultiHeadAttentionLayer)
         if not any(isinstance(m, kinds) for m in model.modules()):
-            raise ValueError("--kernel applies to DKA, RFA and the baselines only")
+            raise ValueError("--kernel applies to DKA-C, RFA and the baselines only")
     if init_from and not cli.resume:
         path = init_from
         if not path.endswith(".pt"):

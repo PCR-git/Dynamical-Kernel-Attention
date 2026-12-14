@@ -1,15 +1,15 @@
 """
 Model constructors that take the notebook-style `args` namespace (paper notebooks, presets, tests).
 
-Each translates `args` into typed configs (RFAConfig / DKAConfig / AttentionConfig / BackboneConfig) once,
+Each translates `args` into typed configs (RFAConfig / DKAConfig / DKACConfig / AttentionConfig / BackboneConfig) once,
 at construction, and keeps the call signature and return format of the original class. New code should
-build Backbone(BackboneConfig(...)) directly. With args.attention_type = "dka", the RFA constructors build
-DKA layers instead (same args for the dynamics and noise).
+build Backbone(BackboneConfig(...)) directly. With args.attention_type = "dkac", the RFA constructors build
+DKA-C layers instead (same args for the dynamics and noise), and with "dka" DKA layers (exact pooling).
 """
 
 import torch.nn as nn
 
-from dka import RFAConfig, DKAConfig
+from dka import RFAConfig, DKACConfig, DKAConfig
 from .blocks import Block, build_attention
 from .config import AttentionConfig, BackboneConfig
 from .baselines import MultiHeadAttentionLayer
@@ -27,7 +27,8 @@ def _norm_name(Norm):
 
 def attention_config_from_args(args, d_model, n_heads, width):
     """Baseline selection from the notebook flags (B1 = use_rope, B2 = use_alibi, B3/B4 = use_relative_decay_vanilla,
-    B5 = use_sc_linear_bias, B6 = use_kerple_log, B7 = use_xpos, B8 = no flags (NoPE), B9 = use_softmax_one, B10 = use_sc_linear_bias + use_softmax_one)."""
+    B5 = use_sc_linear_bias, B6 = use_kerple_log, B7 = use_xpos, B8 = no flags (NoPE), B9 = use_softmax_one, B10 = use_sc_linear_bias + use_softmax_one,
+    B11 = use_stick_breaking)."""
     bias_damping = None
     if getattr(args, "use_sc_linear_bias", False):
         rope = "sc_rope"
@@ -38,20 +39,27 @@ def attention_config_from_args(args, d_model, n_heads, width):
         damping = args.damping
     else:
         rope = "xpos" if getattr(args, "use_xpos", False) else ("rope" if args.use_rope else None)
+        if rope == "rope" and getattr(args, "baseline_sc_rope", False):
+            rope = "sc_rope"
         damping = None
     return AttentionConfig(d_model=d_model, n_heads=n_heads, width=width, rope=rope, alibi=args.use_alibi,
                            decay_damping=damping, bias_damping=bias_damping,
                            kerple_log=getattr(args, "use_kerple_log", False),
                            softmax_plus_one=getattr(args, "use_softmax_one", False),
+                           stick_breaking=getattr(args, "use_stick_breaking", False),
                            yarn_original_length=getattr(args, "yarn_original_length", None),
                            rope_base=getattr(args, "rope_base", 10000.0),
                            bias_slope_scale=getattr(args, "bias_slope_scale", 1.0),
+                           rope_fraction=getattr(args, "baseline_rope_fraction", 1.0),
+                           alibi_coupled=getattr(args, "baseline_alibi_coupled", False),
                            output=getattr(args, "baseline_output", "estimate"),
                            learned_null=getattr(args, "baseline_null", False),
                            gate=getattr(args, "baseline_gate", False),
                            query_null=getattr(args, "baseline_null_query", False),
                            key_bias=getattr(args, "baseline_key_bias", False),
                            qk_norm=getattr(args, "baseline_qk_norm", False),
+                           static_heads=getattr(args, "baseline_static_heads", 0),
+                           length_temper=getattr(args, "baseline_length_temper", False),
                            kernel="fused" if getattr(args, "dka_kernel", "explicit") in ("flex", "triton")
                            else "explicit")
 
@@ -64,9 +72,9 @@ def rfa_config_from_args(args, n_heads, input_dim, query_key_dim=None, value_dim
     if query_key_dim != value_dim:
         raise ValueError(f"RFA requires equal query/key and value head dims, got {query_key_dim} and {value_dim}")
     attention_type = getattr(args, "attention_type", "rfa")
-    if attention_type not in ("rfa", "dka"):
-        raise ValueError(f"args.attention_type must be 'rfa' or 'dka', got {attention_type!r}")
-    Config = DKAConfig if attention_type == "dka" else RFAConfig
+    if attention_type not in ("rfa", "dkac", "dka"):
+        raise ValueError(f"args.attention_type must be 'rfa', 'dkac' or 'dka', got {attention_type!r}")
+    Config = {"rfa": RFAConfig, "dkac": DKACConfig, "dka": DKAConfig}[attention_type]
     return Config.from_args(args, d_model=input_dim, n_heads=n_heads, head_dim=query_key_dim)
 
 
@@ -80,7 +88,8 @@ def rfa_backbone_config(args, attention, n_blocks, hidden_dim, Norm, io_projecti
 
 
 def build_rfa_layer(args, n_heads, input_dim, query_key_dim=None, value_dim=None, query_key_dim_total=None, value_dim_total=None):
-    """Build a MultiheadIsotropicRFA (or, with args.attention_type = "dka", DKA) layer from `args` and head dimensions."""
+    """Build a MultiheadIsotropicRFA (or, with args.attention_type = "dkac" / "dka", DKA-C / DKA) layer from `args` and
+    head dimensions."""
     return build_attention(rfa_config_from_args(args, n_heads, input_dim, query_key_dim, value_dim,
                                                 query_key_dim_total, value_dim_total))
 

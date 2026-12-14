@@ -6,7 +6,7 @@ w_h = 0, b_h = softplus^-1(1)), and every lag Delta t_ij in E, Sigma_n and the r
 T_i - T_j, with T_i = sum_{l <= i} s_l. So T_i - T_j = sum_{j < l <= i} s_l counts the query token's step and not the
 key's, as FoX's D_ij = sum_{l = j+1}^{i} log f_l. Static heads (mu = 0) keep no clock: s_l = 1.
 
-So far one clock per head drives both the decay and the rotation (DKA-C, clock="shared"), on the explicit kernel.
+So far one clock per head drives both the decay and the rotation (DKA-Clock, clock="shared"), on the explicit kernel.
 
 Window rule (optional, clock_weight > 0; training only): lambda sum_h E_batch[relu(T*_h - T_L)] over decaying heads,
 T_L = sum of all L steps of a training window (T_L = L at initialization), T*_h = min(L, k / mu_h).

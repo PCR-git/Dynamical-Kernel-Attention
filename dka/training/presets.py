@@ -4,8 +4,8 @@ Named model configurations from the paper, as overrides of the notebook-style `a
     args = make_args("M3", device=device)     # defaults + preset + any overrides
     model = build_language_model(args)
 
-Presets starting with "B" are dot-product baselines (TransformerNetwork), those starting with "D" are DKA,
-the others are RFA. RFA presets ending in ".I" output the innovation W_o (V_bar - V) instead of the
+Presets starting with "B" are dot-product baselines (TransformerNetwork), those starting with "D" are DKA-C,
+those starting with "K" are DKA (the exact estimator, a Kalman filter per query), the others are RFA. RFA presets ending in ".I" output the innovation W_o (V_bar - V) instead of the
 estimate W_o V_bar (the published runs).
 """
 
@@ -28,8 +28,8 @@ BASE_ARGS = dict(
     use_SC_RoPE=False, damping=0.05, zero_frac=0.25,
     use_log_linear_decay=True, scale_decay_by_time_interval=True, max_fixed_decay=5.0,
     omega_rescale=1.0, learn_rotations=False,
-    rope_base=10000.0,                # base of the RoPE spectrum (RoPE, SC-RoPE, SC-RFA and SC-DKA frequencies)
-    bias_slope_scale=1.0,             # B5 / B10: multiplies the coupled slopes 2 mu_h (1 = DKA's prediction)
+    rope_base=10000.0,                # base of the RoPE spectrum (RoPE, SC-RoPE, SC-RFA and SC-DKA-C frequencies)
+    bias_slope_scale=1.0,             # B5 / B10: multiplies the coupled slopes 2 mu_h (1 = DKA-C's prediction)
 
     # RFA noise model
     use_ss_process_noise=False, target_ss_process_var=0.1, target_measurement_var=1.0,
@@ -42,13 +42,13 @@ BASE_ARGS = dict(
     # Numerics
     epsilon=1e-5, min_exponent=-10, max_exponent=0,
 
-    # Attention family of the non-baseline presets: "rfa" or "dka"
+    # Attention family of the non-baseline presets: "rfa", "dkac" (DKA-C) or "dka" (DKA, exact pooling)
     attention_type="rfa",
-    rfa_output="estimate",            # RFA: "estimate" (published runs) or "innovation" (paper Alg. 1, as DKA)
-    rfa_prior="flat",                 # RFA: "flat" (the paper) or "tokens" (DKA's null slot, gamma^-2 worth c_h tokens)
+    rfa_output="estimate",            # RFA: "estimate" (published runs) or "innovation" (paper Alg. 1, as DKA-C)
+    rfa_prior="flat",                 # RFA: "flat" (the paper) or "tokens" (DKA-C's null slot, gamma^-2 worth c_h tokens)
     rfa_init_prior_weight=1.0,        # initial c_h for rfa_prior="tokens"
 
-    # DKA (only used when attention_type="dka"; dynamics and noise use the RFA flags above)
+    # DKA-C (only used when attention_type="dkac"; dynamics and noise use the RFA flags above)
     dka_prior="tokens",               # null slot gamma^-2 = c_h / eta^2 ("tokens"), c_h S_bar ("window"), "direct", or "none"
     dka_init_prior_weight=1.0,        # initial c_h: the prior is worth c_h agreeing tokens
     dka_init_prior_var=1.0,           # initial gamma^2 for dka_prior="direct"
@@ -56,15 +56,21 @@ BASE_ARGS = dict(
     dka_learn_inflation=True,
     dka_saturation=None,              # None = independent tokens; n_sat > 0 = evidence saturates at n_sat / eta^2 (R12)
     dka_learn_saturation=True,
-    dka_temperature=False,            # True = learned inverse temperature per head on DKA's content term
+    dka_temperature=False,            # True = learned inverse temperature per head on DKA-C's content term
     dka_output="innovation",          # "innovation" = W_o dV (the paper) or "estimate" = W_o (V + dV), as RFA's runs
+
+    # DKA, the exact estimator (only used when attention_type="dka"; the DKA-C flags above keep their meaning)
+    dka_variance="chunked",           # row recursion: "chunked" (exact), "adjoint" (exact, less memory), "loop" or "frozen"
+    dka_chunk=16,                     # chunk size of the chunked scan
+    dka_anchor="proximal",            # "proximal" (the paper) or "observation" (ablation)
 
     # Baseline attention (only used by "B" presets)
     use_rope=True, use_alibi=False, use_relative_decay_vanilla=False, use_sc_linear_bias=False,
     use_kerple_log=False, use_xpos=False, use_softmax_one=False,
-    baseline_output="estimate",       # "innovation" = W_o (sum_j w_j V_j - V_i), DKA's output form
+    use_stick_breaking=False,         # B11: stick-breaking attention (Tan et al., 2025) instead of the softmax
+    baseline_output="estimate",       # "innovation" = W_o (sum_j w_j V_j - V_i), DKA-C's output form
     baseline_null=False,              # innovation only: null slot with value V_i and a learned logit per head
-    baseline_qk_norm=False,           # unit-normalized queries and keys, score g_h cos(q, k) (polar DKA's test)
+    baseline_qk_norm=False,           # unit-normalized queries and keys, score g_h cos(q, k) (polar DKA-C's test)
     yarn_original_length=None,        # inference: e.g. --set yarn_original_length=512 applies YaRN to RoPE models
 )
 
@@ -83,6 +89,7 @@ def sc_base(b, horizon, n_heads=8, n_freqs=16):
 # 625 tokens is D3's slowest horizon (b = 5, base 10000), about 1.2 L.
 _BASE_B02 = sc_base(0.2, 625)       # ~249
 _BASE_B05 = sc_base(0.5, 625)       # ~710
+_DKAC = dict(attention_type="dkac", zero_frac=0.0)
 _DKA = dict(attention_type="dka", zero_frac=0.0)
 _NO_DLE = dict(zero_process_noise=True, zero_key_measurement_noise=True, additive_bias_type=0, multiplicative_bias_type=0)
 
@@ -103,14 +110,16 @@ PRESETS = {
     "B1.I": dict(use_rope=True, use_alibi=False, baseline_output="innovation"),     # RoPE, innovation output
     "B1.I.null": dict(use_rope=True, use_alibi=False, baseline_output="innovation",  # + null slot holding V_i
                       baseline_null=True),
-    # Token-dependent twins of DKA's .gate / .cq / .etaj: a step alpha_i on the output (B1.gate, B1.I.gate), a null
+    # Token-dependent twins of DKA-C's .gate / .cq / .etaj: a step alpha_i on the output (B1.gate, B1.I.gate), a null
     # weight n_i per query (B1.I.nullq, against B1.I.null), a bias per key (B1.kbias)
     "B1.gate": dict(use_rope=True, use_alibi=False, baseline_gate=True),
     "B1.I.gate": dict(use_rope=True, use_alibi=False, baseline_output="innovation", baseline_gate=True),
     "B1.I.nullq": dict(use_rope=True, use_alibi=False, baseline_output="innovation", baseline_null_query=True),
     "B1.kbias": dict(use_rope=True, use_alibi=False, baseline_key_bias=True),
-    "B10":  dict(use_rope=False, use_alibi=False, use_sc_linear_bias=True,          # B5 + softmax plus one: DKA
+    "B10":  dict(use_rope=False, use_alibi=False, use_sc_linear_bias=True,          # B5 + softmax plus one: DKA-C
                  use_SC_RoPE=True, damping=5.0, use_softmax_one=True),             # without the noise model
+    "B11":  dict(use_rope=False, use_alibi=False, use_stick_breaking=True),         # stick-breaking, no positions
+    "B11.rope": dict(use_rope=True, use_alibi=False, use_stick_breaking=True),      # stick-breaking + RoPE
     # --- RFA models ---
     "M1":   dict(use_log_linear_decay=False, damping=0.05),                         # Isotropic RFA
     "M2":   dict(_SC, damping=0.05),                                                # SC-RFA (in-window)
@@ -135,71 +144,89 @@ PRESETS = {
     # (Trained 2026-10-18/19 as runs "M2.7" and "M2.7_rope_spec", before the renumbering.)
     "M2.8": dict(_SC, damping=0.0, use_robust_weight=False, use_full_residual_norm=0,
                  lambda_real_zero=True, max_fixed_decay=0.0, rotate_values=False, **_NO_DLE),
-    # --- RFA with the innovation output (comparable with DKA) ---
+    # --- RFA with the innovation output (comparable with DKA-C) ---
     "M1.I": dict(use_log_linear_decay=False, damping=0.05, rfa_output="innovation"),
     "M2.I": dict(_SC, damping=0.05, rfa_output="innovation"),
     "M3.I": dict(_SC, damping=5.0, zero_frac=0.0, target_ss_process_var=0.5, rfa_output="innovation"),
-    # --- DKA models (counterparts of M1-M3, with slow heads instead of zero-decay heads) ---
-    "D1":   dict(_DKA, use_log_linear_decay=False, damping=0.05),                   # Isotropic DKA
-    "D2":   dict(_DKA, **_SC, damping=0.05),                                        # SC-DKA (in-window)
-    "D3":   dict(_DKA, **_SC, damping=5.0, target_ss_process_var=0.5),              # SC-DKA (extrapolation)
+    # --- DKA-C models (counterparts of M1-M3, with slow heads instead of zero-decay heads) ---
+    "D1":   dict(_DKAC, use_log_linear_decay=False, damping=0.05),                   # Isotropic DKA-C
+    "D2":   dict(_DKAC, **_SC, damping=0.05),                                        # SC-DKA-C (in-window)
+    "D3":   dict(_DKAC, **_SC, damping=5.0, target_ss_process_var=0.5),              # SC-DKA-C (extrapolation)
     # Variance inflation (App. F), learned from zeta = 0.5
-    "D2.Z": dict(_DKA, **_SC, damping=0.05, dka_inflation=0.5),
-    "D3.Z": dict(_DKA, **_SC, damping=5.0, target_ss_process_var=0.5, dka_inflation=0.5),
+    "D2.Z": dict(_DKAC, **_SC, damping=0.05, dka_inflation=0.5),
+    "D3.Z": dict(_DKAC, **_SC, damping=5.0, target_ss_process_var=0.5, dka_inflation=0.5),
     # Evidence saturation (R12), learned from n_sat = 1 (D2's evidence within 512 tokens is ~0.1-1 agreeing tokens)
-    "D2.S": dict(_DKA, **_SC, damping=0.05, dka_saturation=1.0),
-    "D3.S": dict(_DKA, **_SC, damping=5.0, target_ss_process_var=0.5, dka_saturation=1.0),
+    "D2.S": dict(_DKAC, **_SC, damping=0.05, dka_saturation=1.0),
+    "D3.S": dict(_DKAC, **_SC, damping=5.0, target_ss_process_var=0.5, dka_saturation=1.0),
     # No null slot (gamma^-2 = 0), stationary measurement model kept: isolates the null slot (vs D2 / D3)
-    "D2.N": dict(_DKA, **_SC, damping=0.05, dka_prior="none"),
-    "D3.N": dict(_DKA, **_SC, damping=5.0, target_ss_process_var=0.5, dka_prior="none"),
+    "D2.N": dict(_DKAC, **_SC, damping=0.05, dka_prior="none"),
+    "D3.N": dict(_DKAC, **_SC, damping=5.0, target_ss_process_var=0.5, dka_prior="none"),
     # Learned inverse temperature on the content term (frees kappa from nu; -log Sigma and the null slot unchanged)
-    "D3.T": dict(_DKA, **_SC, damping=5.0, target_ss_process_var=0.5, dka_temperature=True),
+    "D3.T": dict(_DKAC, **_SC, damping=5.0, target_ss_process_var=0.5, dka_temperature=True),
     # --- Spectrum: b sets each head's Q = 1 / (2b) (phase advance 1/b rad over its horizon 1/mu), the base sets
     # the range. Bases chosen so the slowest head keeps D3's horizon 1/mu = 625 tokens (see _BASE_B02 above).
     # These include the learned temperature (as RFA does); the .noT variants turn it off.
-    "D3.b02": dict(_DKA, **_SC, damping=0.2, rope_base=_BASE_B02, target_ss_process_var=0.5, dka_temperature=True),
-    "D3.b05": dict(_DKA, **_SC, damping=0.5, rope_base=_BASE_B05, target_ss_process_var=0.5, dka_temperature=True),
-    "D3.b02.noT": dict(_DKA, **_SC, damping=0.2, rope_base=_BASE_B02, target_ss_process_var=0.5),
-    "D3.b05.noT": dict(_DKA, **_SC, damping=0.5, rope_base=_BASE_B05, target_ss_process_var=0.5),
+    "D3.b02": dict(_DKAC, **_SC, damping=0.2, rope_base=_BASE_B02, target_ss_process_var=0.5, dka_temperature=True),
+    "D3.b05": dict(_DKAC, **_SC, damping=0.5, rope_base=_BASE_B05, target_ss_process_var=0.5, dka_temperature=True),
+    "D3.b02.noT": dict(_DKAC, **_SC, damping=0.2, rope_base=_BASE_B02, target_ss_process_var=0.5),
+    "D3.b05.noT": dict(_DKAC, **_SC, damping=0.5, rope_base=_BASE_B05, target_ss_process_var=0.5),
     # b = 1 and 2 at the same slowest horizon (625 tokens): locate the extrapolation boundary along b
-    "D3.b1": dict(_DKA, **_SC, damping=1.0, rope_base=sc_base(1.0, 625), target_ss_process_var=0.5, dka_temperature=True),
-    "D3.b2": dict(_DKA, **_SC, damping=2.0, rope_base=sc_base(2.0, 625), target_ss_process_var=0.5, dka_temperature=True),
+    "D3.b1": dict(_DKAC, **_SC, damping=1.0, rope_base=sc_base(1.0, 625), target_ss_process_var=0.5, dka_temperature=True),
+    "D3.b2": dict(_DKAC, **_SC, damping=2.0, rope_base=sc_base(2.0, 625), target_ss_process_var=0.5, dka_temperature=True),
     # b = 0.5 at RoPE's base 10^4 (the best SC-RFA damping in the RFA paper) and its RFA twin, no zero-decay heads
-    "D3.b05.r1e4": dict(_DKA, **_SC, damping=0.5, target_ss_process_var=0.5, dka_temperature=True),
+    "D3.b05.r1e4": dict(_DKAC, **_SC, damping=0.5, target_ss_process_var=0.5, dka_temperature=True),
     "M3.b05.r1e4": dict(_SC, damping=0.5, zero_frac=0.0, target_ss_process_var=0.5),
-    "D3.b1.r1e4": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True),   # b = 1, base 10^4
+    "D3.b1.r1e4": dict(_DKAC, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True),   # b = 1, base 10^4
     "M3.b1.r1e4": dict(_SC, damping=1.0, zero_frac=0.0, target_ss_process_var=0.5),
+    # --- DKA, the exact estimator (formerly KKA), at D3.b1.r1e4's spectrum (RoPE's base 10^4, b = 1, no zero-decay
+    # heads, learned temperature): the same parameters as DKA-C. K3.F = frozen variance (stick-breaking with DKA's
+    # logits), K3.O = the observation variant, K3.noT = no temperature, K3.A = K3 with the adjoint backward of the
+    # row recursion (the same model, less memory; recommended for runs)
+    "K3": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True),
+    "K3.F": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True, dka_variance="frozen"),
+    "K3.O": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True,
+                 dka_anchor="observation"),
+    "K3.noT": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5),
+    "K3.A": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True, dka_variance="adjoint"),
+    # The lean DKA (the form a fused kernel computes, as DKA-C's D7 .lean): each residual tested against eta^2 at every
+    # lag, exponential weight; the forcing stays in the filter. K3.exp / K3.flat: one change each (as D3 / D6)
+    "K3.lean": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True, dka_variance="adjoint",
+                    dka_flat_precision=True, use_robust_weight=False),
+    "K3.exp": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True, dka_variance="adjoint",
+                   use_robust_weight=False),
+    "K3.flat": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True, dka_variance="adjoint",
+                    dka_flat_precision=True),
     "M3.b1.r1e4.lean": dict(_SC, damping=1.0, zero_frac=0.0, target_ss_process_var=0.5, rfa_flat_precision=True,
                             use_robust_weight=False),      # the lean RFA (flat precision, exponential weight)
     # b = 2 at base 10^4 (slowest horizon ~1581): with b = 0.5, 1, 5 the spectrum sweep at RoPE's base
-    "D3.b2.r1e4": dict(_DKA, **_SC, damping=2.0, target_ss_process_var=0.5, dka_temperature=True),
-    # Output form and null slot at b = 1, base 10^4: DKA in RFA's estimate form, and RFA with DKA's null slot
+    "D3.b2.r1e4": dict(_DKAC, **_SC, damping=2.0, target_ss_process_var=0.5, dka_temperature=True),
+    # Output form and null slot at b = 1, base 10^4: DKA-C in RFA's estimate form, and RFA with DKA-C's null slot
     # (innovation form), which keeps the flat prior on past states (evidence sum a, not sum a E^2)
-    "D3.b1.r1e4.est": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True,
+    "D3.b1.r1e4.est": dict(_DKAC, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True,
                            dka_output="estimate"),
     "M3.b1.r1e4.null": dict(_SC, damping=1.0, zero_frac=0.0, target_ss_process_var=0.5, rfa_output="innovation",
                             rfa_prior="tokens"),
-    "D3.b1.r1e4.N": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True,
+    "D3.b1.r1e4.N": dict(_DKAC, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True,
                          dka_prior="none"),                                 # without the null slot
-    "D3.b05.r1e4.N": dict(_DKA, **_SC, damping=0.5, target_ss_process_var=0.5, dka_temperature=True,
+    "D3.b05.r1e4.N": dict(_DKAC, **_SC, damping=0.5, target_ss_process_var=0.5, dka_temperature=True,
                           dka_prior="none"),                                # without the null slot
     # Fair controls at the same spectrum: SC-RFA (no zero-decay heads) and RoPE with the same base
     # Slowest-horizon sweep at b = 0.2 and 0.5, with the temperature: a half and a quarter of D3's 625 tokens
     # (D3.b05 at 625 does not extrapolate: its phases turn ~1/b rad per horizon over lags never seen in training)
-    "D3.b02.h312": dict(_DKA, **_SC, damping=0.2, rope_base=sc_base(0.2, 312.5), target_ss_process_var=0.5,
+    "D3.b02.h312": dict(_DKAC, **_SC, damping=0.2, rope_base=sc_base(0.2, 312.5), target_ss_process_var=0.5,
                       dka_temperature=True),
-    "D3.b02.h156": dict(_DKA, **_SC, damping=0.2, rope_base=sc_base(0.2, 156.25), target_ss_process_var=0.5,
+    "D3.b02.h156": dict(_DKAC, **_SC, damping=0.2, rope_base=sc_base(0.2, 156.25), target_ss_process_var=0.5,
                       dka_temperature=True),
-    "D3.b05.h312": dict(_DKA, **_SC, damping=0.5, rope_base=sc_base(0.5, 312.5), target_ss_process_var=0.5,
+    "D3.b05.h312": dict(_DKAC, **_SC, damping=0.5, rope_base=sc_base(0.5, 312.5), target_ss_process_var=0.5,
                       dka_temperature=True),
-    "D3.b05.h156": dict(_DKA, **_SC, damping=0.5, rope_base=sc_base(0.5, 156.25), target_ss_process_var=0.5,
+    "D3.b05.h156": dict(_DKAC, **_SC, damping=0.5, rope_base=sc_base(0.5, 156.25), target_ss_process_var=0.5,
                       dka_temperature=True),
     "M3.b02": dict(_SC, damping=0.2, rope_base=_BASE_B02, zero_frac=0.0, target_ss_process_var=0.5),
     "M3.b05": dict(_SC, damping=0.5, rope_base=_BASE_B05, zero_frac=0.0, target_ss_process_var=0.5),
     "B1.b02": dict(use_rope=True, use_alibi=False, rope_base=_BASE_B02),
     "B1.b05": dict(use_rope=True, use_alibi=False, rope_base=_BASE_B05),
     # B5 (and B10, for the 2x2 ablation) at the new spectra, and B5 with the slopes 2 mu_h scaled by 0.5 and 2:
-    # is DKA's predicted slope (log h = -2 mu dt) the best one?
+    # is DKA-C's predicted slope (log h = -2 mu dt) the best one?
     "B5.b02": dict(use_rope=False, use_alibi=False, use_sc_linear_bias=True, use_SC_RoPE=True,
                   damping=0.2, rope_base=_BASE_B02),
     "B5.b02.x05": dict(use_rope=False, use_alibi=False, use_sc_linear_bias=True, use_SC_RoPE=True,
@@ -216,14 +243,14 @@ PRESETS = {
                   damping=0.2, rope_base=_BASE_B02, use_softmax_one=True),
     "B10.b05": dict(use_rope=False, use_alibi=False, use_sc_linear_bias=True, use_SC_RoPE=True,
                   damping=0.5, rope_base=_BASE_B05, use_softmax_one=True),
-    # B5 and B10 at DKA's best spectrum (b = 1, base 10^4), the controls for D3.b1.r1e4
+    # B5 and B10 at DKA-C's best spectrum (b = 1, base 10^4), the controls for D3.b1.r1e4
     "B5.b1.r1e4": dict(use_rope=False, use_alibi=False, use_sc_linear_bias=True, use_SC_RoPE=True, damping=1.0),
     "B10.b1.r1e4": dict(use_rope=False, use_alibi=False, use_sc_linear_bias=True, use_SC_RoPE=True, damping=1.0,
                         use_softmax_one=True),
 }
 
 
-# --- Ablation suite at base 10^4, for each candidate b: the full DKA (D3.<b>.r1e4) with one component removed ---
+# --- Ablation suite at base 10^4, for each candidate b: the full DKA-C (D3.<b>.r1e4) with one component removed ---
 #   .N      no null slot                       .est    estimate output W_o (V + dV)
 #   .noT    no learned temperature (tau = 1)   .exp    exponential weight instead of the Student-t
 #   .noVR   no value rotation                  .noR    no rotations (decay only)
@@ -237,7 +264,7 @@ PRESETS = {
 #   .qkn    QK normalization (an addition, not a removal)
 #   .mix    contamination-model weight sigmoid(lambda + beta_h) instead of the Student-t (with the learned temperature)
 #   .polar  polar geometry: key direction vs query direction (lag-invariant match), precision E^2 |K|^2 / Sigma_n,
-#           each value aggregated undivided by E (the direction is unbiased; DKA divides out the attenuation)
+#           each value aggregated undivided by E (the direction is unbiased; DKA-C divides out the attenuation)
 #   .polar.qkn  .polar with QK normalization (the spherical geometry the polar model assumes; keeps the bound)
 #   .polar.const / .polar.mag  polar appendix with the test and the information separated (residual polar_obs):
 #           d^2 = 2 kappa^obs (1 - cos), kappa^obs = m^2 / Sigma_{n,t} (no E), information E^2 kappa^obs, null
@@ -250,12 +277,12 @@ PRESETS = {
 #   .polar.const.mt / .polar.mag.mt  the test at the measurement scale sigma_t^2 (no forcing), the forcing only in
 #           the information (candidate A of notes/polar_notes.tex): weights non-increasing in the lag for every key
 #   .dot    dot-product content: .exp with the residual's |K|^2 and E^2 |Q|^2 terms dropped, logit
-#           -log Sigma_n + 2 E Re<Q~, K~> / (nu Sigma_n); everything else as DKA (compare with .exp)
+#           -log Sigma_n + 2 E Re<Q~, K~> / (nu Sigma_n); everything else as DKA-C (compare with .exp)
 #   .dot.noE  .dot without the attenuation on the content term: -log Sigma_n + 2 Re<Q~, K~> / (nu Sigma_n)
 #   .plain    plain values: weight A E^2 on U v_j instead of A E (estimate U v_j, not U v_j / E), weights sum <= 1
 #   .plain.dot.noE  .dot.noE with plain values
 #   .mtest    the match tested against the measurement noise eta^2 alone, influence 1/Sigma_n (test_scale)
-#   .stest    the match tested against its own Sigma_test with a separate forcing, starting equal to DKA's
+#   .stest    the match tested against its own Sigma_test with a separate forcing, starting equal to DKA-C's
 #   .kgain    a capped gain per key (at most 10 nats), log g_j = 10 sigmoid(u_h . K_j + b_h) from the unrotated key,
 #             on its information only: strong keys can rise above the null slot (far recall), the test unchanged
 #   .etaj     per-key measurement noise from the key's token, eta_j^2 = e^-5 eta_0^2 + softplus(w . z_j + b), in Sigma_n
@@ -293,7 +320,7 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
               "plain.dot.noE": dict(use_robust_weight=False, dka_residual="dot_noE", dka_plain_values=True),
               # polar head (paper v8): the Euclidean head with the key-frame residual replaced by the cosine of
               # normalized Q and K, beta (c - 1), tested at the constant scale eta^2 (does not weaken with lag);
-              # values rescaled by 1 / E, h = E^2 and the null slot as in DKA
+              # values rescaled by 1 / E, h = E^2 and the null slot as in DKA-C
               "dot.noE.qkn.mtest": dict(use_robust_weight=False, dka_residual="dot_noE", dka_qk_norm=True,
                                         dka_test_scale="measurement"),
               # the same cosine tested at Sigma_n(lag), so its selectivity falls as Sigma_n grows with lag
@@ -312,7 +339,7 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
               "polar.mag.mt": dict(dka_residual="polar_obs", dka_polar_forcing="magnitude",
                                    dka_polar_test="measurement")}
 for _tag, _b in (("b1", 1.0), ("b05", 0.5)):
-    _full = dict(_DKA, **_SC, damping=_b, target_ss_process_var=0.5, dka_temperature=True)
+    _full = dict(_DKAC, **_SC, damping=_b, target_ss_process_var=0.5, dka_temperature=True)
     for _name, _change in _ABLATIONS.items():
         PRESETS.setdefault(f"D3.{_tag}.r1e4.{_name}", dict(_full, **_change))
     PRESETS.setdefault(f"M3.{_tag}.r1e4.null", dict(_SC, damping=_b, zero_frac=0.0, target_ss_process_var=0.5,
@@ -320,7 +347,7 @@ for _tag, _b in (("b1", 1.0), ("b05", 0.5)):
     PRESETS.setdefault(f"M3.{_tag}.r1e4.I", dict(_SC, damping=_b, zero_frac=0.0, target_ss_process_var=0.5,
                                                  rfa_output="innovation"))           # RFA in innovation form
     # Fine-tunes of the trained D3.<b>.r1e4 for 2 epochs at peak lr 1e-4: .keyS.ft carries each layer's evidence
-    # share into the next layer's key noise (key_evidence, starting exactly at DKA); .ft is the control
+    # share into the next layer's key noise (key_evidence, starting exactly at DKA-C); .ft is the control
     _ft = dict(init_from=f"D3.{_tag}.r1e4", train_epochs=2, train_lr=1e-4)
     PRESETS.setdefault(f"D3.{_tag}.r1e4.ft", dict(_full, **_ft))
     PRESETS.setdefault(f"D3.{_tag}.r1e4.keyS.ft", dict(_full, dka_key_evidence=True, **_ft))
@@ -328,7 +355,7 @@ for _tag, _b in (("b1", 1.0), ("b05", 0.5)):
     PRESETS.setdefault(f"B5.{_tag}.r1e4", _b5)
     PRESETS.setdefault(f"B10.{_tag}.r1e4", dict(_b5, use_softmax_one=True))
     PRESETS.setdefault(f"B10.{_tag}.r1e4.I", dict(_b5, baseline_output="innovation", baseline_null=True))  # B5 + null V_i
-    # Polar DKA's prediction in standard attention: B10.<b>.r1e4.I with QK normalization (score g_h cos(q, k), bounded
+    # Polar DKA-C's prediction in standard attention: B10.<b>.r1e4.I with QK normalization (score g_h cos(q, k), bounded
     # for every key) and the polar slope mu_h (E, not the Euclidean E^2: bias_slope_scale 0.5 of B5's 2 mu_h)
     PRESETS.setdefault(f"B10.{_tag}.r1e4.I.qkn", dict(_b5, baseline_output="innovation", baseline_null=True,
                                                       baseline_qk_norm=True, bias_slope_scale=0.5))
@@ -337,7 +364,7 @@ for _tag, _b in (("b1", 1.0), ("b05", 0.5)):
                                                          baseline_qk_norm=True))
     for _x, _s in (("x05", 0.5), ("x2", 2.0)):
         PRESETS.setdefault(f"B10.{_tag}.r1e4.{_x}", dict(_b5, use_softmax_one=True, bias_slope_scale=_s))
-    # Spectral coupling in RoPE with DKA's innovation output (against B1.I, RoPE + innovation): B5.<b>.r1e4.nobias.I has the
+    # Spectral coupling in RoPE with DKA-C's innovation output (against B1.I, RoPE + innovation): B5.<b>.r1e4.nobias.I has the
     # spectrally coupled frequencies (each head a band of RoPE's) and no decay; B5.<b>.r1e4.I adds the decay bias
     PRESETS.setdefault(f"B5.{_tag}.r1e4.nobias.I", dict(_b5, bias_slope_scale=0.0, baseline_output="innovation"))
     PRESETS.setdefault(f"B5.{_tag}.r1e4.I", dict(_b5, baseline_output="innovation"))
@@ -358,12 +385,12 @@ for _name, _rb in (("r1500", 1500.0), ("r1e4", 1e4), ("r5e4", 5e4)):
         PRESETS.setdefault(f"D3.b1.{_name}", _p)
     PRESETS.setdefault(f"D3.b1.{_name}.L1024", dict(_p, seq_len=1024, train_batch_size=8))
 PRESETS.setdefault("B1.L1024", dict(PRESETS["B1"], seq_len=1024, train_batch_size=8))   # RoPE at 1024, the reference
-# The lean DKA (D6) through the Triton kernel in bf16, as the scaled runs compute it: the check of the fused training
+# The lean DKA-C (D6) through the Triton kernel in bf16, as the scaled runs compute it: the check of the fused training
 # path against the explicit D3.b1.r1e4.lean (WikiText-103, 512), before the base sweep on PG-19
 PRESETS.setdefault("D3.b1.r1e4.lean.tr", dict(PRESETS["D3.b1.r1e4.lean"], dka_kernel="triton", train_bf16=True))
 
 # The base sweep (20M, PG-19): the rule for the RoPE base against the training length, before the scaled runs. The
-# lean DKA through Triton in bf16 at b = 1, trained at L = 512 / 1024 / 2048 / 4096 on 1.76B tokens of PG-19 (a fixed
+# lean DKA-C through Triton in bf16 at b = 1, trained at L = 512 / 1024 / 2048 / 4096 on 1.76B tokens of PG-19 (a fixed
 # random subset, one pass, as many tokens as the WikiText-103 runs, in 15 parts), 8192 tokens per step. At b = 1 the
 # slowest head's horizon is base^(7/8); D3.b1.lean.p<L>.h<3|6|12> set it to 3.1 / 6.2 / 12.4 L (half, once and twice
 # the 6.2 L of base 10^4 at 512), i.e. base = 10^4 (f L / 512)^(8/7) with f = 1/2, 1, 2. B1.p<L>: RoPE (base 10^4)
@@ -379,12 +406,12 @@ for _L in (512, 1024, 2048, 4096):
     # ALiBi at each length (added 2026-11-22, so the 20M grid has all three models)
     PRESETS.setdefault(f"B2.p{_L}", dict(PRESETS["B2"], **_PGS, dka_kernel="flex", seq_len=_L,
                                          train_batch_size=8192 // _L))
-# A check before the 152M runs (not reported): DKA h3 and RoPE at 20M with RMSNorm and SwiGLU, the only change
+# A check before the 152M runs (not reported): DKA-C h3 and RoPE at 20M with RMSNorm and SwiGLU, the only change
 for _L in (512, 1024):
     PRESETS.setdefault(f"D3.b1.lean.p{_L}.h3.pp", dict(PRESETS[f"D3.b1.lean.p{_L}.h3"], norm_type="rms",
                                                         ffn_type="swiglu"))
     PRESETS.setdefault(f"B1.p{_L}.pp", dict(PRESETS[f"B1.p{_L}"], norm_type="rms", ffn_type="swiglu"))
-# Why does DKA trail RoPE at 152M (added 2026-11-30)? DKA h6 and RoPE at 20M, 512: .wd adds only weight decay 0.1 on
+# Why does DKA-C trail RoPE at 152M (added 2026-11-30)? DKA-C h6 and RoPE at 20M, 512: .wd adds only weight decay 0.1 on
 # matrices and embeddings (AdamW, Adam's betas 0.9 / 0.999); .gpt3 is the full 152M recipe (RMSNorm, SwiGLU, AdamW with
 # betas 0.9 / 0.95, weight decay 0.1, no io projections, embedding init N(0, 0.02))
 for _key in ("D3.b1.lean.p512.h6", "B1.p512", "B2.p512"):
@@ -394,31 +421,50 @@ for _key in ("D3.b1.lean.p512.h6", "B1.p512", "B2.p512"):
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.sg", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_step_gain=True))   # .wd + step gain alpha_h on dV
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.qkn", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_qk_norm=True))   # .wd + QK-norm (learned length s_h, not decayed)
 PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd", dict(PRESETS["D3.b1.lean.p512.h1.5"], train_weight_decay=0.1, train_betas=(0.9, 0.999)))   # horizon fix under decay
-PRESETS.setdefault("B1.p512.wd.b2051", dict(PRESETS["B1.p512.wd"], rope_base=PRESETS["D3.b1.lean.p512.h1.5"]["rope_base"]))   # RoPE + decay at the base of DKA h1.5 (2051): the small base without the decay horizons
-PRESETS.setdefault("D3.b1.lean.p512.h1.5.gpt3", dict(PRESETS["D3.b1.lean.p512.h1.5"], norm_type="rms", ffn_type="swiglu", train_weight_decay=0.1, train_betas=(0.9, 0.95), io_projections=False, train_embed_init_std=0.02, dka_step_gain=True, dka_lean_params=True))   # the 20M analogue of the 152M DKA: same recipe (incl. embedding init 0.02) and per-head scalars (c, tau, alpha)
+PRESETS.setdefault("B1.p512.wd.b2051", dict(PRESETS["B1.p512.wd"], rope_base=PRESETS["D3.b1.lean.p512.h1.5"]["rope_base"]))   # RoPE + decay at the base of DKA-C h1.5 (2051): the small base without the decay horizons
+PRESETS.setdefault("D3.b1.lean.p512.h1.5.gpt3", dict(PRESETS["D3.b1.lean.p512.h1.5"], norm_type="rms", ffn_type="swiglu", train_weight_decay=0.1, train_betas=(0.9, 0.95), io_projections=False, train_embed_init_std=0.02, dka_step_gain=True, dka_lean_params=True))   # the 20M analogue of the 152M DKA-C: same recipe (incl. embedding init 0.02) and per-head scalars (c, tau, alpha)
 # Static heads (paper, Appendix "Static Heads"; added 2026-12-02): h1.5.wd with its slowest head static (mu = 0, omega = 0):
 # .static without length tempering, .static.ts with tau_h(i) = tau_h + s_h log m_eff,i in the static head, .static.ta in every head
-PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd.static", dict(PRESETS["D3.b1.lean.p512.h1.5.wd"], dka_static_heads=1, dka_length_temper=None))   # untempered (DKA-S defaults to tempering the static heads)
+PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd.static", dict(PRESETS["D3.b1.lean.p512.h1.5.wd"], dka_static_heads=1, dka_length_temper=None))   # untempered (DKA-C-S defaults to tempering the static heads)
 PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd.static.ts", dict(PRESETS["D3.b1.lean.p512.h1.5.wd.static"], dka_kernel="explicit", dka_length_temper="static"))
+# The controlled comparison for Table tab:static (added 2026-12-12): RoPE and ALiBi (.wd) with one static head (NoPE: no
+# rotation, ALiBi slope 0 in its slowest head), tempered as DKA-C's (.static.ts), the only change from B1 / B2.p512.wd
+for _key in ("B1.p512.wd", "B2.p512.wd"):
+    PRESETS.setdefault(f"{_key}.static.ts", dict(PRESETS[_key], baseline_static_heads=1, baseline_length_temper=True))
+# RoPE + ALiBi with their own (uncoupled) spectrum and slopes, for Table tab:ablation (added 2026-12-12): B2 with RoPE,
+# against D18 (rotary + ALiBi-form bias with slopes coupled to the spectrum)
+PRESETS.setdefault("B2.rope", dict(PRESETS["B2"], use_rope=True))
+# Coupling against mechanism (added 2026-12-13), WikiText-103 as B2.rope: .sc = RoPE + ALiBi coupled, DKA-C's spectrum split
+# across heads (SC-RoPE, base 10^4) with ALiBi's slopes in order (the smallest on the lowest frequencies);
+# D3.b1.r1e4.nonSC.alibi = DKA-C with RoPE's frequencies in every head and decays mu_h = m_h / 2 (log h = ALiBi's bias),
+# so that it differs from B2.rope only by DKA-C's mechanism. RoPE + ALiBi with DKA-C's own decays is D18 (B5.b1.r1e4)
+PRESETS.setdefault("B2.rope.sc", dict(PRESETS["B2.rope"], baseline_sc_rope=True, baseline_alibi_coupled=True))
+PRESETS.setdefault("D3.b1.r1e4.nonSC.alibi", dict(PRESETS["D3.b1.r1e4"], use_SC_RoPE=False, dka_decay_init="alibi"))
+# p-RoPE (Barbero et al.: the lowest quarter of RoPE's frequencies unrotated, p = 0.75, their best) for Table tab:static
+# (added 2026-12-13): B1.p512.wd with only that change
+PRESETS.setdefault("B1.p512.wd.prope", dict(PRESETS["B1.p512.wd"], baseline_rope_fraction=0.75))
 # RoPE-base spectrum (h6 = base 1e4 at 512, horizons 6.18 L, 1.95 L, 0.62 L, ...) with the heads over the horizon made static
 # and tempered instead of compressing the spectrum: .static.ts the slowest only, .static2.ts both heads with horizon > L
 for _n, _tag in ((1, "static.ts"), (2, "static2.ts")):
     PRESETS.setdefault(f"D3.b1.lean.p512.h6.wd.{_tag}", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_static_heads=_n, dka_length_temper="static"))   # Triton
     # the same with Brownian heads (static + the forcing of their coupled decay, Sigma = eta^2 + sigma^2 dt, KERPLE-like)
     PRESETS.setdefault(f"D3.b1.lean.p512.h6.wd.{_tag.replace('static', 'brown')}", dict(PRESETS[f"D3.b1.lean.p512.h6.wd.{_tag}"], dka_brownian_static=True, dka_kernel="explicit"))   # Sigma grows with lag: explicit only
+# Length prior (added 2026-12-13): DKA-C-S with the static head's null logit + log m_eff,i (a prior 1 / m_eff that any one
+# key is the match), the only change from .static.ts: does it stop the static head's drift beyond 16k?
+PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ts.lp", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ts"], dka_length_prior=True))
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ts.nd", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ts"], dka_zero_decay=True))   # no decay (mu = 0 in every head), otherwise static.ts: is decay needed beyond the static head?
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static4.ts.nd", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ts.nd"], dka_static_heads=4))   # no decay, the 4 heads with no full rotation within L = 512 static: does seeing a full period suffice?
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static4.ts", dict(PRESETS["D3.b1.lean.p512.h6.wd"], dka_static_heads=4, dka_length_temper="static"))   # its pair with decay: the 4 heads static, the rotating heads keep the coupled decay
 PRESETS.setdefault("D3.b1.lean.p512.h1.5.wd.static.ta", dict(PRESETS["D3.b1.lean.p512.h1.5.wd.static"], dka_length_temper="all"))   # Triton (per-row kappa, 2026-12-03)
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ta", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ts"], dka_length_temper="all",
-                                                          dka_kernel="explicit"))   # DKA-S with every head tempered, explicit kernel: DKA-C (.clk) differs from it only by the clock
-# Content-driven clock (dka/clock.py, added 2026-12-11): DKA-C = .static.ta with one clock per decaying head driving the
+                                                          dka_kernel="explicit"))   # DKA-C-S with every head tempered, explicit kernel: DKA-Clock (.clk) differs from it only by the clock
+# Content-driven clock (dka/clock.py, added 2026-12-11): DKA-Clock = .static.ta with one clock per decaying head driving the
 # decay and the rotation, explicit kernel (the fused kernels take one time per position, with no gradient); .win adds
 # the window rule (k = 3, lambda = 1e-3)
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ta.clk", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ta"],
                                                              dka_clock="shared"))
 PRESETS.setdefault("D3.b1.lean.p512.h6.wd.static.ta.clk.win", dict(PRESETS["D3.b1.lean.p512.h6.wd.static.ta.clk"],
-                                                                 dka_clock_weight=1e-3, dka_clock_k=3.0))   # DKA-S with every head tempered (RoPE's ladder; as .h1.5.wd.static.ta on the compressed one, 2026-12-10)
+                                                                 dka_clock_weight=1e-3, dka_clock_k=3.0))   # DKA-C-S with every head tempered (RoPE's ladder; as .h1.5.wd.static.ta on the compressed one, 2026-12-10)
 for _tag, _f in (("h0.75", 0.125), ("h3", 0.5)):   # the horizon under the full recipe (added 2026-12-02)
     PRESETS.setdefault(f"D3.b1.lean.p512.{_tag}.gpt3", dict(PRESETS["D3.b1.lean.p512.h1.5.gpt3"], rope_base=1e4 * _f ** (8 / 7)))
 PRESETS.setdefault("D3.b1.lean.p512.h6.tr", dict(PRESETS["D3.b1.lean.p512.h6"], dka_transition=True))   # + linear transition Phi(1/L) after the update
@@ -434,7 +480,7 @@ PRESETS.setdefault("D3.b1.r1e4.lmu.diag.eager", dict(_DIAG, train_compile=False)
 PRESETS.setdefault("D3.b1.r1e4.lmu.diag.lr01", dict(_DIAG, train_decay_lr_scale=0.1))
 
 # The scale-up on PG-19: 12 layers x 768, 12 heads (152M, embedding tied to the output head; about 20 tokens per
-# parameter for one pass), fused kernels (DKA:
+# parameter for one pass), fused kernels (DKA-C:
 # the lean variant, flat precision and the exponential weight, through dka/fused.py; the others: dka_kernel="flex") and
 # bf16, micro-batches of 8192 tokens accumulated to 262k tokens per optimizer step, learning rate 6e-4, embedding
 # init N(0, 0.02), one pass over PG-19 (3.07B tokens) in 10 parts: <base>.pg<1024|2048|4096>. The learning-rate check:
@@ -444,7 +490,7 @@ _PG = dict(d_e=768, d_k_total=768, d_v_total=768, n_heads=12, num_blocks=12, dka
 for _base in ("B1", "B2", "M3.b1.r1e4", "D3.b1.r1e4"):
     for _ctx in (1024, 2048, 4096):
         _pg = dict(PRESETS[_base], **_PG, seq_len=_ctx, train_batch_size=8192 // _ctx)
-        if _base.startswith("D3"):     # DKA scales up as the lean variant, through its own fused kernel
+        if _base.startswith("D3"):     # DKA-C scales up as the lean variant, through its own fused kernel
             _pg.update(dka_flat_precision=True, use_robust_weight=False, dka_kernel="triton")
         PRESETS.setdefault(f"{_base}.pg{_ctx}", _pg)
         for _lr in (3e-4, 6e-4, 1.2e-3):
@@ -452,7 +498,7 @@ for _base in ("B1", "B2", "M3.b1.r1e4", "D3.b1.r1e4"):
                                                                     train_epochs=3))
 
 # The 152M runs (decided 2026-11-23): RMSNorm and SwiGLU (the Llama layout) in place of LayerNorm and ReLU, training
-# lengths 512-4096, DKA (lean, Triton) at the base rule h6 of the 20M sweep (decided 2026-11-25: slowest horizon
+# lengths 512-4096, DKA-C (lean, Triton) at the base rule h6 of the 20M sweep (decided 2026-11-25: slowest horizon
 # 10^(7/2) L / 512 = 6.2 L, base = sc_base(1, 6.2 L, 12 heads)), RoPE at base 10^4, ALiBi: <B1|B2|D3.b1>.pp<L>, and
 # the learning-rate check at 1024, .pp1024.lr<rate> (0.3B tokens). The learning-rate check keeps the base it started
 # with, 10^4 (L / 1024)^(8/7): meant as h3, but the exponent 8/7 is for 8 heads, so with 12 heads it gives 4.5-4.8 L.
@@ -481,11 +527,11 @@ for _base, _key in (("B1", "B1"), ("B2", "B2"), ("D3.b1.r1e4", "D3.b1")):
             PRESETS.setdefault(f"{_key}.pp{_ctx}.lr{_lr:g}", dict(_pg, **_lr_base, train_lr=_lr,
                                                                   train_max_tokens=3e8, train_epochs=3))
 
-# No lift (decided 2026-12-03): every model with d -> d projections, heads of standard width (DKA and RFA read a
+# No lift (decided 2026-12-03): every model with d -> d projections, heads of standard width (DKA-C and RFA read a
 # head's d channels as d / 2 complex coordinates, one frequency each, no (+omega, -omega) duplicate): 124M instead of
-# 152M at 12 x 768. .nl at 20M (17.6M, the full recipe as .gpt3) and at scale; DKA-S (.S): RoPE base 10^4 with every
+# 152M at 12 x 768. .nl at 20M (17.6M, the full recipe as .gpt3) and at scale; DKA-C-S (.S): RoPE base 10^4 with every
 # head whose horizon base^((H - 1 - j) / H) exceeds L static and tempered in the static heads (the default), 2 at 20M
-# / 512 and 3 / 2 / 2 / 1 at scale at 512 / 1024 / 2048 / 4096. RFA (M3.b1) at 20M at DKA's h1.5 spectrum.
+# / 512 and 3 / 2 / 2 / 1 at scale at 512 / 1024 / 2048 / 4096. RFA (M3.b1) at 20M at DKA-C's h1.5 spectrum.
 _n_static = lambda H, L: sum(1e4 ** ((H - 1 - j) / H) > L for j in range(H))
 for _key in ("B1.p512", "B2.p512", "D3.b1.lean.p512.h1.5"):
     PRESETS.setdefault(f"{_key}.nl", dict(PRESETS[f"{_key}.gpt3"], no_lift=True))
@@ -495,13 +541,13 @@ PRESETS.setdefault("B1.p512.wd.nl", dict(PRESETS["B1.p512.wd"], no_lift=True))
 PRESETS.setdefault("B1.p512.wd.nl.b95", dict(PRESETS["B1.p512.wd.nl"], train_betas=(0.9, 0.95)))
 PRESETS.setdefault("B1.p512.wd.nl.noio", dict(PRESETS["B1.p512.wd.nl"], io_projections=False))
 PRESETS.setdefault("B1.p512.wd.nl.emb02", dict(PRESETS["B1.p512.wd.nl"], train_embed_init_std=0.02))
-# The direct comparison with the standard 19.4M WikiText-103 models (added 2026-12-03): RoPE, ALiBi, DKA, RFA of the
+# The direct comparison with the standard 19.4M WikiText-103 models (added 2026-12-03): RoPE, ALiBi, DKA-C, RFA of the
 # extrapolation table with only no_lift (d -> d projections, one frequency per coordinate), everything else as there;
-# DKA-S is DKA with its 2 heads of horizon > 512 static and tempered (no lifted counterpart).
+# DKA-C-S is DKA-C with its 2 heads of horizon > 512 static and tempered (no lifted counterpart).
 for _key in ("B1", "B2", "D3.b1.r1e4", "M3.b1.r1e4"):
     PRESETS.setdefault(f"{_key}.nl", dict(PRESETS[_key], no_lift=True))
 PRESETS.setdefault("D3.b1.r1e4.S.nl", dict(PRESETS["D3.b1.r1e4.nl"], dka_static_heads=_n_static(8, 512)))
-# Static heads x decay on the standard 19.4M setup (WikiText-103, the extrapolation-table DKA, lifted; added
+# Static heads x decay on the standard 19.4M setup (WikiText-103, the extrapolation-table DKA-C, lifted; added
 # 2026-12-04): the n slowest heads static (heads 0..n-1, mu = sigma^2 = 0, omega = 0; 4 = every head with no full
 # rotation within L = 512),
 # tempered in the static heads only (the default); .nd: pure rotation in the other heads (no decay and no forcing:
@@ -514,7 +560,7 @@ for _n in (1, 2, 4):
                                                    dka_pure_rotation=True))
     if _n <= 2:   # Brownian static heads: they keep their coupled forcing, Sigma_n = eta^2 + sigma^2 dt
         PRESETS.setdefault(f"D3.b1.r1e4.S{_n}.br", dict(PRESETS[f"D3.b1.r1e4.S{_n}"], dka_brownian_static=True))
-PRESETS.setdefault("D3.b1.r1e4.trans", dict(PRESETS["D3.b1.r1e4"], dka_transition=True))   # superseded by .trans.paper: dt free in sign, FFN unscaled (not the paper's form)
+PRESETS.setdefault("D3.b1.r1e4.trans",dict(PRESETS["D3.b1.r1e4"], dka_transition=True))   # superseded by .trans.paper: dt free in sign, FFN unscaled (not the paper's form)
 PRESETS.setdefault("D3.b1.r1e4.trans.paper", dict(PRESETS["D3.b1.r1e4.trans"], dka_transition_paper=True))   # the Polar paper's linear transition: Phi(dt) on the output, dt = softplus > 0 per layer (init 1 / L), FFN scaled by dt
 PRESETS.setdefault("D3.b1.lean.p512.S.nl", dict(PRESETS["D3.b1.lean.p512.h1.5.nl"], rope_base=1e4,
                                                 dka_static_heads=_n_static(8, 512)))
@@ -528,8 +574,23 @@ for _ctx in (512, 1024, 2048, 4096):
                                                     dka_static_heads=1))
 # 1 static head at every length (2026-12-10), not the rule's 3 / 2 / 2 / 1: at 20M / 512 the second static head (horizon
 # 1000 = 1.95 L) cost 1.7 ppl at 32k (static2.ts vs static.ts). S2 at 1024 keeps the rule's 2 (the 2154 = 2.1 L head).
+# RoPE + ALiBi (standard spectrum and slopes, as B2.rope on WikiText-103), the main baseline from 2026-12-13: at 20M on
+# PG-19 with weight decay (as B2.p512.wd) and at 124M (as B2.pp<L>.nl), plus the 0.3B-token recipe checks at 1024
+PRESETS.setdefault("B2.rope.p512.wd", dict(PRESETS["B2.p512.wd"], use_rope=True))
+for _ctx in (1024, 2048, 4096):
+    PRESETS.setdefault(f"B2.rope.pp{_ctx}.nl", dict(PRESETS[f"B2.pp{_ctx}.nl"], use_rope=True))
+for _key in ("B2.rope.pp1024.nl", "D3.b1.pp1024.nl"):
+    PRESETS.setdefault(f"{_key}.short", dict(PRESETS[_key], train_max_tokens=3e8, train_epochs=3))
+# ALiBi-S at 124M / 1024 (added 2026-12-13), the main table's fifth baseline: one static head (its slowest, slope 0),
+# tempered as DKA-C-S, the only change from B2.pp1024.nl (as B2.p512.wd.static.ts at 20M)
+PRESETS.setdefault("B2.pp1024.nl.static.ts", dict(PRESETS["B2.pp1024.nl"], baseline_static_heads=1,
+                                                  baseline_length_temper=True))
 PRESETS.setdefault("D3.b1.S2.pp1024.nl", dict(PRESETS["D3.b1.S.pp1024.nl"],
                                               dka_static_heads=_n_static(_PG["n_heads"], 1024)))
+# Short checks of the 124M recipe before the full runs (added 2026-12-13): 0.3B tokens over 3 epochs as the .lr checks,
+# DKA-C-S (never trained at scale) at the shared learning rate 6e-4, and no-lift RoPE as the reference
+for _key in ("B1.pp1024.nl", "D3.b1.S.pp1024.nl"):
+    PRESETS.setdefault(f"{_key}.short", dict(PRESETS[_key], train_max_tokens=3e8, train_epochs=3))
 # RFA at scale (added 2026-12-08), the third baseline of the main table at 1024: the recipe of the 124M runs, at the
 # h1.5 spectrum of D3.b1.pp1024 (as M3.b1.p512.nl at 20M)
 PRESETS.setdefault("M3.b1.pp1024.nl", dict(PRESETS["M3.b1.r1e4"], **_PG, **_PP, **_PP_RECIPE, seq_len=1024,
@@ -586,8 +647,11 @@ def build_backbone(args):
 def checkpoint_args(ckpt):
     """The args of a saved checkpoint, completed for options added since it was trained, so that
     build_language_model rebuilds the model it was: length tempering ("default" tempers static heads) did not exist
-    before 2026-12-02, so a checkpoint without the option and without tempering slopes was untempered."""
+    before 2026-12-02, so a checkpoint without the option and without tempering slopes was untempered; and the
+    composite method was attention_type "dka" before it was renamed DKA-C (2026-12-13)."""
     args = ckpt["args"]
+    if getattr(args, "attention_type", None) == "dka" and not hasattr(args, "dka_variance"):   # (DKA runs have it)
+        args.attention_type = "dkac"
     if not hasattr(args, "dka_length_temper") and not any("temper_slope" in k for k in ckpt["model_state_dict"]):
         args.dka_length_temper = None
     return args

@@ -1,10 +1,10 @@
 """
-DKA's learned per-head parameters (Appendix, "Learned Parameters"), into images/dka_params/:
+DKA-C's learned per-head parameters (Appendix, "Learned Parameters"), into images/dka_params/:
 
     dka_param_heatmaps.png   final values, layer x head (heads ordered slowest to fastest, labeled by horizon 1/mu_h)
     dka_param_traces.png     the last block's parameters over training, one line per head
 
-    python figures/dka_parameters.py [run_name]          # default D3.b1.r1e4 (DKA, b = 1, base 10^4)
+    python figures/dka_parameters.py [run_name]          # default D3.b1.r1e4 (DKA-C, b = 1, base 10^4)
 
 The heatmaps read the trained weights of every block (CPU only). The evidence share S_i / (gamma^-2 + S_i), the
 part of each update that comes from the context rather than the null slot, is the training-time batch mean that

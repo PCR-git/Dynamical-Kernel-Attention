@@ -10,8 +10,8 @@ from tqdm import tqdm
 ##########################################################################################
 ##########################################################################################
 
-# Per-head RFA/DKA parameters logged to `history` (output-dict key -> history key); keys a layer does not
-# return are skipped (tau is RFA only; prior_weight c_h, zeta and the mean step are DKA only)
+# Per-head RFA/DKA-C parameters logged to `history` (output-dict key -> history key); keys a layer does not
+# return are skipped (tau is RFA only; prior_weight c_h, zeta and the mean step are DKA-C only)
 _RFA_LOG_KEYS = {"mu_v": "mu", "sigma_sq_v": "sigma", "sigma_tilde_sq_v": "sigma_tilde",
                  "eta_sq_v": "eta", "gamma_sq_v": "gamma", "tau": "tau", "nu_over_d": "nu_over_d",
                  "prior_weight": "prior_weight", "zeta": "zeta", "saturation": "saturation",
@@ -41,9 +41,9 @@ def single_epoch_lm(model, train_loader, history, optimizer, args, scheduler=Non
     args.train_stop_after: stop after this many micro-batches (the schedule is the full run's). args.train_diagnose:
     log every step, with the gradient norm and that of the learned decay, and at the first non-finite loss or gradient
     save the state before the step and the batch to <args.run_dir>/diagnose_dump.pt and stop.
-    Appends the loss of every micro-batch to history['loss'], and for RFA/DKA models, every `log_every`
+    Appends the loss of every micro-batch to history['loss'], and for RFA/DKA-C models, every `log_every`
     steps, the per-head parameters of the last block (history['mu'], ['sigma'], ..., [H] arrays as the
-    plotting code expects); for DKA also c_h, zeta, the mean step, tau_h, alpha_h, the tempering slope s_h and the
+    plotting code expects); for DKA-C also c_h, zeta, the mean step, tau_h, alpha_h, the tempering slope s_h and the
     transition dt of every block (history['prior_weight'], ['tau_all'], ['alpha'], ['temper_slope'], ['transition_dt'],
     and with the content-driven clock each head's mean step ['clock_rate'], window clock time T_L ['clock_window'] and
     the layer's window penalty ['clock_penalty'],

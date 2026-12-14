@@ -1,5 +1,5 @@
 """
-Per-head windowed DKA kernel, stage 1: the specification of the windowed lean update, a dense reference of it, and
+Per-head windowed DKA-C kernel, stage 1: the specification of the windowed lean update, a dense reference of it, and
 the window policy. Pure PyTorch (no Triton), so it runs on the CPU.
 
 The lean update (flat precision, exponential weight) of dka/fused.py, per batch element and head, with q, k:

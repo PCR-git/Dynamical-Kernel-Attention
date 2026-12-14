@@ -4,11 +4,11 @@ For each model:
   - test perplexity by target position (bins 0-16, 16-64, 64-128, then doubling up to L), which separates how
     well a model does with little context from how well it uses a full window (the average over positions hides
     this);
-  - per head (layer 0): the decay rate of a key's weight with lag (mu_h for DKA and RFA, the bias slope for
+  - per head (layer 0): the decay rate of a key's weight with lag (mu_h for DKA-C and RFA, the bias slope for
     B5 / B10 / ALiBi) and its horizon 1 / rate;
-  - per head (mean over layers): the share of the update not taken by the null slot, S / (gamma^-2 + S) for DKA,
+  - per head (mean over layers): the share of the update not taken by the null slot, S / (gamma^-2 + S) for DKA-C,
     the sum of the softmax-plus-one weights for B9 / B10 (1 without a null slot);
-  - per head (mean over layers): the learned inverse temperature, if the model has one (RFA, DKA with
+  - per head (mean over layers): the learned inverse temperature, if the model has one (RFA, DKA-C with
     dka_temperature).
 
 usage: python evals/eval_positions.py <out.txt> <name=run_dir> [...] [--length L] [--blocks N] [--cpu]
@@ -22,13 +22,13 @@ import sys
 
 import torch
 
-from eval_eviction import (MultiHeadAttentionLayer, MultiheadIsotropicDKA, MultiheadIsotropicRFA, build_language_model,
-                           latest, load_tokenizer, run, slopes, test_blocks)
+from eval_eviction import (MultiHeadAttentionLayer, MultiheadIsotropicDKAC, MultiheadIsotropicRFA, build_language_model,
+                           checkpoint_args, latest, load_tokenizer, run, slopes, test_blocks)
 
 
 def load(run_dir, dev):
     ckpt = torch.load(latest(run_dir), map_location="cpu", weights_only=False)
-    args = ckpt["args"]
+    args = checkpoint_args(ckpt)
     args.device = dev
     model = build_language_model(args).to(dev)
     model.load_state_dict(ckpt["model_state_dict"])
@@ -73,12 +73,12 @@ def main():
     for name, run_dir in runs:
         model = load(run_dir, dev)
         attn = [m for m in model.modules()
-                if isinstance(m, (MultiheadIsotropicDKA, MultiheadIsotropicRFA, MultiHeadAttentionLayer))]
+                if isinstance(m, (MultiheadIsotropicDKAC, MultiheadIsotropicRFA, MultiHeadAttentionLayer))]
         share = {}
 
         def hook(mod, inp, out):
             info = out[1]
-            if "step_mean" in info:                                   # DKA: S / (gamma^-2 + S) per head
+            if "step_mean" in info:                                   # DKA-C: S / (gamma^-2 + S) per head
                 s = info["step_mean"].float().cpu()
             elif "attn_mat" in info and getattr(mod.config, "softmax_plus_one", False):
                 s = info["attn_mat"].float().sum(-1).mean(dim=(0, 2)).cpu()

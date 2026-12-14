@@ -37,7 +37,7 @@ import time
 import torch
 import eval_eviction as ev
 from dka.attention import MultiheadIsotropicRFA
-from dka.dka_attention import MultiheadIsotropicDKA
+from dka.dkac_attention import MultiheadIsotropicDKAC
 from dka.model.baselines import MultiHeadAttentionLayer
 from dka.training.lm_data import load_tokenizer
 from dka.training.presets import build_language_model, checkpoint_args
@@ -215,7 +215,7 @@ def main():
             params = dict(model.named_parameters())
             assert not res.unexpected_keys and not [k for k in res.missing_keys if k in params], res
         for m in model.modules():
-            if isinstance(m, (MultiheadIsotropicDKA, MultiheadIsotropicRFA, MultiHeadAttentionLayer)):
+            if isinstance(m, (MultiheadIsotropicDKAC, MultiheadIsotropicRFA, MultiHeadAttentionLayer)):
                 m.register_forward_pre_hook(lambda mod, inp: ev.CUT.update(layer=mod))
 
         res0 = evaluate(model, test_stream, syms, eval_pairs, trials, swa, dev, task, all_gaps)
@@ -229,7 +229,7 @@ def main():
         sched = torch.optim.lr_scheduler.LambdaLR(
             opt_, lambda s: min(1.0, (s + 1) / warm) * 0.5 * (1 + math.cos(math.pi * min(s, steps) / steps)))
         g = torch.Generator().manual_seed(2025)
-        model.backbone.compile()                                      # fixed training shapes (~20x faster DKA)
+        model.backbone.compile()                                      # fixed training shapes (~20x faster DKA-C)
         model.train()
         t0, run_loss = time.time(), 0.0
         for step in range(steps):

@@ -1,5 +1,5 @@
 """
-Fused DKA kernel (Triton): the one-pass update specified in dka/fused_reference.py.
+Fused DKA-C kernel (Triton): the one-pass update specified in dka/fused_reference.py.
 
 Forward pass. One program per block of BLOCK_M queries of one (batch, head) loops over the key blocks (up to the
 diagonal if causal), computes each pair's logit w = L + log E in registers, and keeps the running maximum m and the
@@ -48,7 +48,7 @@ def _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
         s = tl.dot(q, tl.trans(k), input_precision="ieee")
     else:
         s = tl.dot(q, tl.trans(k))                                              # float32 accumulation
-    if PLAIN:                         # benchmarking only: softmax attention, the same kernel without DKA's terms
+    if PLAIN:                         # benchmarking only: softmax attention, the same kernel without DKA-C's terms
         w = s * coef * 1.4426950408889634
         e = w
     else:
@@ -124,7 +124,7 @@ def _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
 
 
 @triton.jit
-def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, SINF, INVNU, COEF, O, LSE1, LSE2,
+def _dkac_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, SINF, INVNU, COEF, O, LSE1, LSE2,
                     sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sob, soh, son, stb, H, N,
                     D2: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                     CAUSAL: tl.constexpr, ROBUST: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr,
@@ -181,7 +181,7 @@ def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, SINF, INVNU, COEF, O, LSE1, 
 
 
 # (BLOCK_M, BLOCK_N, num_warps, num_stages); BLOCK_M a multiple of BLOCK_N (the causal split)
-# DKA keeps 4-5 more tile-sized float32 values live than softmax (each costs BLOCK_M BLOCK_N / (32 num_warps)
+# DKA-C keeps 4-5 more tile-sized float32 values live than softmax (each costs BLOCK_M BLOCK_N / (32 num_warps)
 # registers per thread), so narrow key blocks with 8 warps are the ones that avoid spilling at width 128
 _CONFIGS = [(64, 64, 4, 2), (64, 32, 4, 2), (64, 64, 4, 3), (64, 32, 4, 1), (128, 64, 4, 2), (128, 64, 8, 2),
             (128, 32, 4, 2), (128, 64, 8, 3), (128, 128, 8, 2), (64, 64, 8, 2), (128, 32, 8, 2), (128, 32, 8, 3),
@@ -191,7 +191,7 @@ _TUNED = {}
 
 def _launch(cfg, args, N, BH, meta):
     bm, bn, nw, ns = cfg
-    _dka_fwd_kernel[(triton.cdiv(N, bm), BH)](*args, BLOCK_M=bm, BLOCK_N=bn, num_warps=nw, num_stages=ns, **meta)
+    _dkac_fwd_kernel[(triton.cdiv(N, bm), BH)](*args, BLOCK_M=bm, BLOCK_N=bn, num_warps=nw, num_stages=ns, **meta)
 
 
 def _tune(key, args, N, BH, meta):
@@ -225,7 +225,7 @@ def fused_forward(q, k, v, t, q_sq, k_sq, consts, robust, causal, config=None, p
     q_sq, k_sq: [B, H, N] float32; consts: (mu, v_inf, s_inf, inv_nu, coef), each [H] float32. o1 has v's dtype.
     config: (BLOCK_M, BLOCK_N, num_warps, num_stages), else tuned per shape on first use. flat=True: Sigma_n = eta^2
     at every lag (flat precision), with eta^2 passed as s_inf (v_inf unused). plain=True (benchmarking
-    only): plain softmax attention with scale consts[4] in the same kernel, to separate DKA's cost from the kernel's.
+    only): plain softmax attention with scale consts[4] in the same kernel, to separate DKA-C's cost from the kernel's.
     inv_nu (consts[3]) may be [B, H, N] instead of [H], one value per query row (flat, exponential weight only).
     """
     B, H, N, D2 = q.shape
@@ -659,7 +659,7 @@ def triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
     dtype (bf16 under autocast), everything else is float32. tau: [H], or [B|1, N, H] with length tempering (one
     kappa per query row).
     """
-    from .flex import combine
+    from .flex import combine, null_logit
     B, N, H, D, _ = Q.shape
     if 2 * D < 16 or (2 * D) & (2 * D - 1):
         raise ValueError(f"kernel='triton' needs 2 head_dim >= 16 and a power of two, got head_dim={D}")
@@ -677,7 +677,7 @@ def triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
     o1 = o1.to(f32).transpose(1, 2).reshape(B, N, H, D, 2)
     lse1, lse2 = lse1.transpose(1, 2) + shift, lse2.transpose(1, 2) + shift          # [B, N, H]
     rot = (cos, sin) if config.rotate_values else (None, None)
-    return combine(o1, lse1, lse2, p["log_prior_precision"].to(f32), V.to(f32), *rot)
+    return combine(o1, lse1, lse2, null_logit(p).to(f32), V.to(f32), *rot)
 
 
 
@@ -837,7 +837,7 @@ def rfa_forward(q, k, v, t, q_sq, k_sq, mu, kappa, lo, causal, config=None):
 #   G_w1 = P1 (dO . v - D + dlse1),  G_L = G_w1 + dlse0 P0,  G_R2 = -kappa G_L (0 where R^2 was clamped),
 #   G_s = -2 E G_R2,  d|q|^2 = sum_j G_R2,  d|k|^2 = sum_i G_R2 E^2,  dkappa = -sum G_L R^2,
 #   dmu = -sum (G_w1 + E G_R2 (2 E |k|^2 - 2 s)) lag over pairs whose log E is not clamped.
-# Two kernels as for DKA: dK, dV, d|k|^2 and the per-head partials by key block; dQ, d|q|^2 by query block.
+# Two kernels as for DKA-C: dK, dV, d|k|^2 and the per-head partials by key block; dQ, d|q|^2 by query block.
 # ---------------------------------------------------------------------------------------------------------------------
 
 @triton.jit
