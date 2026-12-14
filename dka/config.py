@@ -574,8 +574,7 @@ class DKACConfig:
 _DKA_UNSUPPORTED = ("weight", "inflation", "saturation", "far_evidence", "static_heads", "brownian_static",
                     "length_prior", "transition_dt", "clock", "residual", "polar_forcing", "polar_magnitude",
                     "polar_test", "test_scale", "zero_decay", "pure_rotation", "plain_values", "key_evidence",
-                    "key_gain_cap", "key_noise", "query_prior", "token_step", "kernel", "lean_params",
-                    "zero_decay_frac")
+                    "key_gain_cap", "key_noise", "query_prior", "token_step", "lean_params", "zero_decay_frac")
 
 
 @dataclass(frozen=True)
@@ -585,7 +584,8 @@ class DKAConfig(DKACConfig):
     "Exact Estimator (DKA)" and Algorithm "DKA"; derivations in Kalman Kernel Attention.tex, where it was called KKA).
     DKA shares DKA-C's dynamics, noise model, residual, robust weights, proximal prior, temperature and step gain, so
     every DKACConfig field it supports keeps its meaning; DKA differs in how retained evidence is pooled (a Kalman
-    filter along each query's row). Decaying heads only, explicit computation (no fused kernel yet). The lean variant
+    filter along each query's row). Decaying heads only. kernel: "explicit" (the weights materialized) or "triton" (the
+    fused kernel, dka/fused_dka.py; the lean variant, proximal anchor, no per-pair diagnostics). The lean variant
     (flat_precision with the exponential weight, robust_weight=False) tests each residual against eta^2 at every lag
     with the weight exp(-tau R^2 / (nu eta^2)), as DKA-C's; unlike DKA-C's, the forcing (v_inf) still matters, in the
     filter, so lean_params does not apply.
@@ -624,6 +624,10 @@ class DKAConfig(DKACConfig):
             raise ValueError(f"unknown variance {self.variance!r} or anchor {self.anchor!r}")
         if self.chunk < 1:
             raise ValueError(f"chunk must be positive, got {self.chunk}")
+        if self.kernel not in ("explicit", "triton"):
+            raise ValueError(f"DKA's kernel is 'explicit' or 'triton', got {self.kernel!r}")
+        if self.kernel == "triton" and self.anchor != "proximal":
+            raise ValueError("kernel='triton' computes the proximal update (anchor='proximal')")
 
     @classmethod
     def from_args(cls, args, d_model, n_heads, head_dim):

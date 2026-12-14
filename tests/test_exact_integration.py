@@ -40,6 +40,7 @@ def test_presets_build_dka_layers():
     expect = {"K3.F": dict(variance="frozen"), "K3.O": dict(anchor="observation"),
               "K3.noT": dict(temperature=False), "K3.A": dict(variance="adjoint"),
               "K3.lean": dict(variance="adjoint", flat_precision=True, robust_weight=False),
+              "K3.lean.tr": dict(flat_precision=True, robust_weight=False, kernel="triton"),
               "K3.exp": dict(variance="adjoint", robust_weight=False),
               "K3.flat": dict(variance="adjoint", flat_precision=True)}
     for preset in K_PRESETS:

@@ -192,6 +192,8 @@ PRESETS = {
     # lag, exponential weight; the forcing stays in the filter. K3.exp / K3.flat: one change each (as D3 / D6)
     "K3.lean": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True, dka_variance="adjoint",
                     dka_flat_precision=True, use_robust_weight=False),
+    "K3.lean.tr": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True,
+                       dka_flat_precision=True, use_robust_weight=False, dka_kernel="triton"),   # K3.lean, fused kernel
     "K3.exp": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True, dka_variance="adjoint",
                    use_robust_weight=False),
     "K3.flat": dict(_DKA, **_SC, damping=1.0, target_ss_process_var=0.5, dka_temperature=True, dka_variance="adjoint",

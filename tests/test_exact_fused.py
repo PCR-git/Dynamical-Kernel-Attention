@@ -31,12 +31,13 @@ def lean_layer(seed=0, mu=(0.08, 0.3, 0.7), **kw):
     """A float64 lean DKA layer with randomized per-head parameters."""
     torch.manual_seed(seed)
     cfg = dict(d_model=D_MODEL, n_heads=H, head_dim=D, temperature=True, flat_precision=True, robust_weight=False)
-    layer = MultiheadIsotropicDKA(DKAConfig(**cfg, **kw)).double()
+    cfg.update(kw)
+    layer = MultiheadIsotropicDKA(DKAConfig(**cfg)).double()
     g = torch.Generator().manual_seed(seed + 100)
     rnd = lambda lo, hi: lo + (hi - lo) * torch.rand(H, generator=g, dtype=F64)
     with torch.no_grad():
         layer.mu.copy_(torch.tensor(mu, dtype=F64))
-        layer.omega.copy_(torch.rand(H, D // 2, generator=g, dtype=F64) * 1.5)
+        layer.omega.copy_(torch.rand(layer.omega.shape, generator=g, dtype=F64) * 1.5)
         layer.sigma_raw.copy_(rnd(-1.5, 1.0))
         layer.eta_raw.copy_(rnd(-1.0, 1.0))
         layer.nu_raw.copy_(rnd(-1.0, 1.5))
@@ -209,8 +210,8 @@ def test_triton_forward():
         for cfg in _CONFIGS:
             bm, bn = cfg[:2]
             acc_r, ls_r, ck_r = _reference(q, k, v, t, mu, v_inf, log_eta, kappa, bn)
-            acc, ls, ck = dka_fused_forward(q.float(), k.float(), v.float(), t, q_sq, k_sq, mu, v_inf, log_eta,
-                                            kappa, config=cfg, checkpoints=True)
+            acc, ls, ck, _ = dka_fused_forward(q.float(), k.float(), v.float(), t, q_sq, k_sq, mu, v_inf, log_eta,
+                                               kappa, config=cfg, checkpoints=True)
             tag = f"N={N} irregular={irregular} reject={reject} cfg={cfg}"
             assert torch.isfinite(acc).all() and torch.isfinite(ls).all(), tag
             err = ((acc.double() - acc_r).abs().max() / acc_r.abs().max().clamp_min(1)).item()
@@ -275,9 +276,9 @@ def test_triton_backward():
         ref = torch.autograd.grad(loss, leaves)
         names = ("q", "k", "v", "mu", "v_inf", "log_eta_sq", "kappa")
         for bn in (16, 32):
-            acc, ls, ck = dka_fused_forward(q.float(), k.float(), v.float(), t, q.float().pow(2).sum(-1),
-                                            k.float().pow(2).sum(-1), mu, v_inf, log_eta, kappa,
-                                            config=(max(bn, 32), bn, 4, 2), checkpoints=True)
+            acc, ls, ck, _ = dka_fused_forward(q.float(), k.float(), v.float(), t, q.float().pow(2).sum(-1),
+                                               k.float().pow(2).sum(-1), mu, v_inf, log_eta, kappa,
+                                               config=(max(bn, 32), bn, 4, 2), checkpoints=True)
             for cfg in _BWD_CONFIGS:
                 if cfg[0] % bn:
                     continue
@@ -291,6 +292,63 @@ def test_triton_backward():
                         scale = torch.maximum(scale, 0.1 * ref[4].abs().max())
                     err = ((a_.double() - b_).abs().max() / scale).item()
                     assert err < 5e-4, (tag, name, err)
+
+
+def test_triton_layer():
+    """The lean DKA layer through the fused kernel (kernel="triton") equals the explicit layer in float32: output and
+    the gradients of every parameter, with regular and irregular positions."""
+    if not torch.cuda.is_available():
+        print("  (no GPU, skipped)")
+        return
+    import dataclasses
+    for irregular in (False, True):
+        ref = lean_layer(seed=12, mu=(0.05, 0.3, 1.0), head_dim=8).float().cuda()
+        fused = MultiheadIsotropicDKA(dataclasses.replace(ref.config, kernel="triton")).float().cuda()
+        fused.load_state_dict(ref.state_dict())
+        g = torch.Generator().manual_seed(13)
+        x = torch.randn(2, 200, D_MODEL, generator=g).cuda()
+        t = torch.cumsum(0.4 + torch.rand(2, 200, generator=g), 1).cuda() if irregular else None
+        w = torch.randn(2, 200, D_MODEL, generator=g).cuda()
+        outs, grads = [], []
+        for layer in (ref, fused):
+            layer.zero_grad()
+            out, _ = layer(x, t_measure=t)
+            (out * w).sum().backward()
+            outs.append(out.detach())
+            grads.append({n: p.grad.clone() for n, p in layer.named_parameters() if p.grad is not None})
+        close(outs[1], outs[0], 2e-4)
+        assert set(grads[0]) == set(grads[1])
+        for n in grads[0]:
+            close(grads[1][n], grads[0][n], 2e-3)
+
+
+def test_triton_training():
+    """A small lean-DKA language model trains the same for 60 Adam steps through the explicit layer and the fused
+    kernel (float32): the loss curves agree to 1e-3."""
+    if not torch.cuda.is_available():
+        print("  (no GPU, skipped)")
+        return
+    from dka.training.presets import make_args, build_language_model
+    losses = {}
+    for kernel in ("explicit", "triton"):
+        torch.manual_seed(0)
+        args = make_args("K3.lean", d_e=64, d_k_total=64, d_v_total=64, n_heads=4, num_blocks=2, vocab_size=97,
+                         dka_kernel=kernel)
+        lm = build_language_model(args).cuda()
+        opt = torch.optim.Adam(lm.parameters(), lr=3e-3)
+        g = torch.Generator().manual_seed(1)
+        losses[kernel] = []
+        for _ in range(60):
+            ids = torch.randint(0, 97, (4, 128), generator=g).cuda()
+            loss, _ = lm.loss(ids, ids, causal=True)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            losses[kernel].append(loss.item())
+    a, b = torch.tensor(losses["explicit"]), torch.tensor(losses["triton"])
+    print(f"  loss at steps 1 / 30 / 60: explicit {a[0]:.4f} {a[29]:.4f} {a[-1]:.4f}, "
+          f"triton {b[0]:.4f} {b[29]:.4f} {b[-1]:.4f}")
+    assert ((a - b).abs() / a).max() < 1e-3, (a - b).abs().max()
 
 if __name__ == "__main__":
     failed = 0

@@ -210,7 +210,8 @@ def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, conf
     """
     (acc, log_sig[, ckpt]) of the lean DKA forward pass (causal). q, k: [B, H, N, 2D]; v: [B, H, N, Dv] (same dtype);
     t: [B|1, N] increasing; q_sq, k_sq: [B, H, N]; mu, v_inf, log_eta_sq, kappa: [H]. acc [B, H, N, Dv] and log_sig
-    [B, H, N] are float32; checkpoints=True also returns the variance entering each key tile, [B, H, N, cdiv(N, BN)].
+    [B, H, N] are float32; checkpoints=True also returns the variance entering each key tile, [B, H, N, cdiv(N, BN)],
+    and the tile width BN (the backward's block_n).
     config: (BLOCK_M, BLOCK_N, num_warps, num_stages), else tuned per shape on first use. ablate (benchmarking only,
     wrong results): 1 skips the variance scan, 2 also the cumulative sum, to locate the kernel's cost.
     """
@@ -239,7 +240,7 @@ def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, conf
     args = make_args(config[1])
     _launch(config, args, N, B * H, meta)
     if checkpoints:
-        return acc, log_sig, args[12]
+        return acc, log_sig, args[12], config[1]
     return acc, log_sig
 
 
@@ -529,3 +530,73 @@ def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc
     dk = dk + 2 * k.float() * dk_sq[..., None]
     g = gpar.view(B, H, 4).sum(0)
     return dq, dk, dv, g[:, 0], g[:, 1], g[:, 2], g[:, 3]
+
+
+
+# =====================================================================================================================
+# Autograd and the layer's interface
+# =====================================================================================================================
+
+class FusedDKALean(torch.autograd.Function):
+    """(acc, log_sig) of the lean DKA kernel with the Triton forward and backward. q, k, v [B, H, N, 2D | Dv] (one
+    dtype), t [B|1, N] (no gradient), mu, v_inf, log_eta_sq, kappa [H]. The decay's gradient is computed only when mu
+    needs one (it is a fixed buffer in every preset)."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, t, mu, v_inf, log_eta_sq, kappa):
+        q_sq, k_sq = q.float().pow(2).sum(-1), k.float().pow(2).sum(-1)
+        acc, log_sig, ckpt, block_n = dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa,
+                                                        checkpoints=True)
+        ctx.save_for_backward(q, k, v, t, mu, v_inf, log_eta_sq, kappa, acc, ckpt)
+        ctx.block_n = block_n
+        return acc, log_sig
+
+    @staticmethod
+    def backward(ctx, dacc, dlog_sig):
+        q, k, v, t, mu, v_inf, log_eta_sq, kappa, acc, ckpt = ctx.saved_tensors
+        dacc = torch.zeros_like(acc) if dacc is None else dacc
+        dlog_sig = torch.zeros_like(acc[..., 0]) if dlog_sig is None else dlog_sig
+        q_sq, k_sq = q.float().pow(2).sum(-1), k.float().pow(2).sum(-1)
+        need_mu = ctx.needs_input_grad[4]
+        dq, dk, dv, dmu, dv_inf, dlog_eta, dkappa = dka_fused_backward(
+            q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc, ckpt, dacc, dlog_sig, ctx.block_n,
+            need_mu=need_mu)
+        return (dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype), None, dmu.to(mu.dtype) if need_mu else None,
+                dv_inf.to(v_inf.dtype), dlog_eta.to(log_eta_sq.dtype), dkappa.to(kappa.dtype))
+
+
+@torch.compiler.disable      # the Triton launches and the tuner stay outside an enclosing torch.compile
+def _fused_dka_call(q, k, v, t, mu, v_inf, log_eta_sq, kappa):
+    return FusedDKALean.apply(q, k, v, t, mu, v_inf, log_eta_sq, kappa)
+
+
+def triton_dka_update(p, t, Q, K, V, V_rot, cos, sin, config, tau):
+    """
+    The lean DKA layer's dV and exact information J through the fused kernel (dka_attention's interface): Q, K, V,
+    V_rot [B, N, H, D, 2] (rotated queries, keys and values; V the current estimate), cos, sin [B|1, N, H, D], t [B|1, N]
+    increasing, tau [H] or None. kappa = tau / (nu eta^2); from the kernel's mean acc and log variance,
+    J = 1 / Sigma - 1 / v_inf and dV = (Phi+ acc / Sigma - J V) / (gamma^-2 + J). q, k, v enter the kernel in the
+    autocast dtype (bf16 under autocast); everything else is float32. Returns (dV [B, N, H, D, 2], J [B, N, H]).
+    """
+    from .flex import null_logit
+    from .kernels import rotate
+    B, N, H, D, _ = Q.shape
+    if 2 * D < 16 or (2 * D) & (2 * D - 1):
+        raise ValueError(f"kernel='triton' needs 2 head_dim >= 16 and a power of two, got head_dim={D}")
+    low = torch.is_autocast_enabled(Q.device.type)
+    dtype = torch.get_autocast_dtype(Q.device.type) if low else Q.dtype
+    f32 = torch.promote_types(dtype, torch.float32)
+    flat = lambda X: X.flatten(-2).transpose(1, 2).to(dtype).contiguous()          # [B, H, N, 2D]
+    q, k, v = flat(Q), flat(K), flat(V_rot)
+    mu, eta_sq, nu = p["mu"].to(f32), p["eta_sq"].to(f32), p["nu"].to(f32)
+    v_inf = p["sigma_sq"].to(f32) / (2 * mu)
+    kappa = (tau.to(f32) if tau is not None else torch.ones_like(nu)) / (nu * eta_sq)
+    acc, log_sig = _fused_dka_call(q, k, v, t.to(torch.float32), mu, v_inf, torch.log(eta_sq), kappa)
+    acc = acc.transpose(1, 2).reshape(B, N, H, D, 2)
+    log_sig = log_sig.transpose(1, 2)                                                  # [B, N, H]
+    inv_sig = torch.exp(-log_sig)
+    J = inv_sig - 1 / v_inf
+    M = rotate(acc, cos.to(f32), sin.to(f32)) if config.rotate_values else acc
+    dV = (M * inv_sig[..., None, None] - J[..., None, None] * V.to(f32)) / \
+        (torch.exp(null_logit(p).to(f32)) + J)[..., None, None]
+    return dV, J

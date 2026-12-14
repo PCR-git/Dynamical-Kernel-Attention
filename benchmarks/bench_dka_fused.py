@@ -70,9 +70,8 @@ def main():
                 F.scaled_dot_product_attention(qg, kg_, vg, is_causal=True).backward(do)
 
             def dka_step():
-                acc, ls, ck = dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, torch.log(eta_sq), kappa,
-                                                checkpoints=True)
-                bn = [c for key, c in _TUNED.items() if key[0] == N and key[-2] is True][-1][1]   # (checkpoints)
+                acc, ls, ck, bn = dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, torch.log(eta_sq), kappa,
+                                                    checkpoints=True)
                 dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, torch.log(eta_sq), kappa, acc, ck,
                                    do.float(), torch.zeros_like(ls), bn, need_mu=False)   # (mu fixed, as in DKA-C's)
 

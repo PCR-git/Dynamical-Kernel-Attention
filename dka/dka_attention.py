@@ -65,16 +65,24 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         cos, sin, Q, K, V, V_rot = self._frame(p, Z_q, Z_k, Z_v, t)
         mu_bar, v1 = step_noise(mu, v_inf, t)                                  # per key step [B|1, N, H]
 
-        # --- Rows in blocks when query_chunk is set (evaluation): rows are independent, and the rows i0..i1-1
-        # need only the keys before i1 ---
-        chunk = self.query_chunk if self.query_chunk and not return_metadata and N > self.query_chunk else N
-        rows = []
-        for i0 in range(0, N, chunk):        # keep the per-pair weights only for the metadata (one block then)
-            r = self._filter_rows(p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, min(i0 + chunk, N))
-            rows.append(r if return_metadata else (r[0], None, r[2]))
-        dV = torch.cat([r[0] for r in rows], dim=1)
-        S = torch.cat([r[2] for r in rows], dim=1)
-        A_hat = rows[0][1]                                                      # all rows (one block) for metadata
+        if c.kernel == "triton":            # the fused kernel (lean, proximal): no per-pair weights
+            if return_metadata:
+                raise ValueError("return_metadata needs kernel='explicit'")
+            from .fused_dka import triton_dka_update                         # imports Triton only when used
+            tau = None if self.log_tau is None else torch.exp(self.log_tau)
+            dV, S = triton_dka_update(p, t, Q, K, V, V_rot, cos, sin, c, tau)
+            dV, A_hat = dV.to(V.dtype), None
+        else:
+            # --- Rows in blocks when query_chunk is set (evaluation): rows are independent, and the rows i0..i1-1
+            # need only the keys before i1 ---
+            chunk = self.query_chunk if self.query_chunk and not return_metadata and N > self.query_chunk else N
+            rows = []
+            for i0 in range(0, N, chunk):    # keep the per-pair weights only for the metadata (one block then)
+                r = self._filter_rows(p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, min(i0 + chunk, N))
+                rows.append(r if return_metadata else (r[0], None, r[2]))
+            dV = torch.cat([r[0] for r in rows], dim=1)
+            S = torch.cat([r[2] for r in rows], dim=1)
+            A_hat = rows[0][1]                                                  # all rows (one block) for metadata
         null = torch.exp(log_prior_precision).expand(B, N, -1)                 # gamma^-2 [B, N, H]
         denom = null + S if c.anchor == "proximal" else None
 
