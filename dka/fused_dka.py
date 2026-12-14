@@ -143,7 +143,7 @@ def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, LOGSIG, 
 
     q = tl.load(Q + b * sqb + h * sqh + offs_m[:, None] * sqn + offs_d[None, :], mask=row_ok[:, None], other=0.0)
     q_sq = tl.load(QSQ + bh * N + offs_m, mask=row_ok, other=0.0)
-    t_q = tl.load(T + b * stb + offs_m, mask=row_ok, other=0.0)
+    t_q = tl.load(T + b * stb + tl.minimum(offs_m, N - 1))     # (padding rows: the last position, so E <= 1)
     mu = tl.load(MU + h)
     v_inf = tl.load(VINF + h)
     log_eta = tl.load(LOGETA + h)
@@ -241,3 +241,291 @@ def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, conf
     if checkpoints:
         return acc, log_sig, args[12]
     return acc, log_sig
+
+
+
+# =====================================================================================================================
+# Backward pass (the blocked reference's, dka/fused_dka_reference.py). One program per block of BLOCK_M rows of one
+# (batch, head) visits the key tiles from the diagonal down to the first, recomputing each tile from the variance that
+# entered it (the forward's checkpoints), and carries per row: r, the sum of log2(1 - K) - mu2 dt over the later tiles
+# (so alpha E = K 2^{r + D_e - D_c}); suf, the sum over the later tiles of G = (dacc . v) alpha E; and lam_in, the
+# gradient of the variance at the tile's last key from the later keys. In a tile:
+#   d ell_c   = sum_{j < c} G = (Gtot - suf - sum_tile G) + (in-tile exclusive prefix of G),  Gtot = dacc . acc
+#   direct_c  = dL/dSigma_c held fixed elsewhere = G / Sigma - d ell K / (Sigma (1 - K))  (+ dlogSig / Sigma at i)
+#   m_c       = f'_c lam_c, f' = mu_bar (1 - K)^2, by the reverse affine scan m_c = f'_c m_{c+1} + f'_c direct_c from
+#               m = lam_in after the tile's last key (0 after a row's own key), so lam_c = m_c / f'_c (f' >= mu_bar
+#               (eta^2 / (v_inf + eta^2))^2 > 0) and the carry to the left is m at the tile's first key
+#   dlog R    = -G + d ell K / (1 - K) + lam K Sigma;   dSigma^- = lam (1 - K)^2
+#   mu, v_inf through mu_bar, v1:  dmu += -2 dt dSigma^- (Sigma^- - v_inf), dv_inf += dSigma^- (1 - mu_bar), with
+#               Sigma^- = Sigma / (1 - K) (no previous column needed); the initial variance v_inf takes the final carry
+# then through log R = log eta^2 + kappa R^2 and R^2 = |k|^2 + E^2 |q|^2 - 2 E s as in DKA-C's backward. dq is kept
+# in registers; dk, dv, d|k|^2 and the per-(batch, head) scalars are added atomically (float32).
+# =====================================================================================================================
+
+@triton.jit
+def _affine_combine(a1, b1, a2, b2):
+    """Composite of affine maps x -> a x + b along a reverse scan: (a1, b1) the maps of the later keys composed so far,
+    (a2, b2) the earlier key's; the earlier map applies last (m_c = a_c m_{c+1} + b_c)."""
+    return a2 * a1, a2 * b1 + b2
+
+
+@triton.jit
+def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap,
+              q, q_sq, t_q, g_acc, gtot, dls, offs_m, start_n, ck_row, K, V, KSQ, T, DK, DVV, DKSQ,
+              k_base, v_base, kn_base, t_base, dk_base, dv_base, skn, svn, sdkn, sdvn, N,
+              mu, v_inf, log_eta, kappa,
+              D2: tl.constexpr, DV: tl.constexpr, BLOCK_N: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
+              NEED_MU: tl.constexpr, ABLATE: tl.constexpr = 0):
+    offs_n = start_n + tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, D2)
+    offs_v = tl.arange(0, DV)
+    row_ok = offs_m < N
+    col_ok = offs_n < N
+    k = tl.load(K + k_base + offs_n[:, None] * skn + offs_d[None, :], mask=col_ok[:, None], other=0.0)
+    v = tl.load(V + v_base + offs_n[:, None] * svn + offs_v[None, :], mask=col_ok[:, None], other=0.0)
+    k_sq = tl.load(KSQ + kn_base + offs_n, mask=col_ok, other=0.0)
+    t_k = tl.load(T + t_base + offs_n, mask=col_ok, other=0.0)
+    t_km1 = tl.load(T + t_base + tl.maximum(offs_n - 1, 0), mask=col_ok, other=0.0)
+    # the variance entering the tile, for the rows that have reached it (the forward writes no checkpoint for a
+    # tile after a row's own when its row blocks are narrower than these)
+    sig_in = tl.load(ck_row + start_n // BLOCK_N, mask=row_ok & (offs_m >= start_n), other=1.0)
+
+    # --- recompute the tile (as the forward) ---
+    mu2 = mu * LOG2E
+    dt = t_k - t_km1
+    decay = tl.exp2(-mu2 * dt)
+    mb = decay * decay
+    v1 = -v_inf * libdevice.expm1(-2.0 * mu * dt)
+    if IEEE:
+        s = tl.dot(q, tl.trans(k), input_precision="ieee")
+    else:
+        s = tl.dot(q, tl.trans(k))
+    if MASK or NEED_MU:
+        lag = tl.maximum(t_q[:, None] - t_k[None, :], 0.0)
+    if MASK:
+        e = tl.exp2(-mu2 * lag)
+    else:                                        # below the diagonal: the outer product of the forward
+        t_ref = tl.max(t_k, 0)
+        e = tl.exp2(-mu2 * (t_q - t_ref))[:, None] * tl.exp2(-mu2 * (t_ref - t_k))[None, :]
+    r2_raw = k_sq[None, :] + e * e * q_sq[:, None] - 2.0 * e * s
+    r2 = tl.maximum(r2_raw, 0.0)
+    log2_r_raw = log_eta * LOG2E + (kappa * LOG2E) * r2
+    valid = col_ok[None, :] & (offs_n[None, :] <= offs_m[:, None]) & row_ok[:, None]
+    log2_r = tl.where(valid, tl.minimum(log2_r_raw, LOG_R_MAX * LOG2E), LOG_R_MAX * LOG2E)
+    inv_r = tl.exp2(-log2_r)
+    rho = libdevice.fast_dividef(inv_r, v1[None, :] * inv_r + 1.0)
+    one_m = 1.0 - v1[None, :] * rho
+    a = mb[None, :] * one_m
+    b = v1[None, :] * one_m
+    c = mb[None, :] * rho
+    if ABLATE & 1 == 0:           # (ABLATE, benchmarking only: bit 1 skips this scan, 2 the adjoint's, 4 the atomics)
+        a, b, c = tl.associative_scan((a, b, c), 1, _moebius_combine)
+    sigma = libdevice.fast_dividef(a * sig_in[:, None] + b, c * sig_in[:, None] + 1.0)
+    kg = sigma * inv_r
+    omk = 1.0 - kg
+    ell = tl.where(valid, tl.log2(omk) - mu2 * dt[None, :], 0.0)
+    d = tl.cumsum(ell, 1)
+    d_e = tl.sum(ell, 1)
+    ae = tl.where(valid, kg * tl.exp2(r[:, None] + d_e[:, None] - d), 0.0)       # alpha E of the pair
+
+    # --- the values, and the gradient of each pair's log weight ---
+    vf = v.to(tl.float32)
+    if IEEE:
+        gv = tl.dot(g_acc, tl.trans(vf), input_precision="ieee")
+        dv_t = tl.dot(tl.trans(ae), g_acc, input_precision="ieee")
+    else:
+        gv = tl.dot(g_acc, tl.trans(vf))
+        dv_t = tl.dot(tl.trans(ae), g_acc)
+    if ABLATE & 4 == 0:
+        tl.atomic_add(DVV + dv_base + offs_n[:, None] * sdvn + offs_v[None, :], dv_t, mask=col_ok[:, None])
+    G = gv * ae
+    tot = tl.sum(G, 1)
+    g_ell = tl.where(valid, (gtot - suf - tot)[:, None] + (tl.cumsum(G, 1) - G), 0.0)
+    if NEED_MU:
+        g_mu -= tl.sum(g_ell * dt[None, :], 1)
+
+    # --- the adjoint of the variance recursion ---
+    own = (offs_n[None, :] == offs_m[:, None]) & valid
+    inv_sigma = libdevice.fast_dividef(1.0, sigma)
+    k_omk = libdevice.fast_dividef(kg, omk)                                      # K / (1 - K)
+    direct = (G - g_ell * k_omk + tl.where(own, dls[:, None], 0.0)) * inv_sigma
+    fp = mb[None, :] * omk * omk
+    sa = tl.where(valid, fp, 0.0)
+    sb = tl.where(valid, fp * direct, 0.0)
+    if ABLATE & 2 == 0:
+        sa, sb = tl.associative_scan((sa, sb), 1, _affine_combine, reverse=True)
+    m = sa * lam_in[:, None] + sb                                               # f'_c lam_c
+    lam = tl.where(valid, libdevice.fast_dividef(m, fp), 0.0)
+    lam_out = tl.sum(tl.where(offs_n[None, :] == start_n, m, 0.0), 1)            # the carry to the left
+    dsm = lam * omk * omk                                                       # dL/dSigma^-
+    if NEED_MU:
+        g_mu += tl.sum(-2.0 * dt[None, :] * dsm * (libdevice.fast_dividef(sigma, omk) - v_inf), 1)
+    g_vinf += tl.sum(dsm * (1.0 - mb[None, :]), 1)
+
+    # --- through log R = log eta^2 + kappa R^2 (unclamped), R^2 = |k|^2 + E^2 |q|^2 - 2 E s (positive) ---
+    dlogr = tl.where(valid & (log2_r_raw < LOG_R_MAX * LOG2E), -G + g_ell * k_omk + lam * kg * sigma, 0.0)
+    g_eta += tl.sum(dlogr, 1)
+    g_kap += tl.sum(dlogr * r2, 1)
+    dr2 = tl.where(r2_raw > 0.0, kappa * dlogr, 0.0)
+    if ABLATE & 4 == 0:
+        tl.atomic_add(DKSQ + kn_base + offs_n, tl.sum(dr2, 0), mask=col_ok)
+    dq_sq += tl.sum(dr2 * e * e, 1)
+    ds = -2.0 * e * dr2
+    if NEED_MU:
+        g_mu -= tl.sum(dr2 * (2.0 * e * q_sq[:, None] - 2.0 * s) * e * lag, 1)
+    kf = k.to(tl.float32)
+    qf = q.to(tl.float32)
+    if IEEE:
+        dq += tl.dot(ds, kf, input_precision="ieee")
+        dk_t = tl.dot(tl.trans(ds), qf, input_precision="ieee")
+    else:
+        dq += tl.dot(ds, kf)
+        dk_t = tl.dot(tl.trans(ds), qf)
+    if ABLATE & 4 == 0:
+        tl.atomic_add(DK + dk_base + offs_n[:, None] * sdkn + offs_d[None, :], dk_t, mask=col_ok[:, None])
+
+    active = offs_m >= start_n
+    r = r + d_e
+    suf = suf + tot
+    lam_in = tl.where(active, lam_out, lam_in)
+    return dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap
+
+
+@triton.jit
+def _dka_bwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, DACC, DLOGSIG, CK,
+                    DQ, DK, DVV, DQSQ, DKSQ, GPAR,
+                    sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sab, sah, san, stb,
+                    sdkb, sdkh, sdkn, sdvb, sdvh, sdvn, H, N, NT,
+                    D2: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                    IEEE: tl.constexpr, NEED_MU: tl.constexpr, ABLATE: tl.constexpr = 0):
+    pid_m = tl.program_id(0)
+    bh = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, D2)
+    offs_v = tl.arange(0, DV)
+    row_ok = offs_m < N
+
+    q = tl.load(Q + b * sqb + h * sqh + offs_m[:, None] * sqn + offs_d[None, :], mask=row_ok[:, None], other=0.0)
+    q_sq = tl.load(QSQ + bh * N + offs_m, mask=row_ok, other=0.0)
+    t_q = tl.load(T + b * stb + tl.minimum(offs_m, N - 1))     # (padding rows: the last position, so E <= 1)
+    a_ptr = b * sab + h * sah + offs_m[:, None] * san + offs_v[None, :]
+    g_acc = tl.load(DACC + a_ptr, mask=row_ok[:, None], other=0.0)
+    gtot = tl.sum(g_acc * tl.load(ACC + a_ptr, mask=row_ok[:, None], other=0.0), 1)
+    dls = tl.load(DLOGSIG + bh * N + offs_m, mask=row_ok, other=0.0)
+    mu = tl.load(MU + h)
+    v_inf = tl.load(VINF + h)
+    log_eta = tl.load(LOGETA + h)
+    kappa = tl.load(KAPPA + h)
+    k_base, v_base, kn_base, t_base = b * skb + h * skh, b * svb + h * svh, bh * N, b * stb
+    dk_base, dv_base = b * sdkb + h * sdkh, b * sdvb + h * sdvh
+    ck_row = CK + (bh * N + tl.minimum(offs_m, N - 1)) * NT
+
+    dq = tl.zeros([BLOCK_M, D2], dtype=tl.float32)
+    dq_sq = tl.zeros([BLOCK_M], dtype=tl.float32)
+    r = tl.zeros([BLOCK_M], dtype=tl.float32)
+    suf = tl.zeros([BLOCK_M], dtype=tl.float32)
+    lam_in = tl.zeros([BLOCK_M], dtype=tl.float32)
+    g_mu = tl.zeros([BLOCK_M], dtype=tl.float32)          # per-row sums of the per-head gradients
+    g_vinf = tl.zeros([BLOCK_M], dtype=tl.float32)
+    g_eta = tl.zeros([BLOCK_M], dtype=tl.float32)
+    g_kap = tl.zeros([BLOCK_M], dtype=tl.float32)
+    diag = pid_m * BLOCK_M
+    n_diag = tl.cdiv(tl.minimum(diag + BLOCK_M, N) - diag, BLOCK_N)
+    for idx in range(0, n_diag):                 # the diagonal tiles, last first
+        start_n = diag + (n_diag - 1 - idx) * BLOCK_N
+        dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap = _bwd_tile(
+            dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, q, q_sq, t_q, g_acc, gtot, dls, offs_m, start_n,
+            ck_row, K, V, KSQ, T, DK, DVV, DKSQ, k_base, v_base, kn_base, t_base, dk_base, dv_base, skn, svn, sdkn,
+            sdvn, N, mu, v_inf, log_eta, kappa, D2, DV, BLOCK_N, True, IEEE, NEED_MU, ABLATE)
+    n_below = diag // BLOCK_N
+    for idx in range(0, n_below):                # the tiles below the diagonal, last first
+        start_n = (n_below - 1 - idx) * BLOCK_N
+        dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap = _bwd_tile(
+            dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, q, q_sq, t_q, g_acc, gtot, dls, offs_m, start_n,
+            ck_row, K, V, KSQ, T, DK, DVV, DKSQ, k_base, v_base, kn_base, t_base, dk_base, dv_base, skn, svn, sdkn,
+            sdvn, N, mu, v_inf, log_eta, kappa, D2, DV, BLOCK_N, False, IEEE, NEED_MU, ABLATE)
+    g_vinf += tl.where(row_ok, lam_in, 0.0)                                    # the variance entering the first tile
+
+    tl.store(DQ + (bh * N + offs_m[:, None]) * D2 + offs_d[None, :], dq, mask=row_ok[:, None])
+    tl.store(DQSQ + bh * N + offs_m, dq_sq, mask=row_ok)
+    tl.atomic_add(GPAR + bh * 4 + 0, tl.sum(g_mu, 0))
+    tl.atomic_add(GPAR + bh * 4 + 1, tl.sum(g_vinf, 0))
+    tl.atomic_add(GPAR + bh * 4 + 2, tl.sum(g_eta, 0))
+    tl.atomic_add(GPAR + bh * 4 + 3, tl.sum(g_kap, 0))
+
+
+# (BLOCK_M, num_warps, num_stages); BLOCK_N is the forward's (the checkpoints' layout)
+_BWD_CONFIGS = [(64, 4, 2), (32, 4, 2), (64, 8, 2), (32, 2, 2), (128, 8, 2), (64, 4, 1), (32, 4, 1)]
+_BWD_TUNED = {}
+
+
+def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc, ckpt, dacc, dlog_sig, block_n,
+                       config=None, need_mu=True, ablate=0):
+    """
+    Gradients of dka_fused_forward(..., checkpoints=True) for upstream (dacc, dlog_sig), with the forward's tile width
+    block_n (the checkpoints' layout). Returns dq, dk, dv [B, H, N, .] float32 (including the paths through |q|^2 and
+    |k|^2, computed from q and k), and dmu, dv_inf, dlog_eta_sq, dkappa [H] (summed over the batch).
+    config: (BLOCK_M, num_warps, num_stages), BLOCK_M a multiple of block_n; else tuned per shape on first use.
+    need_mu=False skips the decay's gradient (returned as zeros), as when mu is a fixed buffer.
+    """
+    B, H, N, D2 = q.shape
+    DV = v.shape[-1]
+    q, k, v = (x if x.stride(-1) == 1 else x.contiguous() for x in (q, k, v))
+    t = t.to(torch.float32).expand(B, N).contiguous()
+    q_sq, k_sq = (x.to(torch.float32).contiguous() for x in (q_sq, k_sq))
+    consts = [x.to(torch.float32).contiguous() for x in (mu, v_inf, log_eta_sq, kappa)]
+    acc, dacc = acc.contiguous(), dacc.to(torch.float32).contiguous()
+    dlog_sig = dlog_sig.to(torch.float32).contiguous()
+    nt = ckpt.shape[-1]
+    if nt != triton.cdiv(N, block_n):
+        raise ValueError(f"checkpoints for {nt} tiles do not match block_n={block_n}")
+
+    def run(cfg):
+        bm, nw, ns = cfg
+        dq = torch.empty(B, H, N, D2, device=q.device, dtype=torch.float32)
+        dk = torch.zeros(B, H, N, D2, device=q.device, dtype=torch.float32)
+        dv = torch.zeros(B, H, N, DV, device=q.device, dtype=torch.float32)
+        dq_sq = torch.empty(B, H, N, device=q.device, dtype=torch.float32)
+        dk_sq = torch.zeros(B, H, N, device=q.device, dtype=torch.float32)
+        gpar = torch.zeros(B * H, 4, device=q.device, dtype=torch.float32)
+        _dka_bwd_kernel[(triton.cdiv(N, bm), B * H)](
+            q, k, v, t, q_sq, k_sq, *consts, acc, dacc, dlog_sig, ckpt, dq, dk, dv, dq_sq, dk_sq, gpar,
+            q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
+            v.stride(0), v.stride(1), v.stride(2), acc.stride(0), acc.stride(1), acc.stride(2), t.stride(0),
+            dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2), H, N, nt,
+            D2=D2, DV=DV, BLOCK_M=bm, BLOCK_N=block_n, IEEE=q.dtype == torch.float32, NEED_MU=need_mu,
+            ABLATE=ablate, num_warps=nw, num_stages=ns)
+        return dq, dk, dv, dq_sq, dk_sq, gpar
+
+    if config is None:
+        key = (N, D2, DV, q.dtype, B * H, block_n, torch.cuda.get_device_name(q.device), need_mu, ablate)
+        config = _BWD_TUNED.get(key)
+        if config is None:
+            best, best_ms = None, float("inf")
+            for cfg in _BWD_CONFIGS:
+                if cfg[0] % block_n:
+                    continue
+                try:
+                    for _ in range(2):
+                        run(cfg)
+                    torch.cuda.synchronize()
+                    ts = []
+                    for _ in range(5):
+                        st, en = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                        st.record(); run(cfg); en.record(); torch.cuda.synchronize()
+                        ts.append(st.elapsed_time(en))
+                    ms = sorted(ts)[2]
+                except OutOfResources:
+                    continue
+                if ms < best_ms:
+                    best, best_ms = cfg, ms
+            if best is None:
+                raise RuntimeError(f"no backward configuration fits for {key}")
+            config = _BWD_TUNED[key] = best
+    dq, dk, dv, dq_sq, dk_sq, gpar = run(config)
+    dq = dq + 2 * q.float() * dq_sq[..., None]
+    dk = dk + 2 * k.float() * dk_sq[..., None]
+    g = gpar.view(B, H, 4).sum(0)
+    return dq, dk, dv, g[:, 0], g[:, 1], g[:, 2], g[:, 3]

@@ -245,6 +245,53 @@ def test_triton_forward_bf16():
     print(f"  bf16 relative error of acc {rel:.2e}, log_sig max error {(ls16 - ls32).abs().max().item():.2e}")
     assert rel < 3e-2
 
+
+def test_triton_backward():
+    """The Triton backward (float32, IEEE products) equals the blocked reference's gradients (float64) for q, k, v and
+    the four per-head constants, with both upstream gradients, for every backward row block over each forward tile
+    width, N that is and is not a multiple of the tiles, regular and irregular positions, and rejected keys. The mu
+    gradient is checked to within 5e-5 of the v_inf gradient's scale as well: through log Sigma it is a difference of
+    terms of that scale (Sigma^- - v_inf), near zero when most keys are rejected (the variance stays at v_inf), so
+    float32 resolves it only to ~1e-5 of that scale (mu is fixed in every preset)."""
+    if not torch.cuda.is_available():
+        print("  (no GPU, skipped)")
+        return
+    from dka.fused_dka import dka_fused_forward, dka_fused_backward, _BWD_CONFIGS
+    for N, irregular, reject in ((64, True, False), (100, False, False), (257, True, False), (130, True, True)):
+        prob = _gpu_problem(2, 5, N, 16, 16, seed=N + 1, irregular=irregular, reject=reject)   # (tl.dot: K >= 16)
+        q, k, v, t, mu, v_inf, log_eta, kappa = (x.cuda() for x in prob)
+        g = torch.Generator(device="cuda").manual_seed(N)
+        dacc = torch.randn(2, 5, N, 16, device="cuda", dtype=F64, generator=g)
+        dls = torch.randn(2, 5, N, device="cuda", dtype=F64, generator=g)
+        # the reference: autograd through BlockedDKA (its hand-written backward), on [B H, ...] inputs
+        B, H_ = 2, 5
+        leaves = [x.clone().requires_grad_() for x in (q, k, v, mu, v_inf, log_eta, kappa)]
+        lq, lk, lv, lmu, lvi, le, lka = leaves
+        per = lambda x: x[None].expand(B, H_).reshape(B * H_)
+        acc_r, ls_r = BlockedDKA.apply(lq.reshape(B * H_, N, -1), lk.reshape(B * H_, N, -1), lv.reshape(B * H_, N, -1),
+                                       t[:, None].expand(B, H_, N).reshape(B * H_, N), per(lmu), per(lvi), per(le),
+                                       per(lka), 16, 16)
+        loss = (acc_r * dacc.reshape(B * H_, N, -1)).sum() + (ls_r * dls.reshape(B * H_, N)).sum()
+        ref = torch.autograd.grad(loss, leaves)
+        names = ("q", "k", "v", "mu", "v_inf", "log_eta_sq", "kappa")
+        for bn in (16, 32):
+            acc, ls, ck = dka_fused_forward(q.float(), k.float(), v.float(), t, q.float().pow(2).sum(-1),
+                                            k.float().pow(2).sum(-1), mu, v_inf, log_eta, kappa,
+                                            config=(max(bn, 32), bn, 4, 2), checkpoints=True)
+            for cfg in _BWD_CONFIGS:
+                if cfg[0] % bn:
+                    continue
+                got = dka_fused_backward(q.float(), k.float(), v.float(), t, q.float().pow(2).sum(-1),
+                                         k.float().pow(2).sum(-1), mu, v_inf, log_eta, kappa, acc, ck, dacc.float(),
+                                         dls.float(), bn, config=cfg)
+                tag = f"N={N} irregular={irregular} reject={reject} bn={bn} cfg={cfg}"
+                for name, a_, b_ in zip(names, got, ref):
+                    scale = b_.abs().max().clamp_min(1e-3)
+                    if name == "mu":
+                        scale = torch.maximum(scale, 0.1 * ref[4].abs().max())
+                    err = ((a_.double() - b_).abs().max() / scale).item()
+                    assert err < 5e-4, (tag, name, err)
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):
