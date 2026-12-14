@@ -243,6 +243,7 @@ python tests/test_exact_theory.py     # DKA (exact pooling): the filter against 
 python tests/test_exact_kernels.py    # DKA's row recursions and weights against dka/dka_reference.py
 python tests/test_exact_layer.py      # the DKA layer against the reference, its variants and guards
 python tests/test_exact_integration.py  # DKA and stick-breaking (B11) in the models, eviction; compile, bf16 (GPU)
+python tests/test_exact_fused.py      # the fused DKA kernel's blocked reference: forward, hand-written backward
 python tests/check_regression.py      # RFA and baseline models against stored reference outputs
 python tests/test_smoke.py            # RFA and baseline behaviors
 ```
@@ -257,6 +258,7 @@ dka/
 ├── dka_attention.py      # MultiheadIsotropicDKA (exact pooling)
 ├── dka_kernels.py        # DKA's row recursions, Kalman weights and update
 ├── dka_reference.py      # literal implementation of DKA (ground truth for its tests)
+├── fused_dka_reference.py  # the fused DKA kernel's specification and blocked reference (lean)
 ├── dkac_attention.py     # MultiheadIsotropicDKAC (composite pooling)
 ├── attention.py          # MultiheadIsotropicRFA
 ├── config.py             # DKAConfig, DKACConfig, RFAConfig

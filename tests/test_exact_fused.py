@@ -1,0 +1,259 @@
+"""
+Checks of the fused DKA kernel's specification, the blocked reference dka/fused_dka_reference.py (stage 0): its
+forward against the DKA layer (dka/dka_attention.py, lean variant), its hand-written backward against automatic
+differentiation of the same blocked forward, and the layer's gradients through it. Runs on the CPU.
+
+    python tests/test_exact_fused.py
+"""
+
+import os
+import sys
+
+import torch
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+
+from dka import DKAConfig, MultiheadIsotropicDKA
+from dka.fused_dka_reference import BlockedDKA, blocked_dka_forward, blocked_dka_update
+
+F64 = torch.float64
+D_MODEL, H, D = 12, 3, 4
+
+
+def close(a, b, tol):
+    err = (a - b).abs().max().item()
+    scale = b.abs().max().item()
+    assert err <= tol * max(scale, 1.0), f"max abs error {err:.3e} > {tol:.1e} (scale {scale:.2e})"
+
+
+def lean_layer(seed=0, mu=(0.08, 0.3, 0.7), **kw):
+    """A float64 lean DKA layer with randomized per-head parameters."""
+    torch.manual_seed(seed)
+    cfg = dict(d_model=D_MODEL, n_heads=H, head_dim=D, temperature=True, flat_precision=True, robust_weight=False)
+    layer = MultiheadIsotropicDKA(DKAConfig(**cfg, **kw)).double()
+    g = torch.Generator().manual_seed(seed + 100)
+    rnd = lambda lo, hi: lo + (hi - lo) * torch.rand(H, generator=g, dtype=F64)
+    with torch.no_grad():
+        layer.mu.copy_(torch.tensor(mu, dtype=F64))
+        layer.omega.copy_(torch.rand(H, D // 2, generator=g, dtype=F64) * 1.5)
+        layer.sigma_raw.copy_(rnd(-1.5, 1.0))
+        layer.eta_raw.copy_(rnd(-1.0, 1.0))
+        layer.nu_raw.copy_(rnd(-1.0, 1.5))
+        layer.log_c.copy_(rnd(-2.0, 1.0))
+        layer.log_tau.copy_(rnd(-0.5, 0.8))
+    return layer
+
+
+def inputs(B=2, N=13, seed=1, irregular=True, dtype=F64):
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(B, N, D_MODEL, generator=g, dtype=F64).to(dtype)
+    t = torch.cumsum(0.4 + torch.rand(B, N, generator=g, dtype=F64), 1).to(dtype) if irregular else None
+    return x, t
+
+
+def blocked_dV(layer, x, t, bm, bn):
+    """The layer's dV through the blocked reference (the layer's own projections and parameters)."""
+    p = layer.sde_params()
+    N = x.shape[1]
+    tt = torch.arange(N, dtype=x.dtype)[None] if t is None else t
+    cos, sin, Q, K, V, V_rot = layer._frame(p, x, x, x, tt)
+    return blocked_dka_update(p, tt, Q, K, V, V_rot, cos, sin, layer.config, torch.exp(layer.log_tau), bm, bn)
+
+
+def kernel_problem(BH=3, N=11, P=6, Dv=5, seed=2, irregular=True, reject=False):
+    """Random kernel inputs: q, k [BH, N, P], v [BH, N, Dv], t, and per-head constants."""
+    g = torch.Generator().manual_seed(seed)
+    rnd = lambda *s: torch.randn(*s, generator=g, dtype=F64)
+    q, k, v = rnd(BH, N, P), rnd(BH, N, P), rnd(BH, N, Dv)
+    t = (torch.cumsum(0.4 + torch.rand(BH, N, generator=g, dtype=F64), 1) if irregular
+         else torch.arange(N, dtype=F64)[None].expand(BH, N).clone())
+    mu = torch.tensor([0.05, 0.3, 1.2], dtype=F64)[:BH]
+    v_inf = torch.tensor([0.7, 2.0, 0.4], dtype=F64)[:BH]
+    log_eta = torch.tensor([0.0, -0.7, 0.4], dtype=F64)[:BH]
+    kappa = torch.tensor([0.1, 0.4, 0.03], dtype=F64)[:BH] * (30.0 if reject else 1.0)
+    return q, k, v, t, mu, v_inf, log_eta, kappa
+
+
+# ---------------------------------------------------------------------------------------------------
+
+def test_forward_matches_layer():
+    """dV and the step through the blocked reference equal the lean DKA layer's (exact recursion), for block sizes
+    that do and do not divide N, rows wider and narrower than the key tiles, and regular and irregular positions."""
+    layer = lean_layer()
+    for irregular in (True, False):
+        x, t = inputs(irregular=irregular)
+        _, meta = layer(x, t_measure=t, return_metadata=True)
+        for bm, bn in ((4, 4), (5, 3), (3, 5), (16, 16), (13, 2)):
+            dV, step, J = blocked_dV(layer, x, t, bm, bn)
+            close(dV, meta["dV"], 1e-10)
+            close(step, meta["step"], 1e-10)
+            close(J, torch.exp(meta["log_evidence"]), 1e-9)
+
+
+def test_forward_rejected_keys():
+    """Keys whose reliability is ~0 (large kappa): the outputs equal a direct per-row filter (the layer's), and
+    nothing overflows."""
+    layer = lean_layer(seed=3)
+    with torch.no_grad():
+        layer.log_tau.fill_(4.0)                    # tau = e^4: most keys are rejected
+    x, t = inputs(seed=4)
+    _, meta = layer(x, t_measure=t, return_metadata=True)
+    dV, step, _ = blocked_dV(layer, x, t, 4, 3)
+    assert torch.isfinite(dV).all()
+    close(dV, meta["dV"], 1e-10)
+    close(step, meta["step"], 1e-10)
+
+
+def test_backward_matches_autograd():
+    """The hand-written backward equals automatic differentiation of the blocked forward, for every input and
+    per-head constant, with both upstream gradients, several block shapes, and mostly rejected keys."""
+    for reject in (False, True):
+        for irregular in (True, False):
+            args = kernel_problem(irregular=irregular, reject=reject)
+            g = torch.Generator().manual_seed(9)
+            for bm, bn in ((4, 4), (5, 3), (3, 5)):
+                leaves = [a.clone().requires_grad_(i not in (3,)) for i, a in enumerate(args)]
+                acc, log_sig = blocked_dka_forward(*leaves, bm, bn)
+                w_acc = torch.randn(acc.shape, generator=g, dtype=F64)
+                w_sig = torch.randn(log_sig.shape, generator=g, dtype=F64)
+                loss = (acc * w_acc).sum() + (log_sig * w_sig).sum()
+                ref = torch.autograd.grad(loss, [l for i, l in enumerate(leaves) if i != 3])
+                leaves2 = [a.clone().requires_grad_(i not in (3,)) for i, a in enumerate(args)]
+                acc2, log_sig2 = BlockedDKA.apply(*leaves2, bm, bn)
+                close(acc2, acc, 1e-12)
+                loss2 = (acc2 * w_acc).sum() + (log_sig2 * w_sig).sum()
+                got = torch.autograd.grad(loss2, [l for i, l in enumerate(leaves2) if i != 3])
+                names = ("q", "k", "v", "mu", "v_inf", "log_eta_sq", "kappa")
+                for name, a, b in zip(names, got, ref):
+                    try:
+                        close(a, b, 1e-9)
+                    except AssertionError as e:
+                        raise AssertionError(f"d{name} (reject={reject}, irregular={irregular}, {bm}x{bn}): {e}")
+
+
+def test_gradcheck():
+    """Finite differences of the blocked reference agree with its backward (small problem, float64)."""
+    args = kernel_problem(BH=2, N=6, P=4, Dv=3, seed=5)
+    leaves = [a.clone().requires_grad_(i != 3) for i, a in enumerate(args)]
+    assert torch.autograd.gradcheck(lambda *a: BlockedDKA.apply(*a, 4, 3), leaves, eps=1e-6, atol=1e-6)
+
+
+def test_layer_gradients():
+    """Gradients of a loss on dV through the blocked reference equal those through the layer's exact recursion,
+    for every parameter of the layer (projections and per-head scalars)."""
+    for irregular in (True, False):
+        layer = lean_layer(seed=6)
+        x, t = inputs(seed=7, irregular=irregular)
+        w = torch.randn(2, 13, H, D, 2, generator=torch.Generator().manual_seed(8), dtype=F64)
+        _, meta = layer(x, t_measure=t, return_metadata=True)
+        (meta["dV"] * w).sum().backward()
+        ref = {n: p.grad.clone() for n, p in layer.named_parameters() if p.grad is not None}
+        layer.zero_grad()
+        dV, _, _ = blocked_dV(layer, x, t, 5, 3)
+        (dV * w).sum().backward()
+        for n, p in layer.named_parameters():
+            if n in ref:
+                close(p.grad, ref[n], 1e-9)
+
+
+def test_float32_long():
+    """In float32 at N = 512 with fast and slow heads, the blocked reference is finite and agrees with float64."""
+    args = kernel_problem(BH=3, N=512, P=8, Dv=4, seed=11)
+    acc64, ls64 = blocked_dka_forward(*args, 32, 16)
+    acc32, ls32 = blocked_dka_forward(*(a.float() for a in args), 32, 16)
+    assert torch.isfinite(acc32).all() and torch.isfinite(ls32).all()
+    close(acc32.double(), acc64, 1e-4)
+    close(ls32.double(), ls64, 1e-5)
+
+
+
+# --- The Triton forward kernel (dka/fused_dka.py), against the blocked reference; skipped without a GPU ---
+
+def _gpu_problem(B, H_, N, P, Dv, seed, irregular=True, reject=False):
+    g = torch.Generator().manual_seed(seed)
+    rnd = lambda *s: torch.randn(*s, generator=g, dtype=F64)
+    q, k, v = rnd(B, H_, N, P), rnd(B, H_, N, P), rnd(B, H_, N, Dv)
+    t = (torch.cumsum(0.4 + torch.rand(B, N, generator=g, dtype=F64), 1) if irregular
+         else torch.arange(N, dtype=F64)[None].expand(B, N).clone())
+    mu = torch.tensor([0.002, 0.05, 0.3, 1.2, 3.0], dtype=F64)[:H_]
+    v_inf = torch.tensor([0.7, 2.0, 0.4, 1.0, 0.1], dtype=F64)[:H_]
+    log_eta = torch.tensor([0.0, -0.7, 0.4, 0.2, -1.5], dtype=F64)[:H_]
+    kappa = torch.tensor([0.1, 0.4, 0.03, 0.2, 0.05], dtype=F64)[:H_] * (30.0 if reject else 1.0)
+    return q, k, v, t, mu, v_inf, log_eta, kappa
+
+
+def _reference(q, k, v, t, mu, v_inf, log_eta, kappa, bn):
+    """The blocked reference on [B, H, ...] inputs (float64, on the GPU), with its checkpoints for tiles of bn keys."""
+    B, H_, N, _ = q.shape
+    bh = lambda x: x.reshape(B * H_, *x.shape[2:])
+    per = lambda x: x[None].expand(B, H_).reshape(B * H_)
+    tt = t[:, None].expand(B, H_, N).reshape(B * H_, N)
+    acc, ls, ck = blocked_dka_forward(bh(q), bh(k), bh(v), tt, per(mu), per(v_inf), per(log_eta), per(kappa),
+                                      bn, bn, checkpoints=True)
+    return acc.reshape(B, H_, N, -1), ls.reshape(B, H_, N), ck
+
+
+def test_triton_forward():
+    """The Triton forward (float32 inputs, IEEE products) equals the blocked reference: the mean, the log variance and
+    the checkpoints, for every tile shape, N that is and is not a multiple of the tiles, regular and irregular
+    positions, slow to fast heads, and mostly rejected keys."""
+    if not torch.cuda.is_available():
+        print("  (no GPU, skipped)")
+        return
+    from dka.fused_dka import dka_fused_forward, _CONFIGS
+    for N, irregular, reject in ((64, True, False), (100, False, False), (257, True, False), (130, True, True)):
+        prob = _gpu_problem(2, 5, N, 16, 8, seed=N, irregular=irregular, reject=reject)
+        q, k, v, t, mu, v_inf, log_eta, kappa = (x.cuda() for x in prob)
+        q_sq, k_sq = q.pow(2).sum(-1), k.pow(2).sum(-1)
+        for cfg in _CONFIGS:
+            bm, bn = cfg[:2]
+            acc_r, ls_r, ck_r = _reference(q, k, v, t, mu, v_inf, log_eta, kappa, bn)
+            acc, ls, ck = dka_fused_forward(q.float(), k.float(), v.float(), t, q_sq, k_sq, mu, v_inf, log_eta,
+                                            kappa, config=cfg, checkpoints=True)
+            tag = f"N={N} irregular={irregular} reject={reject} cfg={cfg}"
+            assert torch.isfinite(acc).all() and torch.isfinite(ls).all(), tag
+            err = ((acc.double() - acc_r).abs().max() / acc_r.abs().max().clamp_min(1)).item()
+            assert err < 2e-5, (tag, "acc", err)
+            assert (ls.double() - ls_r).abs().max().item() < 2e-5, (tag, "log_sig")
+            # checkpoints: the variance entering each key tile up to the row's own (the reference's, per row block
+            # of bm = bn rows: tiles j0 < i1 of that block)
+            for bi, starts in enumerate(ck_r):
+                i0, i1 = bi * bn, min(bi * bn + bn, N)
+                for ti, sig in enumerate(starts):
+                    got = ck[:, :, i0:i1, ti].reshape(-1, i1 - i0).double()
+                    rows = torch.arange(i0, i1, device=got.device)
+                    own = rows >= ti * bn                        # tiles up to the row's own
+                    d = (got - sig)[:, own].abs().max().item() if own.any() else 0.0
+                    assert d < 2e-5 * max(1.0, sig.abs().max().item()), (tag, "ckpt", bi, ti, d)
+
+
+def test_triton_forward_bf16():
+    """bf16 q, k, v: finite, and close to the float32 kernel (the gains and scans are float32 either way)."""
+    if not torch.cuda.is_available():
+        print("  (no GPU, skipped)")
+        return
+    from dka.fused_dka import dka_fused_forward
+    prob = _gpu_problem(2, 4, 512, 32, 32, seed=3)
+    q, k, v, t, mu, v_inf, log_eta, kappa = (x.cuda() for x in prob)
+    q, k, v = q.float() * 0.3, k.float() * 0.3, v.float()
+    q_sq, k_sq = q.pow(2).sum(-1), k.pow(2).sum(-1)
+    acc32, ls32 = dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta, kappa)
+    acc16, ls16 = dka_fused_forward(q.bfloat16(), k.bfloat16(), v.bfloat16(), t, q_sq, k_sq, mu, v_inf, log_eta, kappa)
+    assert torch.isfinite(acc16).all() and torch.isfinite(ls16).all()
+    rel = ((acc16 - acc32).norm() / acc32.norm()).item()
+    print(f"  bf16 relative error of acc {rel:.2e}, log_sig max error {(ls16 - ls32).abs().max().item():.2e}")
+    assert rel < 3e-2
+
+if __name__ == "__main__":
+    failed = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print(f"[pass]  {name}")
+            except Exception as e:
+                failed += 1
+                print(f"[FAIL]  {name}: {type(e).__name__}: {e}")
+    print(f"\n{failed} failing test(s)")
+    sys.exit(1 if failed else 0)
