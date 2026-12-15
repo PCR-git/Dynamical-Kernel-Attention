@@ -8,9 +8,12 @@ reported in milli-nats per token (mean over test blocks, with its standard error
     dNLL > 0   the head's far weight was helping;   dNLL < 0   it was hurting (the far gains came in spite of it).
 
 --groups 0-3 4-7 also drops head indices 0-3 (and then 4-7) together, in every layer.
+--keep 5-7 5 none ... the reverse: keeps the far keys only in the listed head indices (ranges joined by commas, e.g.
+0-4,6; "none" = drop every head's far keys), dropping them in every other head of every layer, and reports the
+perplexity over positions >= T; with --keep-only the drop-one table is skipped.
 
 usage: python evals/probe_heads.py <out.txt> <name=run_dir> [...] [--blocks 32] [--length 4096] [--cut 512] [--bands-only]
-       [--groups 0-3 4-7 ...]
+       [--groups 0-3 4-7 ...] [--keep 5-7 5 none ...] [--keep-only]
 """
 import os as _os, sys as _sys
 _ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
@@ -30,7 +33,20 @@ def main():
     argv = sys.argv[1:]
     opt = {"--blocks": 32, "--length": 4096, "--cut": 512}
     bands_only = "--bands-only" in argv
-    argv = [a for a in argv if a != "--bands-only"]
+    keep_only = "--keep-only" in argv
+    argv = [a for a in argv if a not in ("--bands-only", "--keep-only")]
+    keeps = []                                      # --keep spec ...: head index sets whose far keys stay
+    if "--keep" in argv:
+        j = argv.index("--keep")
+        k = j + 1
+        while k < len(argv) and not argv[k].startswith("--") and "=" not in argv[k]:
+            heads = set()
+            for part in ([] if argv[k] == "none" else argv[k].split(",")):
+                lo, _, hi = part.partition("-")
+                heads |= set(range(int(lo), int(hi or lo) + 1))
+            keeps.append((argv[k], heads))
+            k += 1
+        del argv[j:k]
     groups = []                                     # --groups a-b ...: head index ranges dropped together
     if "--groups" in argv:
         j = argv.index("--groups")
@@ -70,6 +86,7 @@ def main():
                                                             T, full[m]) for li, m in enumerate(attn)})
             nll, _ = ev.run(model, blocks, dev)
             d = (nll - base)[:, T - 1:].mean(1) * 1000         # per block
+            probe.ppl = math.exp(float(nll[:, T - 1:].mean()))
             return float(d.mean()), float(d.std() / math.sqrt(len(d)))
 
         ev.CUT.update(policy=None)
@@ -86,6 +103,17 @@ def main():
         s, e = probe({(li, h) for li in range(len(attn)) for h in range(H)})
         lines.append(f"every head: {s:+.1f} +- {e:.1f}")
         print(lines[-1], flush=True)
+        for spec, heads in keeps:                              # far keys kept only in `heads`
+            s, e = probe({(li, h) for li in range(len(attn)) for h in range(H) if h not in heads})
+            lines.append(f"far keys kept only in heads {spec}: ppl {probe.ppl:.2f}  (dNLL vs full {s:+.1f} +- {e:.1f})")
+            print(lines[-1], flush=True)
+        if keep_only:
+            ev.CUT.update(policy=None)
+            del model
+            torch.cuda.empty_cache()
+            with open(out_path, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            continue
         for g in groups:
             s, e = probe({(li, h) for li in range(len(attn)) for h in g})
             lines.append(f"heads {g.start}-{g.stop - 1}, every layer: {s:+.1f} +- {e:.1f}")

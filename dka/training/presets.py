@@ -118,8 +118,12 @@ PRESETS = {
     "B1.kbias": dict(use_rope=True, use_alibi=False, baseline_key_bias=True),
     "B10":  dict(use_rope=False, use_alibi=False, use_sc_linear_bias=True,          # B5 + softmax plus one: DKA-C
                  use_SC_RoPE=True, damping=5.0, use_softmax_one=True),             # without the noise model
-    "B11":  dict(use_rope=False, use_alibi=False, use_stick_breaking=True),         # stick-breaking, no positions
-    "B11.rope": dict(use_rope=True, use_alibi=False, use_stick_breaking=True),      # stick-breaking + RoPE
+    # stick-breaking (Tan et al., 2025): as published (no positions, keys j < i), with its remainder bias and group
+    # norm, with RoPE, and with DKA's update (a null slot gamma^-2 in place of the unassigned weight)
+    "B11":  dict(use_rope=False, use_alibi=False, use_stick_breaking=True),
+    "B11.rbgn": dict(use_rope=False, use_alibi=False, use_stick_breaking=True, sb_remainder=True, sb_group_norm=True),
+    "B11.rope": dict(use_rope=True, use_alibi=False, use_stick_breaking=True),
+    "B11.upd": dict(use_rope=False, use_alibi=False, use_stick_breaking=True, baseline_output="update"),
     # --- RFA models ---
     "M1":   dict(use_log_linear_decay=False, damping=0.05),                         # Isotropic RFA
     "M2":   dict(_SC, damping=0.05),                                                # SC-RFA (in-window)
@@ -598,6 +602,41 @@ for _key in ("B1.pp1024.nl", "D3.b1.S.pp1024.nl"):
 PRESETS.setdefault("M3.b1.pp1024.nl", dict(PRESETS["M3.b1.r1e4"], **_PG, **_PP, **_PP_RECIPE, seq_len=1024,
                                            train_batch_size=8, no_lift=True,
                                            rope_base=PRESETS["D3.b1.pp1024"]["rope_base"]))
+
+
+# Tracking drifting values (added 2026-12-14; dka/training/tracking.py, the paper's tab:tracking): <model>.trk, the
+# 19.4M presets' attention at 1 block x 128 (8 heads), trained at 512 on fresh sequences, 3 seeds each, tested at 512
+# and 2048. DKA (lean, fused kernel) and its frozen-variance variant; DKA-C as its lean twin (the same weight, flat
+# precision and exponential, so that only the pooling differs); stick-breaking as published, + remainder bias and
+# group norm, + RoPE, + DKA's update; RoPE + ALiBi.
+PRESETS.setdefault("K3.lean.F", dict(PRESETS["K3.lean"], dka_variance="frozen"))     # lean DKA, frozen variance
+_TRK = dict(task="tracking", num_blocks=1, d_e=128, d_k_total=128, d_v_total=128, n_heads=8, seq_len=512,
+            train_batch_size=32, train_lr=1e-3, track_steps=8000, track_seeds=(2025, 2026, 2027),
+            track_eval_lengths=(512, 2048), track_eval_seqs=(512, 128), track_eval_batch=(32, 2))
+for _base in ("K3.lean.tr", "K3.lean.F", "D3.b1.r1e4.lean", "B11", "B11.rbgn", "B11.rope", "B11.upd", "B2.rope"):
+    PRESETS.setdefault(f"{_base}.trk", dict(PRESETS[_base], **_TRK))
+# Pilot of harder task settings (2026-12-14; the first task left every model within 5% of the oracle): bursty reports
+# (active spells of 32 positions, idle ones of 256 at 2% of the rate), alone, with noise variance 1 and drift time 512,
+# and with drift time 256; 1 seed, 3000 steps. <base>.trkp.<setting>
+_TRK_PILOT = {"burst": dict(burst_len=32.0), "burst.n1c512": dict(burst_len=32.0, obs_var=1.0, corr_time=512.0),
+              "burst.c256": dict(burst_len=32.0, corr_time=256.0)}
+for _base in ("K3.lean.tr", "K3.lean.F", "B11", "B2.rope"):
+    for _name, _task in _TRK_PILOT.items():
+        PRESETS.setdefault(f"{_base}.trkp.{_name}", dict(PRESETS[_base], **dict(
+            _TRK, track_task=_task, track_steps=3000, track_seeds=(2025,), track_eval_seqs=(256, 64))))
+# PhysioNet 2012 forecasting (added 2026-12-15; dka/training/physionet.py, t-PatchGNN's protocol): <model>.p12, the
+# 19.4M presets' attention at 2 blocks x 128 (8 heads), batch 32, lr 1e-3, early stopping on validation MSE (patience
+# 10), seeds 1-5 as t-PatchGNN; measurement times (units of 6 min) as t_measure in every model. .p12p = 1-seed pilot
+_P12 = dict(task="physionet", num_blocks=2, d_e=128, d_k_total=128, d_v_total=128, n_heads=8, train_batch_size=32,
+            train_lr=1e-3, p12_seeds=(1, 2, 3, 4, 5), p12_patience=10, p12_max_epochs=200, p12_eval_batch=16)
+for _base in ("K3.lean.tr", "K3.lean.F", "D3.b1.r1e4.lean.tr", "B2.rope", "B1", "B11", "B11.rope"):
+    PRESETS.setdefault(f"{_base}.p12", dict(PRESETS[_base], **_P12))
+    PRESETS.setdefault(f"{_base}.p12p", dict(PRESETS[_base], **dict(_P12, p12_seeds=(1,))))
+
+# The harder task chosen from the pilot (bursty reports; the gaps to the oracle about doubled for stick-breaking, the
+# noisier or faster-drifting settings narrowed them): <base>.trk2, otherwise as .trk
+for _base in ("K3.lean.tr", "K3.lean.F", "D3.b1.r1e4.lean", "B11", "B11.rbgn", "B11.rope", "B11.upd", "B2.rope"):
+    PRESETS.setdefault(f"{_base}.trk2", dict(PRESETS[_base], **dict(_TRK, track_task=_TRK_PILOT["burst"])))
 
 
 def make_args(preset, **overrides):

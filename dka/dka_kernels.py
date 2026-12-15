@@ -151,6 +151,43 @@ def row_riccati_chunked(log_R, mu_bar, v1, v_inf, chunk=16, i0=0):
     return unchunk(log_K), unchunk(log_1mK), _diagonal(unchunk(log_Sig), i0)
 
 
+def frozen_predicted_variance_loop(mu_bar, v1, v_inf, eta_sq):
+    """The unit-reliability filter's predicted variance Sigma^-_tau, one key at a time (reference for
+    frozen_predicted_variance). mu_bar, v1 [B|1, M, H]; v_inf, eta_sq [H]. Returns [B|1, M, H]."""
+    Sigma = v_inf.expand(mu_bar.shape[0], -1)
+    Sigma_minus = []
+    for tau in range(mu_bar.shape[1]):                       # [B|1, H] per step
+        Sm = mu_bar[:, tau] * Sigma + v1[:, tau]
+        Sigma_minus.append(Sm)
+        Sigma = Sm * eta_sq / (Sm + eta_sq)
+    return torch.stack(Sigma_minus, 1)
+
+
+def frozen_predicted_variance(mu_bar, v1, v_inf, eta_sq):
+    """
+    The same values as frozen_predicted_variance_loop in log2(M) parallel steps. One key maps the posterior variance
+    by the Moebius map Sigma -> eta^2 (mu_bar Sigma + v1) / (mu_bar Sigma + v1 + eta^2), of the matrix
+    [[eta^2 mu_bar, eta^2 v1], [mu_bar, v1 + eta^2]], divided by v1 + eta^2 (as row_riccati_chunked); an inclusive
+    scan (Hillis-Steele, renormalized by the largest entry) composes the maps of keys 0..tau, and
+    Sigma^-_tau = mu_bar_tau Sigma_{tau-1} + v1_tau with Sigma_{-1} = v_inf.
+    """
+    M = mu_bar.shape[1]
+    rho = 1 / (v1 + eta_sq)
+    a, b = eta_sq * mu_bar * rho, eta_sq * v1 * rho
+    c, d = mu_bar * rho, torch.ones_like(mu_bar)
+    shift = 1
+    while shift < M:                                         # [t] <- [t] o [t - shift], the identity before key 0
+        pa, pd = (F.pad(x[:, :-shift], (0, 0, shift, 0), value=1.0) for x in (a, d))
+        pb, pc = (F.pad(x[:, :-shift], (0, 0, shift, 0)) for x in (b, c))
+        a, b, c, d = a * pa + b * pc, a * pb + b * pd, c * pa + d * pc, c * pb + d * pd
+        s = torch.maximum(torch.maximum(a, b), torch.maximum(c, d))
+        a, b, c, d = a / s, b / s, c / s, d / s
+        shift *= 2
+    Sigma = (a * v_inf + b) / (c * v_inf + d)                # posterior after keys 0..tau
+    before = torch.cat([v_inf.expand(Sigma.shape[0], 1, -1), Sigma[:, :-1]], 1)
+    return mu_bar * before + v1
+
+
 def row_riccati_frozen(log_R, mu_bar, v1, v_inf, eta_sq, i0=0):
     """
     Frozen variance (Section 4): every row uses the predicted variance of the unit-reliability filter (R = eta^2),
@@ -161,13 +198,7 @@ def row_riccati_frozen(log_R, mu_bar, v1, v_inf, eta_sq, i0=0):
     Same arguments and returns as row_riccati_loop, plus eta_sq [H]. Costs one scalar recursion per sequence.
     """
     B, n, M, H = log_R.shape
-    Sigma = v_inf.expand(mu_bar.shape[0], H)
-    Sigma_minus = []
-    for tau in range(M):                                     # [B|1, H] per step
-        Sm = mu_bar[:, tau] * Sigma + v1[:, tau]
-        Sigma_minus.append(Sm)
-        Sigma = Sm * eta_sq / (Sm + eta_sq)
-    Sigma_minus = torch.stack(Sigma_minus, 1)                # [B|1, M, H]
+    Sigma_minus = frozen_predicted_variance(mu_bar, v1, v_inf, eta_sq)   # [B|1, M, H]
     log_K, log_1mK = _gains(Sigma_minus[:, None], log_R)
     log_Sigma = torch.log(Sigma_minus[:, i0:i0 + n]) + _diagonal(log_1mK, i0)
     return log_K, log_1mK, log_Sigma

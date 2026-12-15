@@ -270,17 +270,17 @@ ka.kalman_log_weights = wrap_dka_weights(ka.kalman_log_weights)
 _stick_breaking = bl.stick_breaking
 
 
-def stick_breaking(scores, i0=0):        # B11 scores [B, H, Nq, Nk]: an evicted key gets score -inf (weight 0)
+def stick_breaking(scores, i0=0, current=False):   # B11 scores [B, H, Nq, Nk]: an evicted key gets score -inf
     if CUT["policy"] is None:
-        return _stick_breaking(scores, i0)
-    A = _stick_breaking(scores, i0)
-    log_w = torch.log(A / A.sum(dim=-1, keepdim=True))           # shares of the unevicted weights
+        return _stick_breaking(scores, i0, current)
+    A = _stick_breaking(scores, i0, current)
+    log_w = torch.log(A / A.sum(dim=-1, keepdim=True).clamp(min=1e-30))   # shares of the unevicted weights
     if CUT["policy"] == "profile":
         record_profile(log_w, 1)
         return A
     if CUT["policy"] in ("bound", "boundcap", "thresh"):
         raise NotImplementedError(f"policy {CUT['policy']!r} is not implemented for stick-breaking")
-    return _stick_breaking(scores.masked_fill(~keep_mask(scores, 3, 1, log_w), float("-inf")), i0)
+    return _stick_breaking(scores.masked_fill(~keep_mask(scores, 3, 1, log_w), float("-inf")), i0, current)
 
 
 bl.stick_breaking = stick_breaking

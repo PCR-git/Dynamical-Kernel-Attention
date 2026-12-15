@@ -6,4 +6,5 @@ matplotlib==3.10.9
 tqdm==4.67.3
 transformers==5.8.1
 datasets==2.19.2
+scikit-learn==1.8.0   # PhysioNet 2012 split (t-PatchGNN's train_test_split)
 triton-windows>=3.7,<3.8; sys_platform == "win32"   # for --compile (torch 2.11); Linux torch wheels include Triton

@@ -60,9 +60,14 @@ class RoPE(nn.Module):
         pos = torch.arange(seq_len, device=device, dtype=dtype)
         return pos[:, None, None] * self.frequencies(seq_len).to(dtype)  # [L, 1, D/2] (broadcast over heads)
 
-    def forward(self, x):
+    def forward(self, x, pos=None):
+        """pos [B, L]: positions or measurement times in place of 0..L-1 (no YaRN interpolation then)."""
         B, L, H, D = x.shape
-        theta = self.angles(L, x.device, x.dtype)
+        if pos is None:
+            theta = self.angles(L, x.device, x.dtype)
+        else:
+            dt = torch.promote_types(x.dtype, torch.float32)                 # angles at >= float32 precision
+            theta = (pos.to(dt)[:, :, None, None] * self.theta.to(dt)).to(x.dtype)   # [B, L, 1, D/2]
         return rotate(x.view(B, L, H, D // 2, 2), torch.cos(theta), torch.sin(theta)).view(B, L, H, D)
 
 ##########################################################################################

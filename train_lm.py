@@ -64,7 +64,9 @@ DEFAULT_OUT_DIR = os.environ.get("DKA_RUNS_DIR", "runs")
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dataset", choices=DATASETS, required=True)
+    p.add_argument("--dataset", choices=DATASETS + ("tracking", "physionet"), required=True,
+                   help="tracking: the synthetic task of dka/training/tracking.py (presets ending in .trk); physionet: "
+                        "PhysioNet 2012 forecasting, dka/training/physionet.py (presets ending in .p12)")
     p.add_argument("--preset", choices=sorted(PRESETS), required=True)
     p.add_argument("--epochs", type=int, default=None, help="default: the preset's train_epochs, else 15")
     p.add_argument("--batch-size", type=int, default=None, help="sequences per micro-batch; default: the preset's "
@@ -109,6 +111,17 @@ def main():
     args = make_args(cli.preset, device=device, batch_size=batch_size, grad_checkpointing=cli.grad_checkpointing,
                      **overrides)
     seed_everything(cli.seed if cli.seed is not None else getattr(args, "train_seed", 2025))
+    for task, tag in (("tracking", ".trk"), ("physionet", ".p12")):
+        if (cli.dataset == task) != (getattr(args, "task", None) == task):
+            raise ValueError(f"--dataset {task} goes with the {task} presets ({tag}) and only with them")
+    if cli.dataset == "tracking":                  # its own trainer and evaluation (dka/training/tracking.py)
+        from dka.training.tracking import train_tracking
+        from dka.training.presets import build_backbone
+        return train_tracking(args, cli, device, build_backbone)
+    if cli.dataset == "physionet":                 # its own trainer and evaluation (dka/training/physionet.py)
+        from dka.training.physionet import train_physionet
+        from dka.training.presets import build_backbone
+        return train_physionet(args, cli, device, build_backbone)
     args.bf16 = cli.bf16 or getattr(args, "train_bf16", False)
     args.grad_accum = cli.grad_accum or getattr(args, "train_grad_accum", None) or 1
     if cli.tf32:

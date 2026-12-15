@@ -19,23 +19,24 @@ def softmax_plus_one(scores, null_logit=0.0):
     return e / (e.sum(dim=-1, keepdim=True) + torch.exp(b - m))
 
 
-def stick_breaking(scores, i0=0):
+def stick_breaking(scores, i0=0, current=False):
     """
     Stick-breaking attention weights (Tan et al., 2025) of queries i = i0 .. i0 + nq - 1 over keys j (last two dims):
 
-        A_ij = sigmoid(s_ij) prod_{j < k <= i} (1 - sigmoid(s_ik)),   j <= i,
+        A_ij = sigmoid(s_ij) prod_{j < k < i} (1 - sigmoid(s_ik)),   j < i   (as published),
 
-    in log space; unnormalized (the weight left over goes nowhere). The query's own key is included (k = i). It is
-    DKA's unrolled Kalman weights with no transport, a frozen variance and a dot product in place of the log-weight
-    (Dynamical_Kernel_Attention.tex, "Limits of the exact estimator"). scores [..., nq, L] must be finite everywhere:
-    the causal mask is applied here.
+    in log space; unnormalized (the weight left over goes nowhere; the first query has no keys). current=True
+    includes the query's own key (j, k <= i), as DKA's filter does. It is DKA's unrolled Kalman weights with no
+    transport, a frozen variance and a dot product in place of the log-weight (Dynamical_Kernel_Attention.tex,
+    "Limits of the exact estimator"). scores [..., nq, L] must be finite everywhere: the causal mask is applied here.
     """
     nq, L = scores.shape[-2:]
     C = torch.cumsum(F.logsigmoid(-scores), dim=-1)                          # sum_{k <= j} log(1 - sigmoid(s_ik))
     rows = torch.arange(nq, device=scores.device)
-    C_ii = C[..., rows, rows + i0][..., None]                                # the sum up to each query's own key
-    log_A = F.logsigmoid(scores) + C_ii - C
-    future = torch.arange(L, device=scores.device)[None, :] > (rows + i0)[:, None]
+    last = rows + i0 - (0 if current else 1)                                 # each query's newest key
+    C_last = C[..., rows, last.clamp(min=0)][..., None]                      # the sum up to that key
+    log_A = F.logsigmoid(scores) + C_last - C
+    future = torch.arange(L, device=scores.device)[None, :] > last[:, None]
     return torch.exp(log_A.masked_fill(future, float("-inf")))
 
 
@@ -110,6 +111,12 @@ class MultiHeadAttentionLayer(nn.Module):
         self.null_proj = self._scalar_proj(math.log(math.expm1(1 - 1e-3))) if c.query_null else None
         self.key_bias_proj = self._scalar_proj(0.0) if c.key_bias else None
 
+        if c.sb_remainder:           # r_h: the remainder bias of stick-breaking attention
+            self.remainder_bias = nn.Parameter(torch.zeros(1, c.n_heads, 1, self.head_dim))
+        if c.output == "update":     # gamma_h^-2 = softplus(g_h), from 1: the null slot of the stick-breaking update
+            self.null_weight = nn.Parameter(torch.full((1, c.n_heads, 1, 1), math.log(math.e - 1)))
+        self.group_norm = nn.GroupNorm(c.n_heads, c.width) if c.sb_group_norm else None
+
         if c.qk_norm:                # g_h of the score g_h cos(q, k)
             self.log_qk_gain = nn.Parameter(torch.full((1, c.n_heads, 1, 1), 0.5 * math.log(self.head_dim)))
 
@@ -125,10 +132,16 @@ class MultiHeadAttentionLayer(nn.Module):
         Self-attention over regular positions. x: [B, L, d_model].
         Returns (out [B, L, d_model], {"attn_mat": attention weights [B, H, L, L]}).
         return_metadata is accepted for interface compatibility with the RFA layer (the weights are always returned).
+        t_measure [B, L] (irregular series; tokens in time order): RoPE's angles and ALiBi's distances use the
+        measurement times in place of the positions 0..L-1 (plain RoPE and ALiBi, the explicit kernel); causality
+        stays by token order.
         """
-        if t_measure is not None:
-            raise ValueError("Baseline attention only supports regular positions (t_measure=None)")
         c = self.config
+        if t_measure is not None and (c.rope not in (None, "rope") or c.kernel == "fused" or self.static_mask is not None
+                                      or c.yarn_original_length is not None or c.bias_damping is not None
+                                      or c.kerple_log or c.decay_damping is not None):
+            raise ValueError("t_measure is supported with plain RoPE / ALiBi and the explicit kernel only")
+        self._t = t_measure
         B, L, _ = x.shape
         Q = self.query_projection(x).view(B, L, self.num_heads, self.head_dim)
         K = self.key_projection(x).view(B, L, self.num_heads, self.head_dim)
@@ -136,6 +149,8 @@ class MultiHeadAttentionLayer(nn.Module):
 
         if c.rope == "xpos":
             Q, K = self.rope(Q), self.rope(K, key=True)
+        elif self.rope is not None and t_measure is not None:
+            Q, K = self.rope(Q, t_measure), self.rope(K, t_measure)
         elif self.rope is not None:
             if self.static_mask is not None:         # the static heads keep their unrotated Q and K
                 keep = self.static_mask.view(1, 1, -1, 1)
@@ -169,6 +184,8 @@ class MultiHeadAttentionLayer(nn.Module):
         if self.gate_proj is not None:                                            # alpha_i per query and head
             context = context * F.softplus(token(self.gate_proj)).to(context.dtype)
         context = context.transpose(1, 2).reshape(B, L, c.width)
+        if self.group_norm is not None:                                           # each head's output normalized
+            context = self.group_norm(context.reshape(B * L, c.width)).view(B, L, c.width)
         attn_weights = rows[0][1] if len(rows) == 1 else None   # the full matrix only without chunking
         return self.output_projection(context), {"attn_mat": attn_weights}
 
@@ -215,6 +232,9 @@ class MultiHeadAttentionLayer(nn.Module):
 
         pos = torch.arange(L, device=Q.device)
         dist = (pos[i0:i1, None] - pos[None, :]).abs()  # [nq, L]
+        if getattr(self, "_t", None) is not None:       # measurement times: [B, 1, nq, L]
+            t = self._t.to(scores.dtype)
+            dist = (t[:, i0:i1, None] - t[:, None, :]).abs()[:, None]
         if c.alibi:
             scores = scores - self.alibi_slopes * dist
         if c.bias_damping is not None:
@@ -228,7 +248,7 @@ class MultiHeadAttentionLayer(nn.Module):
         if c.stick_breaking:                         # causal by construction (the mask is applied inside)
             if not causal:
                 raise ValueError("stick-breaking attention is causal")
-            attn_weights = stick_breaking(scores, i0)
+            attn_weights = stick_breaking(scores, i0, current=c.sb_current)
         else:
             if causal:
                 scores = scores.masked_fill(pos[None, :] > pos[i0:i1, None], float("-inf"))
@@ -245,4 +265,9 @@ class MultiHeadAttentionLayer(nn.Module):
         context = torch.matmul(attn_weights, V)
         if c.output == "innovation":                 # sum_j w_j V_j + w_null V_i - V_i = sum_j w_j (V_j - V_i)
             context = context - attn_weights.sum(dim=-1, keepdim=True) * V[:, :, i0:i1]
+        elif c.output == "update":                   # (sum_j A_ij V_j - A_i V_i) / (gamma^-2 + A_i)
+            A = attn_weights.sum(dim=-1, keepdim=True)
+            context = (context - A * V[:, :, i0:i1]) / (F.softplus(self.null_weight) + A)
+        if c.sb_remainder:                           # + (1 - A_i) r_h
+            context = context + (1 - attn_weights.sum(dim=-1, keepdim=True)) * self.remainder_bias
         return context, attn_weights

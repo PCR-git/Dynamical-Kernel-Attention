@@ -5,6 +5,7 @@ baseline B11. Runs on the CPU.
     python tests/test_exact_integration.py
 """
 
+import re
 import copy
 import os
 import sys
@@ -41,6 +42,7 @@ def test_presets_build_dka_layers():
               "K3.noT": dict(temperature=False), "K3.A": dict(variance="adjoint"),
               "K3.lean": dict(variance="adjoint", flat_precision=True, robust_weight=False),
               "K3.lean.tr": dict(flat_precision=True, robust_weight=False, kernel="triton"),
+              "K3.lean.F": dict(variance="frozen", flat_precision=True, robust_weight=False),
               "K3.exp": dict(variance="adjoint", robust_weight=False),
               "K3.flat": dict(variance="adjoint", flat_precision=True)}
     for preset in K_PRESETS:
@@ -50,7 +52,8 @@ def test_presets_build_dka_layers():
         cfg = layers[0].config
         want = dict(variance="chunked", anchor="proximal", temperature=True, chunk=16, flat_precision=False,
                     robust_weight=True)
-        want.update(expect.get(preset, {}))
+        base = re.sub(r"\.(trk2?|trkp\.[\w.]+|p12p?)$", "", preset)     # task variants keep their model's options
+        want.update(expect.get(base, {}))
         assert all(getattr(cfg, k) == v for k, v in want.items()), (preset, cfg)
 
 
@@ -95,25 +98,28 @@ def test_dka_rejects_zero_decay_heads():
 
 
 def test_stick_breaking_weights():
-    """B11's weights equal the literal definition, DKA's unrolled-gain weights with K = sigmoid(s), and leave a
-    nonnegative remainder."""
+    """B11's weights equal the literal definition (as published, j < i; with current=True, j <= i), with the query's
+    own key DKA's unrolled-gain weights with K = sigmoid(s), and leave a nonnegative remainder."""
     g = torch.Generator().manual_seed(2)
     s = 2 * torch.randn(2, 3, 7, 7, generator=g, dtype=F64)
-    A = stick_breaking(s)
     beta = torch.sigmoid(s)
-    lit = torch.zeros_like(s)
-    for i in range(7):
-        for j in range(i + 1):
-            lit[..., i, j] = beta[..., i, j] * torch.prod(1 - beta[..., i, j + 1:i + 1], dim=-1)
-    close(A, lit, 1e-12)
+    for current in (False, True):
+        lit = torch.zeros_like(s)
+        for i in range(7):
+            last = i if current else i - 1
+            for j in range(last + 1):
+                lit[..., i, j] = beta[..., i, j] * torch.prod(1 - beta[..., i, j + 1:last + 1], dim=-1)
+        close(stick_breaking(s, current=current), lit, 1e-12)
+        close(stick_breaking(s[..., 3:, :], i0=3, current=current), lit[..., 3:, :], 1e-12)   # a block of rows
+    A = stick_breaking(s, current=True)
     via_dka = kalman_log_weights(F.logsigmoid(s).permute(0, 2, 3, 1), F.logsigmoid(-s).permute(0, 2, 3, 1)).exp()
     close(A, via_dka.permute(0, 3, 1, 2), 1e-12)
     assert (A.sum(-1) <= 1 + 1e-12).all()
 
 
 def test_stick_breaking_baseline_model():
-    """B11 and B11.rope build and train one step; non-causal use is rejected."""
-    for preset in ("B11", "B11.rope"):
+    """B11 and its variants build and train one step; non-causal use is rejected."""
+    for preset in ("B11", "B11.rope", "B11.rbgn", "B11.upd"):
         model = build_language_model(small(preset, vocab_size=97))
         loss = model.loss(torch.randint(0, 97, (2, 30)))
         loss = loss[0] if isinstance(loss, tuple) else loss
@@ -133,12 +139,13 @@ def test_stick_breaking_query_blocks():
     from dka.model.baselines import MultiHeadAttentionLayer
     from dka.model.config import AttentionConfig
     torch.manual_seed(7)
-    layer = MultiHeadAttentionLayer(AttentionConfig(d_model=16, n_heads=2, width=16, rope="rope",
-                                                    stick_breaking=True)).double()
-    x = torch.randn(2, 23, 16, dtype=F64)
-    full = layer(x)[0]
-    layer.query_chunk = 5
-    close(layer(x)[0], full, 1e-12)
+    for kw in (dict(), dict(sb_remainder=True, sb_group_norm=True), dict(output="update"), dict(sb_current=True)):
+        layer = MultiHeadAttentionLayer(AttentionConfig(d_model=16, n_heads=2, width=16, rope="rope",
+                                                        stick_breaking=True, **kw)).double()
+        x = torch.randn(2, 23, 16, dtype=F64)
+        full = layer(x)[0]
+        layer.query_chunk = 5
+        close(layer(x)[0], full, 1e-12)
 
 
 def test_checkpoint_attention_type():

@@ -18,6 +18,7 @@ sys.path.insert(0, REPO)
 from dka.kernels import rotate, rotation_angles, pairwise_lags, dkac_covariance, dka_residual_norm_sq
 from dka.dka_kernels import (log_reliability, log_measurement_variance, step_noise, row_riccati_loop,
                              row_riccati_chunked, row_riccati_adjoint, row_riccati_frozen, kalman_log_weights,
+                             frozen_predicted_variance, frozen_predicted_variance_loop,
                              dka_update)
 from dka import dka_reference as ref
 
@@ -152,6 +153,20 @@ def test_frozen_variance():
     close(forward(ones, V, t, omega, "frozen")["dV"], forward(ones, V, t, omega, "loop")["dV"], 1e-12)
     log_w = random_log_w(*t.shape, seed=7)
     assert (forward(log_w, V, t, omega, "frozen")["dV"] - forward(log_w, V, t, omega, "loop")["dV"]).abs().max() > 1e-4
+
+
+def test_frozen_scan_matches_loop():
+    """The frozen variance's log-depth scan gives the sequential recursion's values and gradients, at regular and
+    irregular times and lengths that are and are not powers of two."""
+    for M, regular in ((2, True), (7, False), (512, True), (1000, False)):
+        g = torch.Generator().manual_seed(M)
+        t = (torch.arange(M, dtype=F64)[None] if regular
+             else torch.cumsum(torch.rand(2, M, generator=g, dtype=F64) * 3, 1))
+        eta = (torch.rand(H, generator=g, dtype=F64) * 3 + 0.01).requires_grad_()
+        mu_bar, v1 = step_noise(MU, V_INF, t)
+        a, b = frozen_predicted_variance(mu_bar, v1, V_INF, eta), frozen_predicted_variance_loop(mu_bar, v1, V_INF, eta)
+        close(a, b, 1e-12)
+        close(torch.autograd.grad(a.log().sum(), eta)[0], torch.autograd.grad(b.log().sum(), eta)[0], 1e-10)
 
 
 def test_gradients():
