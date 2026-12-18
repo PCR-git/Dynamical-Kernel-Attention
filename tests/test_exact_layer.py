@@ -179,13 +179,16 @@ def test_one_agreeing_token_takes_the_prior_step():
 
 
 def test_config_checks():
-    """DKA rejects the DKA-C-only options, zero-decay heads and non-causal use."""
+    """DKA rejects the DKA-C-only options, zero-decay heads and non-causal use; it accepts content-dependent noise (C3)
+    with the explicit and the fused kernel."""
     base = dict(d_model=D_MODEL, n_heads=H, head_dim=D)
+    DKAConfig(**base, key_noise="token")
+    DKAConfig(**base, key_noise="token", kernel="triton", flat_precision=True, robust_weight=False)
     for bad in (dict(zero_decay_frac=0.25), dict(inflation=0.3), dict(saturation=1.0), dict(prior="window"),
                 dict(anchor="observation", prior="none"), dict(variance="scan"), dict(chunk=0),
                 dict(static_heads=1), dict(kernel="flex"), dict(anchor="observation", flat_precision=True),
                 dict(flat_precision=True, robust_weight=False, temperature=True, lean_params=True),
-                dict(residual="dot"), dict(clock="shared"), dict(key_noise="token"), dict(far_evidence=True),
+                dict(residual="dot"), dict(clock="shared"), dict(far_evidence=True),
                 dict(anchor="observation", output="estimate")):
         try:
             DKAConfig(**base, **bad)
@@ -239,14 +242,73 @@ def test_gradients_reach_every_parameter():
     """The loss is differentiable with finite, nonzero gradients for every learned parameter."""
     for kw in (dict(temperature=True), dict(temperature=True, anchor="observation"), dict(variance="frozen"),
                dict(temperature=True, variance="adjoint"), dict(temperature=True, step_gain=True),
-               dict(temperature=True, flat_precision=True, robust_weight=False, variance="adjoint")):
+               dict(temperature=True, flat_precision=True, robust_weight=False, variance="adjoint"),
+               dict(temperature=True, key_noise="token"), dict(key_noise="token", variance="frozen"),
+               dict(temperature=True, flat_precision=True, robust_weight=False, key_noise="magnitude")):
         layer = make_layer(**kw)
+        if layer.key_noise_proj is not None:        # (zero weights: a gradient for w needs u to move off its init)
+            with torch.no_grad():
+                layer.key_noise_proj.weight.normal_(0, 0.3)
         x, t = inputs()
         out, _ = layer(x, t_measure=t)
         out.pow(2).sum().backward()
         for name, prm in layer.named_parameters():
             assert prm.grad is not None and torch.isfinite(prm.grad).all(), name
             assert prm.grad.abs().max() > 0, name
+
+
+def test_value_rotation():
+    """value_rotation gamma in DKA: gamma = 1 is the default layer, gamma = 0 the layer without value rotation, and
+    in between the output depends on the times only through lags (a common shift of every time changes nothing) and
+    differs from both ends; in the exact and the frozen recursion."""
+    x, t = inputs(N=9, seed=3)
+    for kw in (dict(temperature=True), dict(variance="frozen")):
+        full = make_layer(seed=2, **kw)
+        none, half = make_layer(seed=2, rotate_values=False, **kw), make_layer(seed=2, value_rotation=0.5, **kw)
+        g1, g0 = make_layer(seed=2, value_rotation=1.0, **kw), make_layer(seed=2, value_rotation=0.0, **kw)
+        for m in (none, half, g1, g0):
+            m.load_state_dict(full.state_dict())
+        close(g1(x, t_measure=t)[0], full(x, t_measure=t)[0], 1e-12)
+        close(g0(x, t_measure=t)[0], none(x, t_measure=t)[0], 1e-12)
+        out = half(x, t_measure=t)[0]
+        close(half(x, t_measure=t + 37.25)[0], out, 1e-10)
+        assert (out - full(x, t_measure=t)[0]).abs().max() > 1e-4
+        assert (out - none(x, t_measure=t)[0]).abs().max() > 1e-4
+
+
+def test_key_noise_reduces_to_parent():
+    """C3 with every eta_j^2 equal to the head's eta^2 is the parent layer, for every row recursion, with and without
+    flat precision (the per-key path through the test, R_ij and the frozen filter)."""
+    x, t = inputs(N=9, seed=7)
+    for kw in (dict(temperature=True), dict(variance="loop"), dict(variance="frozen"), dict(chunk=3),
+               dict(temperature=True, flat_precision=True, robust_weight=False, variance="adjoint")):
+        parent = make_layer(seed=3, **kw)
+        layer = make_layer(seed=3, key_noise="token", **kw)
+        layer.load_state_dict(parent.state_dict(), strict=False)
+        eta_h = parent.sde_params()["eta_sq"].detach()
+        layer._key_noise = lambda p, Z_k, K: eta_h.expand(Z_k.shape[0], Z_k.shape[1], -1)
+        close(layer(x, t_measure=t)[0], parent(x, t_measure=t)[0], 1e-12)
+
+
+def test_key_noise_ignores_a_noisy_key():
+    """A key with huge noise eta_j^2 carries no information: changing its token leaves every other row's output
+    unchanged (its own row changes: its query moves), in the exact and the frozen recursion."""
+    x, t = inputs(B=1, N=8, seed=8)
+    for kw in (dict(temperature=True), dict(variance="frozen"), dict(flat_precision=True, robust_weight=False)):
+        layer = make_layer(seed=4, key_noise="token", **kw)
+        eta_h = layer.sde_params()["eta_sq"].detach()
+
+        def noisy(p, Z_k, K, j=3):
+            eta = eta_h.expand(Z_k.shape[0], Z_k.shape[1], -1).clone()
+            eta[:, j] = 1e40
+            return eta
+        layer._key_noise = noisy
+        x2 = x.clone()
+        x2[:, 3] += torch.randn(D_MODEL, generator=torch.Generator().manual_seed(9), dtype=F64)
+        a, b = layer(x, t_measure=t)[0], layer(x2, t_measure=t)[0]
+        rows = [i for i in range(8) if i != 3]
+        close(a[:, rows], b[:, rows], 1e-12)
+        assert (a[:, 3] - b[:, 3]).abs().max() > 1e-3
 
 
 def test_float32():

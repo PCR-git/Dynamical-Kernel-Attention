@@ -33,7 +33,13 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
     With config.anchor = "observation", the current estimate is instead the last observation of the row (noise
     gamma^2, not scored) and the output is the filter's mean, dV_i = Phi+_i * sum_j alpha_ij E_ij V~_j - V_i.
 
-    The weights are materialized ([B, N, N, H] tensors); there is no fused kernel yet.
+    With config.key_noise (ablation C3), each key's measurement noise eta_j^2 = eta_min^2 + softplus(u_j) is learned
+    from its token and replaces the head's eta^2 in the test, in R_ij = eta_j^2 / w_ij and in the frozen variance's
+    filter; the null slot keeps the head's eta^2, as in DKA-C. With kernel="triton" (lean), the fused kernel takes
+    each key's log bias log(eta_j^2 / eta^2) and precision scale eta^2 / eta_j^2 (dka/fused_dka.py).
+
+    The weights are materialized ([B, N, N, H] tensors) with kernel="explicit"; kernel="triton" is the fused kernel
+    of the lean variant (dka/fused_dka.py).
     """
 
     def __init__(self, config: DKAConfig):
@@ -64,13 +70,14 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         # --- Project and rotate into the stationary frame (Phi^-) ---
         cos, sin, Q, K, V, V_rot = self._frame(p, Z_q, Z_k, Z_v, t)
         mu_bar, v1 = step_noise(mu, v_inf, t)                                  # per key step [B|1, N, H]
+        eta_k = self._key_noise(p, Z_k, K) if c.key_noise else None            # eta_j^2 [B, N, H] (C3), or None
 
         if c.kernel == "triton":            # the fused kernel (lean, proximal): no per-pair weights
             if return_metadata:
                 raise ValueError("return_metadata needs kernel='explicit'")
             from .fused_dka import triton_dka_update                         # imports Triton only when used
             tau = None if self.log_tau is None else torch.exp(self.log_tau)
-            dV, S = triton_dka_update(p, t, Q, K, V, V_rot, cos, sin, c, tau)
+            dV, S = triton_dka_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, eta_k=eta_k)
             dV, A_hat = dV.to(V.dtype), None
         else:
             # --- Rows in blocks when query_chunk is set (evaluation): rows are independent, and the rows i0..i1-1
@@ -78,7 +85,7 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             chunk = self.query_chunk if self.query_chunk and not return_metadata and N > self.query_chunk else N
             rows = []
             for i0 in range(0, N, chunk):    # keep the per-pair weights only for the metadata (one block then)
-                r = self._filter_rows(p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, min(i0 + chunk, N))
+                r = self._filter_rows(p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, min(i0 + chunk, N), eta_k)
                 rows.append(r if return_metadata else (r[0], None, r[2]))
             dV = torch.cat([r[0] for r in rows], dim=1)
             S = torch.cat([r[2] for r in rows], dim=1)
@@ -101,20 +108,24 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
                 info.update(self._metadata(p, A_hat, null, S, S, torch.zeros_like(S), denom, dV))
         return out, info
 
-    def _filter_rows(self, p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, i1):
+    def _filter_rows(self, p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, i1, eta_k=None):
         """
         Rows (queries) i0..i1-1 over the keys 0..i1-1: reliabilities, each row's Kalman filter, its weights and
         the update. Returns (dV [B, n, H, D, 2], A_hat [B, n, i1, H] (the observation variant: alpha E), S [B, n, H]:
         the exact information J_i, logged as the evidence).
+        eta_k [B, N, H]: each key's measurement noise eta_j^2 (config.key_noise, ablation C3), in the test, in
+        R_ij = eta_j^2 / w_ij and in the frozen variance's unit-reliability filter; None: the head's eta^2.
         """
         c = self.config
         mu, eta_sq, log_prior_precision = p["mu"], p["eta_sq"], p["log_prior_precision"]
+        if eta_k is not None:
+            eta_sq = eta_k[:, None, :i1]                                        # [B, 1, i1, H]
         v_inf = p["sigma_sq"] / (2 * mu)
         n = i1 - i0
         lags = (t[:, i0:i1, None] - t[:, None, :i1]).abs()[..., None]          # [B|1, n, i1, 1]
         E = torch.exp(-mu * lags)
         if c.flat_precision:            # the residual tested against eta^2 at every lag (the forcing stays in the filter)
-            Sigma_n = eta_sq.expand(E.shape)
+            Sigma_n = eta_sq.expand(E.shape) if eta_k is None else eta_sq      # (per key: broadcast in the test)
         else:
             Sigma_n = forcing_variance(mu, p["sigma_sq"], lags) + eta_sq         # s_ij = v_inf (1 - E^2) + eta^2
         if c.anchor == "observation":                                         # the anchor's noise, carried back
@@ -138,13 +149,15 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         elif c.variance == "loop":
             log_K, log_1mK, log_Sigma = row_riccati_loop(log_R, mb, vv, v_inf, i0=i0)
         else:
-            log_K, log_1mK, log_Sigma = row_riccati_frozen(log_R, mb, vv, v_inf, eta_sq, i0=i0)
+            eta_f = p["eta_sq"] if eta_k is None else eta_k[:, :i1]               # [H] or [B, i1, H]
+            log_K, log_1mK, log_Sigma = row_riccati_frozen(log_R, mb, vv, v_inf, eta_f, i0=i0)
         log_alpha = kalman_log_weights(log_K, log_1mK, i0=i0)
 
-        # --- Update ---
+        # --- Update (the counter-rotation Phi+ only when the values were rotated in) ---
+        cos_i, sin_i = (cos[:, i0:i1], sin[:, i0:i1]) if c.rotate_values else (None, None)
         if c.anchor == "proximal":
-            return dka_update(log_alpha, log_Sigma, E, V[:, i0:i1], V_rot[:, :i1], cos[:, i0:i1], sin[:, i0:i1],
-                              log_prior_precision)
+            return dka_update(log_alpha, log_Sigma, E, V[:, i0:i1], V_rot[:, :i1], cos_i, sin_i, log_prior_precision)
         A_hat = torch.exp(log_alpha) * E
-        dV = rotate(torch.einsum("bijh,bjhdc->bihdc", A_hat, V_rot[:, :i1]), cos[:, i0:i1], sin[:, i0:i1])             - V[:, i0:i1]
+        M = torch.einsum("bijh,bjhdc->bihdc", A_hat, V_rot[:, :i1])
+        dV = (M if cos_i is None else rotate(M, cos_i, sin_i)) - V[:, i0:i1]
         return dV, A_hat, torch.exp(-log_Sigma) - 1 / v_inf                    # the row's information, for logging

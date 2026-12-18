@@ -245,6 +245,17 @@ class MultiheadIsotropicDKAC(nn.Module):
             proj.bias.copy_(bias)
         return proj
 
+    def _key_noise(self, p, Z_k, K):
+        """config.key_noise: each key's measurement noise eta_j^2 = eta_min^2 + softplus(u_j) [B, N, H], u_j from the
+        key's token ("token") or its magnitude m_j = |K_j| / sqrt(2 head_dim) ("magnitude", rotation-invariant)."""
+        c = self.config
+        if c.key_noise == "token":
+            u = self.key_noise_proj(Z_k)                                        # [B, N, H]
+        else:
+            m_j = K.pow(2).mean(dim=(-1, -2)).add(c.epsilon).sqrt()
+            u = self.key_noise_a + self.key_noise_b * m_j
+        return self.eta_min_sq + F.softplus(u.to(p["eta_sq"].dtype))
+
     # ------------------------------------------------------------------
 
     def sde_params(self):
@@ -292,7 +303,9 @@ class MultiheadIsotropicDKAC(nn.Module):
 
     def _frame(self, p, Z_q, Z_k, Z_v, t):
         """Project and rotate into the stationary frame (Phi^-): (cos, sin, Q, K, V, V_rot), shared by forward and
-        the decoding step (dka/decode.py). t: [B|1, N] positions in p's dtype."""
+        the decoding step (dka/decode.py). t: [B|1, N] positions in p's dtype. The returned cos, sin are the values'
+        angles (every update uses them only for the counter-rotation Phi^+ of the aggregate): gamma omega t with
+        config.value_rotation = gamma, the QK angles omega t at gamma = 1."""
         c = self.config
         cos, sin = rotation_angles(p["omega"], t)
         Q = rotate(self._project_in(self.W_q, Z_q), cos, -sin)
@@ -302,6 +315,8 @@ class MultiheadIsotropicDKAC(nn.Module):
             Q = s * Q / Q.pow(2).sum(dim=(-1, -2), keepdim=True).add(c.epsilon).sqrt()
             K = s * K / K.pow(2).sum(dim=(-1, -2), keepdim=True).add(c.epsilon).sqrt()
         V = self._project_in(self.W_v, Z_v)          # current estimate, in its own frame
+        if c.rotate_values and c.value_rotation != 1.0:   # values turn by gamma omega t, decoupled from Q and K
+            cos, sin = rotation_angles(c.value_rotation * p["omega"], t)
         V_rot = rotate(V, cos, -sin) if c.rotate_values else V
         return cos, sin, Q, K, V, V_rot
 
@@ -373,13 +388,7 @@ class MultiheadIsotropicDKAC(nn.Module):
             d_eta = (p["eta_sq"] / (1 + a * key_share) - p["eta_sq"])[:, None]   # [B, 1, N, H]
         # --- Key noise: eta_j^2 = eta_min^2 + softplus(u_j), entering Sigma_n as its change from eta^2 ---
         if c.key_noise:
-            if c.key_noise == "token":
-                u = self.key_noise_proj(Z_k)                                    # [B, N, H]
-            else:                                # m_j = |K_j| / sqrt(2 head_dim), rotation-invariant
-                m_j = K.pow(2).mean(dim=(-1, -2)).add(c.epsilon).sqrt()
-                u = self.key_noise_a + self.key_noise_b * m_j
-            eta_j_sq = self.eta_min_sq + F.softplus(u.to(p["eta_sq"].dtype))
-            d_eta = (eta_j_sq - p["eta_sq"])[:, None]                           # [B, 1, N, H]
+            d_eta = (self._key_noise(p, Z_k, K) - p["eta_sq"])[:, None]         # [B, 1, N, H]
         # --- Query prior: log gamma_i^-2 = log(c_min + softplus(w . z_i + b)) - log eta^2 [B, N, H] ---
         null_q = None
         if self.prior_proj is not None:
@@ -391,8 +400,10 @@ class MultiheadIsotropicDKAC(nn.Module):
                 raise ValueError("return_metadata needs kernel='explicit'")
             tau = self._tau(p, t, 0, N)                             # [H], or [B|1, N, H] with length tempering
             if c.kernel == "triton":
+                from functools import partial
                 from .fused import triton_update                    # imports Triton only when used
-                update = triton_update
+                eta_k = None if d_eta is None else p["eta_sq"] + d_eta[:, 0]   # key_noise: eta_j^2 [B, N, H]
+                update = partial(triton_update, eta_k=eta_k)
             elif c.kernel == "triton_window":
                 from functools import partial
                 from .fused_window import triton_window_update

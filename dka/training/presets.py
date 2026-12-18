@@ -610,10 +610,15 @@ PRESETS.setdefault("M3.b1.pp1024.nl", dict(PRESETS["M3.b1.r1e4"], **_PG, **_PP, 
 # precision and exponential, so that only the pooling differs); stick-breaking as published, + remainder bias and
 # group norm, + RoPE, + DKA's update; RoPE + ALiBi.
 PRESETS.setdefault("K3.lean.F", dict(PRESETS["K3.lean"], dka_variance="frozen"))     # lean DKA, frozen variance
+# Ablation C3 (added 2026-12-17): lean DKA with content-dependent measurement noise, eta_j^2 = e^-5 eta_0^2 +
+# softplus(w . z_j + b) from the key's token (starts at eta^2); K3.lean.etaj explicit, K3.lean.tr.etaj the fused kernel
+PRESETS.setdefault("K3.lean.etaj", dict(PRESETS["K3.lean"], dka_key_noise="token"))
+PRESETS.setdefault("K3.lean.tr.etaj", dict(PRESETS["K3.lean.tr"], dka_key_noise="token"))
 _TRK = dict(task="tracking", num_blocks=1, d_e=128, d_k_total=128, d_v_total=128, n_heads=8, seq_len=512,
             train_batch_size=32, train_lr=1e-3, track_steps=8000, track_seeds=(2025, 2026, 2027),
             track_eval_lengths=(512, 2048), track_eval_seqs=(512, 128), track_eval_batch=(32, 2))
-for _base in ("K3.lean.tr", "K3.lean.F", "D3.b1.r1e4.lean", "B11", "B11.rbgn", "B11.rope", "B11.upd", "B2.rope"):
+for _base in ("K3.lean.tr", "K3.lean.F", "K3.lean.etaj", "D3.b1.r1e4.lean", "B11", "B11.rbgn", "B11.rope", "B11.upd",
+              "B2.rope"):
     PRESETS.setdefault(f"{_base}.trk", dict(PRESETS[_base], **_TRK))
 # Pilot of harder task settings (2026-12-14; the first task left every model within 5% of the oracle): bursty reports
 # (active spells of 32 positions, idle ones of 256 at 2% of the rate), alone, with noise variance 1 and drift time 512,
@@ -629,13 +634,14 @@ for _base in ("K3.lean.tr", "K3.lean.F", "B11", "B2.rope"):
 # 10), seeds 1-5 as t-PatchGNN; measurement times (units of 6 min) as t_measure in every model. .p12p = 1-seed pilot
 _P12 = dict(task="physionet", num_blocks=2, d_e=128, d_k_total=128, d_v_total=128, n_heads=8, train_batch_size=32,
             train_lr=1e-3, p12_seeds=(1, 2, 3, 4, 5), p12_patience=10, p12_max_epochs=200, p12_eval_batch=16)
-for _base in ("K3.lean.tr", "K3.lean.F", "D3.b1.r1e4.lean.tr", "B2.rope", "B1", "B11", "B11.rope"):
+for _base in ("K3.lean.tr", "K3.lean.tr.etaj", "K3.lean.F", "D3.b1.r1e4.lean.tr", "B2.rope", "B1", "B11", "B11.rope"):
     PRESETS.setdefault(f"{_base}.p12", dict(PRESETS[_base], **_P12))
     PRESETS.setdefault(f"{_base}.p12p", dict(PRESETS[_base], **dict(_P12, p12_seeds=(1,))))
 
 # The harder task chosen from the pilot (bursty reports; the gaps to the oracle about doubled for stick-breaking, the
 # noisier or faster-drifting settings narrowed them): <base>.trk2, otherwise as .trk
-for _base in ("K3.lean.tr", "K3.lean.F", "D3.b1.r1e4.lean", "B11", "B11.rbgn", "B11.rope", "B11.upd", "B2.rope"):
+for _base in ("K3.lean.tr", "K3.lean.F", "K3.lean.etaj", "D3.b1.r1e4.lean", "B11", "B11.rbgn", "B11.rope", "B11.upd",
+              "B2.rope"):
     PRESETS.setdefault(f"{_base}.trk2", dict(PRESETS[_base], **dict(_TRK, track_task=_TRK_PILOT["burst"])))
 
 

@@ -21,13 +21,16 @@ from triton.runtime.errors import OutOfResources
 
 @triton.jit
 def _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base, v_base, kn_base, t_base,
-              skn, svn, N, mu, v_inf, s_inf, inv_nu, coef,
+              skn, svn, N, mu, v_inf, s_inf, inv_nu, coef, CS, CB,
               D2: tl.constexpr, DV: tl.constexpr, BLOCK_N: tl.constexpr, CAUSAL: tl.constexpr,
               MASK: tl.constexpr, ROBUST: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr = False,
-              APPROX: tl.constexpr = True, FLAT: tl.constexpr = False, ROWK: tl.constexpr = False):
+              APPROX: tl.constexpr = True, FLAT: tl.constexpr = False, ROWK: tl.constexpr = False,
+              COLK: tl.constexpr = False):
     """One key block: the pair logits and the update of the running maximum and sums. MASK: causal and column masks
     (diagonal blocks, and every block if not causal). ROWK (flat, exponential weight only): inv_nu is a [BLOCK_M]
-    vector, one value per query row (length tempering)."""
+    vector, one value per query row (length tempering). COLK (flat, exponential weight only): each key's precision
+    scale cs_j multiplies R^2 and its log bias cb_j is added to the logit, read from CS, CB [B, H, N]
+    (content-dependent noise, key_noise)."""
     FACTOR: tl.constexpr = CAUSAL and APPROX and not MASK and not PLAIN       # E as an outer product
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, D2)
@@ -38,11 +41,17 @@ def _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
         v = tl.load(V + v_base + offs_n[:, None] * svn + offs_v[None, :], mask=col_ok[:, None], other=0.0)
         k_sq = tl.load(KSQ + kn_base + offs_n, mask=col_ok, other=0.0)
         t_k = tl.load(T + t_base + offs_n, mask=col_ok, other=0.0)
+        if COLK:
+            cs = tl.load(CS + kn_base + offs_n, mask=col_ok, other=1.0)
+            cb = tl.load(CB + kn_base + offs_n, mask=col_ok, other=0.0)
     else:
         k = tl.load(K + k_base + offs_n[:, None] * skn + offs_d[None, :])
         v = tl.load(V + v_base + offs_n[:, None] * svn + offs_v[None, :])
         k_sq = tl.load(KSQ + kn_base + offs_n)
         t_k = tl.load(T + t_base + offs_n)
+        if COLK:
+            cs = tl.load(CS + kn_base + offs_n)
+            cb = tl.load(CB + kn_base + offs_n)
 
     if IEEE:                                                                    # float32 inputs: no TF32
         s = tl.dot(q, tl.trans(k), input_precision="ieee")
@@ -86,12 +95,16 @@ def _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
             # Sigma_n = eta^2 (passed as s_inf) at every lag: x = R^2 inv_nu / eta^2, a constant factor; the constant
             # -log eta^2 is added to the log-sum-exps at the end
             r2 = tl.maximum(k_sq[None, :] + e * e * q_sq[:, None] - 2.0 * e * s, 0.0)
+            if COLK:                                    # the key's precision scale: R^2 / eta_j^2 = cs_j R^2 / eta^2
+                r2 = r2 * cs[None, :]
             if ROBUST:
                 w = log2_e - coef * tl.log2(1.0 + r2 * (inv_nu / s_inf))
             elif ROWK:
                 w = log2_e - ((coef * 1.4426950408889634 / s_inf) * inv_nu)[:, None] * r2
             else:
                 w = log2_e - (coef * 1.4426950408889634 * inv_nu / s_inf) * r2
+            if COLK:                                    # and its log bias (-log eta_j^2 + log eta^2), in log2
+                w = w + (cb * 1.4426950408889634)[None, :]
         elif APPROX:
             e2 = e * e
             sigma = s_inf - v_inf * e2
@@ -124,11 +137,11 @@ def _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
 
 
 @triton.jit
-def _dkac_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, SINF, INVNU, COEF, O, LSE1, LSE2,
+def _dkac_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, SINF, INVNU, COEF, CS, CB, O, LSE1, LSE2,
                     sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sob, soh, son, stb, H, N,
                     D2: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                     CAUSAL: tl.constexpr, ROBUST: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr,
-                    APPROX: tl.constexpr, FLAT: tl.constexpr, ROWK: tl.constexpr):
+                    APPROX: tl.constexpr, FLAT: tl.constexpr, ROWK: tl.constexpr, COLK: tl.constexpr):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -161,16 +174,19 @@ def _dkac_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, SINF, INVNU, COEF, O, LSE1,
         for start_n in range(0, diag, BLOCK_N):
             acc, l1, l2, m_i = _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base,
                                          v_base, kn_base, t_base, skn, svn, N, mu, v_inf, s_inf, inv_nu, coef,
-                                         D2, DV, BLOCK_N, CAUSAL, False, ROBUST, IEEE, PLAIN, APPROX, FLAT, ROWK)
+                                         CS, CB, D2, DV, BLOCK_N, CAUSAL, False, ROBUST, IEEE, PLAIN, APPROX, FLAT,
+                                         ROWK, COLK)
         for start_n in range(diag, tl.minimum(diag + BLOCK_M, N), BLOCK_N):
             acc, l1, l2, m_i = _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base,
                                          v_base, kn_base, t_base, skn, svn, N, mu, v_inf, s_inf, inv_nu, coef,
-                                         D2, DV, BLOCK_N, CAUSAL, True, ROBUST, IEEE, PLAIN, APPROX, FLAT, ROWK)
+                                         CS, CB, D2, DV, BLOCK_N, CAUSAL, True, ROBUST, IEEE, PLAIN, APPROX, FLAT,
+                                         ROWK, COLK)
     else:
         for start_n in range(0, N, BLOCK_N):
             acc, l1, l2, m_i = _fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base,
                                          v_base, kn_base, t_base, skn, svn, N, mu, v_inf, s_inf, inv_nu, coef,
-                                         D2, DV, BLOCK_N, CAUSAL, True, ROBUST, IEEE, PLAIN, APPROX, FLAT, ROWK)
+                                         CS, CB, D2, DV, BLOCK_N, CAUSAL, True, ROBUST, IEEE, PLAIN, APPROX, FLAT,
+                                         ROWK, COLK)
 
     acc = acc / l1[:, None]
     tl.store(O + b * sob + h * soh + offs_m[:, None] * son + offs_v[None, :], acc.to(O.dtype.element_ty),
@@ -219,7 +235,7 @@ def _tune(key, args, N, BH, meta):
 
 
 def fused_forward(q, k, v, t, q_sq, k_sq, consts, robust, causal, config=None, plain=False, approx=True,
-                  flat=False):
+                  flat=False, col=None):
     """
     (o1, lse1, lse2) of the fused forward pass. q, k: [B, H, N, 2D]; v: [B, H, N, Dv] (same dtype); t: [B|1, N];
     q_sq, k_sq: [B, H, N] float32; consts: (mu, v_inf, s_inf, inv_nu, coef), each [H] float32. o1 has v's dtype.
@@ -227,6 +243,7 @@ def fused_forward(q, k, v, t, q_sq, k_sq, consts, robust, causal, config=None, p
     at every lag (flat precision), with eta^2 passed as s_inf (v_inf unused). plain=True (benchmarking
     only): plain softmax attention with scale consts[4] in the same kernel, to separate DKA-C's cost from the kernel's.
     inv_nu (consts[3]) may be [B, H, N] instead of [H], one value per query row (flat, exponential weight only).
+    col = (cs, cb), each [B|1, H, N]: each key's precision scale and log bias (flat, exponential weight only).
     """
     B, H, N, D2 = q.shape
     DV = v.shape[-1]
@@ -236,19 +253,24 @@ def fused_forward(q, k, v, t, q_sq, k_sq, consts, robust, causal, config=None, p
     rowk = consts[3].dim() == 3
     if rowk and (robust or not flat or plain):
         raise ValueError("a per-row inv_nu needs flat=True and the exponential weight")
+    colk = col is not None
+    if colk and (robust or not flat or plain):
+        raise ValueError("per-key precision (col) needs flat=True and the exponential weight")
     consts = [c.to(torch.float32).expand(B, H, N).contiguous() if i == 3 and rowk else c.to(torch.float32).contiguous()
               for i, c in enumerate(consts)]
+    cs, cb = ((x.to(torch.float32).expand(B, H, N).contiguous() for x in col) if colk
+              else (q_sq, q_sq))                                       # dummy pointers when off
     o = torch.empty(B, H, N, DV, device=q.device, dtype=v.dtype)
     lse1 = torch.empty(B, H, N, device=q.device, dtype=torch.float32)
     lse2 = torch.empty_like(lse1)
-    args = (q, k, v, t, q_sq, k_sq, *consts, o, lse1, lse2,
+    args = (q, k, v, t, q_sq, k_sq, *consts, cs, cb, o, lse1, lse2,
             q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
             v.stride(0), v.stride(1), v.stride(2), o.stride(0), o.stride(1), o.stride(2), t.stride(0), H, N)
     meta = dict(D2=D2, DV=DV, CAUSAL=causal, ROBUST=robust, IEEE=q.dtype == torch.float32, PLAIN=plain,
-                APPROX=approx or flat, FLAT=flat, ROWK=rowk)
+                APPROX=approx or flat, FLAT=flat, ROWK=rowk, COLK=colk)
     if config is None:
         key = (N, D2, DV, q.dtype, causal, robust, B * H, torch.cuda.get_device_name(q.device), plain, approx, flat,
-               rowk)
+               rowk, colk)
         config = _TUNED.get(key) or _tune(key, args, N, B * H, meta)
     _launch(config, args, N, B * H, meta)
     return o, lse1, lse2
@@ -291,14 +313,15 @@ def row_dot(a, b):
 
 @triton.jit
 def _lean_bwd_core(q, k, v, do, q_sq, k_sq, t_q, t_k, lse1, r12, dlse1, dlse2, dd, offs_m, offs_n, N, mu2, kappa,
-                   CAUSAL: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr = False,
-                   ROWK: tl.constexpr = False):
+                   cs, cb, CAUSAL: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr = False,
+                   ROWK: tl.constexpr = False, COLK: tl.constexpr = False):
     """
     One tile of the lean backward pass: recomputes the pair terms and returns p (the softmax weights), g_w, g_r2,
     g_s, E, R^2, s and the lag. The weights of the second log-sum-exp are Q = P E r with r = e^{lse1 - lse2} per row,
     so G_w = P (dO . v - D + dlse1 + dlse2 r E) needs one exponential per pair. MASK: causal and bounds masks
     (diagonal tiles and partial blocks); elsewhere every pair of the tile is visible. ROWK: kappa is a [BLOCK_M]
-    vector, one value per query row.
+    vector, one value per query row. COLK: w = log E - kappa cs_j R^2 + cb_j with [BLOCK_N] vectors cs, cb (per-key
+    precision); g_r2 = dL/dR^2 then carries the factor cs_j, and the returned R^2 is the unscaled one.
     """
     if ROWK:
         kappa = kappa[:, None]
@@ -322,7 +345,10 @@ def _lean_bwd_core(q, k, v, do, q_sq, k_sq, t_q, t_k, lse1, r12, dlse1, dlse2, d
         r2 = k_sq[None, :] + e * e * q_sq[:, None] - 2.0 * e * s
         kept = r2 > 0.0
         r2 = tl.where(kept, r2, 0.0)
-        w = log2_e - (kappa * 1.4426950408889634) * r2
+        if COLK:
+            w = log2_e - (kappa * 1.4426950408889634) * (r2 * cs[None, :]) + (cb * 1.4426950408889634)[None, :]
+        else:
+            w = log2_e - (kappa * 1.4426950408889634) * r2
     if MASK:
         keep = (offs_n[None, :] < N) & (offs_m[:, None] < N)
         if CAUSAL:
@@ -335,17 +361,20 @@ def _lean_bwd_core(q, k, v, do, q_sq, k_sq, t_q, t_k, lse1, r12, dlse1, dlse2, d
         g_s = kappa * g_w
     else:
         g_w = p * (dp - dd[:, None] + dlse1[:, None] + (dlse2 * r12)[:, None] * e)
-        g_r2 = tl.where(kept, -kappa * g_w, 0.0)
+        if COLK:
+            g_r2 = tl.where(kept, -kappa * g_w * cs[None, :], 0.0)
+        else:
+            g_r2 = tl.where(kept, -kappa * g_w, 0.0)
         g_s = -2.0 * e * g_r2
     return p, g_w, g_r2, g_s, e, r2, s, lag
 
 
 @triton.jit
-def _lean_bwd_dkdv_block(dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD,
-                         q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, KAPPA,
-                         D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr, CAUSAL: tl.constexpr,
+def _lean_bwd_dkdv_block(dk, dv, dk_sq, p_mu, p_kappa, d_cs, d_cb, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2,
+                         DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, KAPPA,
+                         cs, cb, D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr, CAUSAL: tl.constexpr,
                          MASK: tl.constexpr, IEEE: tl.constexpr, NEED_MU: tl.constexpr, PLAIN: tl.constexpr,
-                         ROWK: tl.constexpr):
+                         ROWK: tl.constexpr, COLK: tl.constexpr):
     offs_m = start_m + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, D2)
     offs_v = tl.arange(0, DVD)
@@ -365,7 +394,8 @@ def _lean_bwd_dkdv_block(dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, L
     else:
         kappa_q = kappa
     p, g_w, g_r2, g_s, e, r2, s, lag = _lean_bwd_core(q, k, v, do, q_sq, k_sq, t_q, t_k, lse1, r12, dlse1, dlse2, dd,
-                                                      offs_m, offs_n, N, mu2, kappa_q, CAUSAL, MASK, IEEE, PLAIN, ROWK)
+                                                      offs_m, offs_n, N, mu2, kappa_q, cs, cb, CAUSAL, MASK, IEEE,
+                                                      PLAIN, ROWK, COLK)
     if IEEE:
         dv += tl.dot(tl.trans(p), do, input_precision="ieee")
         dk += tl.dot(tl.trans(g_s), q, input_precision="ieee")
@@ -374,21 +404,26 @@ def _lean_bwd_dkdv_block(dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, L
         dk += tl.dot(tl.trans(g_s.to(q.dtype)), q)
     if not PLAIN:
         dk_sq += tl.sum(g_r2, 0)
+        if COLK:                     # per key: dcb_j = sum_i G_w, dcs_j = -sum_i G_w kappa_i R^2
+            k2 = kappa_q[:, None] if ROWK else kappa_q
+            d_cs += tl.sum(-g_w * k2 * r2, 0)
+            d_cb += tl.sum(g_w, 0)
+            r2 = r2 * cs[None, :]                # kappa's gradient sees cs_j R^2
         if not ROWK:
             p_kappa += tl.sum(-g_w * r2, 0)
         if NEED_MU:                  # mu is learned only with learn_decay
             g_loge = g_w + (dlse2 * r12)[:, None] * p * e + e * g_r2 * (2.0 * e * q_sq[:, None] - 2.0 * s)
             p_mu += tl.sum(-g_loge * lag, 0)
-    return dk, dv, dk_sq, p_mu, p_kappa
+    return dk, dv, dk_sq, p_mu, p_kappa, d_cs, d_cb
 
 
 @triton.jit
-def _lean_bwd_dkdv(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, KAPPA,
-                   DK, DV, DKSQ, PMU, PKAPPA,
+def _lean_bwd_dkdv(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, KAPPA, CS, CB,
+                   DK, DV, DKSQ, PMU, PKAPPA, DCS, DCB,
                    sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdb, sdh, sdn, stb, H, N, NKB,
                    D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                    CAUSAL: tl.constexpr, IEEE: tl.constexpr, NEED_MU: tl.constexpr, PLAIN: tl.constexpr = False,
-                   ROWK: tl.constexpr = False):
+                   ROWK: tl.constexpr = False, COLK: tl.constexpr = False):
     pid_n = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -406,6 +441,12 @@ def _lean_bwd_dkdv(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, K
         kappa = 0.0                  # per query row, loaded in each block
     else:
         kappa = tl.load(KAPPA + h)
+    if COLK:                         # this key block's precision scales and log biases
+        cs = tl.load(CS + bh * N + offs_n, mask=col_ok, other=1.0)
+        cb = tl.load(CB + bh * N + offs_n, mask=col_ok, other=0.0)
+    else:
+        cs = 1.0
+        cb = 0.0
     q_base, do_base, n_base, t_base = b * sqb + h * sqh, b * sdb + h * sdh, bh * N, b * stb
 
     dk = tl.zeros([BLOCK_N, D2], dtype=tl.float32)
@@ -413,6 +454,8 @@ def _lean_bwd_dkdv(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, K
     dk_sq = tl.zeros([BLOCK_N], dtype=tl.float32)
     p_mu = tl.zeros([BLOCK_N], dtype=tl.float32)
     p_kappa = tl.zeros([BLOCK_N], dtype=tl.float32)
+    d_cs = tl.zeros([BLOCK_N], dtype=tl.float32)
+    d_cb = tl.zeros([BLOCK_N], dtype=tl.float32)
 
     n0 = pid_n * BLOCK_N
     if CAUSAL and n0 + BLOCK_N <= N:
@@ -420,22 +463,22 @@ def _lean_bwd_dkdv(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, K
         lo = (n0 // BLOCK_M) * BLOCK_M
         diag_end = tl.minimum(((n0 + BLOCK_N + BLOCK_M - 1) // BLOCK_M) * BLOCK_M, N)
         for start_m in range(lo, diag_end, BLOCK_M):
-            dk, dv, dk_sq, p_mu, p_kappa = _lean_bwd_dkdv_block(
-                dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD, q_base, do_base,
-                n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, KAPPA, D2, DVD, BLOCK_M, CAUSAL,
-                True, IEEE, NEED_MU, PLAIN, ROWK)
+            dk, dv, dk_sq, p_mu, p_kappa, d_cs, d_cb = _lean_bwd_dkdv_block(
+                dk, dv, dk_sq, p_mu, p_kappa, d_cs, d_cb, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD, q_base,
+                do_base, n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, KAPPA, cs, cb, D2, DVD,
+                BLOCK_M, CAUSAL, True, IEEE, NEED_MU, PLAIN, ROWK, COLK)
         for start_m in range(diag_end, N, BLOCK_M):
-            dk, dv, dk_sq, p_mu, p_kappa = _lean_bwd_dkdv_block(
-                dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD, q_base, do_base,
-                n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, KAPPA, D2, DVD, BLOCK_M, CAUSAL,
-                False, IEEE, NEED_MU, PLAIN, ROWK)
+            dk, dv, dk_sq, p_mu, p_kappa, d_cs, d_cb = _lean_bwd_dkdv_block(
+                dk, dv, dk_sq, p_mu, p_kappa, d_cs, d_cb, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD, q_base,
+                do_base, n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, KAPPA, cs, cb, D2, DVD,
+                BLOCK_M, CAUSAL, False, IEEE, NEED_MU, PLAIN, ROWK, COLK)
     else:                            # non-causal, or the last (partial) key block: masks throughout
         lo = (n0 // BLOCK_M) * BLOCK_M if CAUSAL else 0
         for start_m in range(lo, N, BLOCK_M):
-            dk, dv, dk_sq, p_mu, p_kappa = _lean_bwd_dkdv_block(
-                dk, dv, dk_sq, p_mu, p_kappa, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD, q_base, do_base,
-                n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, KAPPA, D2, DVD, BLOCK_M, CAUSAL,
-                True, IEEE, NEED_MU, PLAIN, ROWK)
+            dk, dv, dk_sq, p_mu, p_kappa, d_cs, d_cb = _lean_bwd_dkdv_block(
+                dk, dv, dk_sq, p_mu, p_kappa, d_cs, d_cb, start_m, Q, DO, QSQ, T, LSE1, LSE2, DLSE1, DLSE2, DD, q_base,
+                do_base, n_base, t_base, sqn, sdn, k, v, k_sq, t_k, offs_n, N, mu2, kappa, KAPPA, cs, cb, D2, DVD,
+                BLOCK_M, CAUSAL, True, IEEE, NEED_MU, PLAIN, ROWK, COLK)
 
     dk += 2.0 * k.to(tl.float32) * dk_sq[:, None]           # the |k|^2 term of the pair gradients, fused
     tl.store(DK + b * skb + h * skh + offs_n[:, None] * skn + offs_d[None, :], dk.to(DK.dtype.element_ty),
@@ -445,13 +488,17 @@ def _lean_bwd_dkdv(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, K
     tl.store(DKSQ + bh * N + offs_n, dk_sq, mask=col_ok)
     tl.store(PMU + bh * NKB + pid_n, tl.sum(tl.where(col_ok, p_mu, 0.0), 0))
     tl.store(PKAPPA + bh * NKB + pid_n, tl.sum(tl.where(col_ok, p_kappa, 0.0), 0))
+    if COLK:
+        tl.store(DCS + bh * N + offs_n, d_cs, mask=col_ok)
+        tl.store(DCB + bh * N + offs_n, d_cb, mask=col_ok)
 
 
 @triton.jit
 def _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base, t_base, skn, svn, q, do, q_sq, t_q,
-                       lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa, dkap,
+                       lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, kappa, dkap, CS, CB,
                        D2: tl.constexpr, DVD: tl.constexpr, BLOCK_N: tl.constexpr, CAUSAL: tl.constexpr,
-                       MASK: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr, ROWK: tl.constexpr):
+                       MASK: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr, ROWK: tl.constexpr,
+                       COLK: tl.constexpr):
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, D2)
     offs_v = tl.arange(0, DVD)
@@ -460,24 +507,34 @@ def _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base,
     v = tl.load(V + v_base + offs_n[:, None] * svn + offs_v[None, :], mask=col_ok[:, None], other=0.0)
     k_sq = tl.load(KSQ + n_base + offs_n, mask=col_ok, other=0.0)
     t_k = tl.load(T + t_base + offs_n, mask=col_ok, other=0.0)
+    if COLK:
+        cs = tl.load(CS + n_base + offs_n, mask=col_ok, other=1.0)
+        cb = tl.load(CB + n_base + offs_n, mask=col_ok, other=0.0)
+    else:
+        cs = 1.0
+        cb = 0.0
     p, g_w, g_r2, g_s, e, r2, s, lag = _lean_bwd_core(q, k, v, do, q_sq, k_sq, t_q, t_k, lse1, r12, dlse1, dlse2, dd,
-                                                      offs_m, offs_n, N, mu2, kappa, CAUSAL, MASK, IEEE, PLAIN, ROWK)
+                                                      offs_m, offs_n, N, mu2, kappa, cs, cb, CAUSAL, MASK, IEEE, PLAIN,
+                                                      ROWK, COLK)
     if IEEE:
         dq += tl.dot(g_s, k, input_precision="ieee")
     else:
         dq += tl.dot(g_s.to(k.dtype), k)
     if not PLAIN:
         dq_sq += tl.sum(g_r2 * e * e, 1)
-    if ROWK:                         # dkappa_i = -sum_j G_w R^2, whole rows in this program
+    if ROWK:                         # dkappa_i = -sum_j G_w R^2 (cs_j R^2 per key), whole rows in this program
+        if COLK:
+            r2 = r2 * cs[None, :]
         dkap += tl.sum(-g_w * r2, 1)
     return dq, dq_sq, dkap
 
 
 @triton.jit
-def _lean_bwd_dq(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, KAPPA, DQ, DQSQ, DKAPPA,
+def _lean_bwd_dq(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, KAPPA, CS, CB, DQ, DQSQ, DKAPPA,
                  sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdb, sdh, sdn, stb, H, N,
                  D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                 CAUSAL: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr = False, ROWK: tl.constexpr = False):
+                 CAUSAL: tl.constexpr, IEEE: tl.constexpr, PLAIN: tl.constexpr = False, ROWK: tl.constexpr = False,
+                 COLK: tl.constexpr = False):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -511,16 +568,19 @@ def _lean_bwd_dq(Q, K, V, T, QSQ, KSQ, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, KAP
         for start_n in range(0, diag, BLOCK_N):
             dq, dq_sq, dkap = _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base, t_base,
                                                  skn, svn, q, do, q_sq, t_q, lse1, r12, dlse1, dlse2, dd, offs_m, N,
-                                                 mu2, kappa, dkap, D2, DVD, BLOCK_N, CAUSAL, False, IEEE, PLAIN, ROWK)
+                                                 mu2, kappa, dkap, CS, CB, D2, DVD, BLOCK_N, CAUSAL, False, IEEE,
+                                                 PLAIN, ROWK, COLK)
         for start_n in range(diag, tl.minimum(diag + BLOCK_M, N), BLOCK_N):
             dq, dq_sq, dkap = _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base, t_base,
                                                  skn, svn, q, do, q_sq, t_q, lse1, r12, dlse1, dlse2, dd, offs_m, N,
-                                                 mu2, kappa, dkap, D2, DVD, BLOCK_N, CAUSAL, True, IEEE, PLAIN, ROWK)
+                                                 mu2, kappa, dkap, CS, CB, D2, DVD, BLOCK_N, CAUSAL, True, IEEE,
+                                                 PLAIN, ROWK, COLK)
     else:
         for start_n in range(0, N, BLOCK_N):
             dq, dq_sq, dkap = _lean_bwd_dq_block(dq, dq_sq, start_n, K, V, KSQ, T, k_base, v_base, n_base, t_base,
                                                  skn, svn, q, do, q_sq, t_q, lse1, r12, dlse1, dlse2, dd, offs_m, N,
-                                                 mu2, kappa, dkap, D2, DVD, BLOCK_N, CAUSAL, True, IEEE, PLAIN, ROWK)
+                                                 mu2, kappa, dkap, CS, CB, D2, DVD, BLOCK_N, CAUSAL, True, IEEE,
+                                                 PLAIN, ROWK, COLK)
 
     dq += 2.0 * q.to(tl.float32) * dq_sq[:, None]           # the |q|^2 term, fused
     tl.store(DQ + b * sqb + h * sqh + offs_m[:, None] * sqn + offs_d[None, :], dq.to(DQ.dtype.element_ty),
@@ -552,11 +612,13 @@ def _time_launch(fn, reps=10):
 
 
 def lean_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do, dlse1, dlse2, causal, config=None, need_mu=True,
-                  plain=False):
+                  plain=False, col=None):
     """
     Gradients (dq, dk, dv, dmu, dkappa) of the lean fused update (w = log E - kappa R^2): q, k: [B, H, N, 2D]; v, o, do:
     [B, H, N, Dv]; lse1, lse2 (the kernel's, without -log eta^2), dlse1, dlse2: [B, H, N]; mu: [H]; kappa: [H], or
-    [B, H, N] (one value per query row; dkappa then has that shape).
+    [B, H, N] (one value per query row; dkappa then has that shape). col = (cs, cb), each [B|1, H, N]: per-key
+    precision scale and log bias (w = log E - kappa cs_j R^2 + cb_j); the gradients (dcs, dcb) [B, H, N] are then
+    appended to the returns.
     config: ((BLOCK_M, BLOCK_N, num_warps, num_stages) of the dK/dV kernel, the same of the dQ kernel); else each is
     tuned per shape on first use.
     """
@@ -572,10 +634,13 @@ def lean_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do, dlse1, dlse2, causal
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     dq_sq, dk_sq = torch.empty_like(q_sq), torch.empty_like(k_sq)
     dkappa_row = torch.empty_like(q_sq) if rowk else dq_sq          # a dummy pointer when kappa is per head
+    colk = col is not None
+    cs, cb = ((x.float().expand(B, H, N).contiguous() for x in col) if colk else (q_sq, q_sq))   # dummies when off
+    dcs, dcb = (torch.empty_like(q_sq), torch.empty_like(q_sq)) if colk else (dq_sq, dq_sq)
     strides = (q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
                v.stride(0), v.stride(1), v.stride(2), do.stride(0), do.stride(1), do.stride(2), t.stride(0), H, N)
-    common = (q, k, v, t, q_sq, k_sq, do, lse1, lse2, dlse1, dlse2, dd, mu, kappa)
-    meta = dict(D2=D2, DVD=DV, CAUSAL=causal, IEEE=ieee, PLAIN=plain, ROWK=rowk)
+    common = (q, k, v, t, q_sq, k_sq, do, lse1, lse2, dlse1, dlse2, dd, mu, kappa, cs, cb)
+    meta = dict(D2=D2, DVD=DV, CAUSAL=causal, IEEE=ieee, PLAIN=plain, ROWK=rowk, COLK=colk)
     partials = {}
     need_mu = bool(need_mu)
 
@@ -584,8 +649,8 @@ def lean_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do, dlse1, dlse2, causal
         nkb = triton.cdiv(N, bn)
         p_mu = torch.empty(B * H, nkb, device=q.device, dtype=torch.float32)
         p_kappa = torch.empty_like(p_mu)
-        _lean_bwd_dkdv[(nkb, B * H)](*common, dk, dv, dk_sq, p_mu, p_kappa, *strides, nkb, BLOCK_M=bm, BLOCK_N=bn,
-                                     num_warps=nw, num_stages=ns, NEED_MU=need_mu, **meta)
+        _lean_bwd_dkdv[(nkb, B * H)](*common, dk, dv, dk_sq, p_mu, p_kappa, dcs, dcb, *strides, nkb, BLOCK_M=bm,
+                                     BLOCK_N=bn, num_warps=nw, num_stages=ns, NEED_MU=need_mu, **meta)
         partials["mu"], partials["kappa"] = p_mu, p_kappa
 
     def run_dq(cfg):
@@ -594,7 +659,7 @@ def lean_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do, dlse1, dlse2, causal
                                                   num_warps=nw, num_stages=ns, **meta)
 
     if config is None:
-        key = (N, D2, DV, q.dtype, causal, B * H, torch.cuda.get_device_name(q.device), need_mu, plain, rowk)
+        key = (N, D2, DV, q.dtype, causal, B * H, torch.cuda.get_device_name(q.device), need_mu, plain, rowk, colk)
         if key not in _TUNED_BWD:
             best = []
             for run in (run_dkdv, run_dq):
@@ -614,50 +679,62 @@ def lean_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do, dlse1, dlse2, causal
     p_mu, p_kappa = partials["mu"], partials["kappa"]
     dmu = p_mu.view(B, H, -1).sum(dim=(0, 2)) if need_mu else torch.zeros_like(mu)
     dkappa = dkappa_row if rowk else p_kappa.view(B, H, -1).sum(dim=(0, 2))
+    if colk:
+        return dq, dk, dv, dmu, dkappa, dcs, dcb
     return dq, dk, dv, dmu, dkappa
 
 
 class FusedLean(torch.autograd.Function):
     """(o1, lse1, lse2) of the lean update, w = log E - kappa R^2 (without the constant -log eta^2), with the Triton
     forward and backward. Inputs q, k, v [B, H, N, 2D | Dv] (one dtype), t [B|1, N], mu [H], kappa [H] or
-    [B|1, H, N] (per query row: length tempering)."""
+    [B|1, H, N] (per query row: length tempering); optionally cs, cb [B|1, H, N], each key's precision scale and log
+    bias, w = log E - kappa cs_j R^2 + cb_j (content-dependent noise)."""
 
     @staticmethod
-    def forward(ctx, q, k, v, t, mu, kappa, causal):
+    def forward(ctx, q, k, v, t, mu, kappa, causal, cs=None, cb=None):
         q_sq, k_sq = row_dot(q, q), row_dot(k, k)
         one, zero = torch.ones_like(mu, dtype=torch.float32), torch.zeros_like(mu, dtype=torch.float32)
-        o, lse1, lse2 = fused_forward(q, k, v, t, q_sq, k_sq, (mu, zero, one, kappa, one), False, causal, flat=True)
-        ctx.save_for_backward(q, k, v, t, mu, kappa, o, lse1, lse2)
-        ctx.causal = causal
+        col = None if cs is None else (cs, cb)
+        o, lse1, lse2 = fused_forward(q, k, v, t, q_sq, k_sq, (mu, zero, one, kappa, one), False, causal, flat=True,
+                                      col=col)
+        ctx.save_for_backward(q, k, v, t, mu, kappa, o, lse1, lse2, *(() if cs is None else (cs, cb)))
+        ctx.causal, ctx.colk = causal, cs is not None
         return o, lse1, lse2
 
     @staticmethod
     def backward(ctx, do, dlse1, dlse2):
-        q, k, v, t, mu, kappa, o, lse1, lse2 = ctx.saved_tensors
+        q, k, v, t, mu, kappa, o, lse1, lse2, *col = ctx.saved_tensors
         do = torch.zeros_like(o) if do is None else do
         dlse1 = torch.zeros_like(lse1) if dlse1 is None else dlse1
         dlse2 = torch.zeros_like(lse2) if dlse2 is None else dlse2
         need_mu = ctx.needs_input_grad[4]
-        dq, dk, dv, dmu, dkappa = lean_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do.to(o.dtype), dlse1, dlse2,
-                                                ctx.causal, need_mu=need_mu)
+        grads = lean_backward(q, k, v, t, mu, kappa, o, lse1, lse2, do.to(o.dtype), dlse1, dlse2, ctx.causal,
+                              need_mu=need_mu, col=col or None)
+        dq, dk, dv, dmu, dkappa = grads[:5]
         if dkappa.shape != kappa.shape:                                 # kappa [1, H, N] broadcast over the batch
             dkappa = dkappa.sum(dim=0, keepdim=True)
-        return dq, dk, dv, None, dmu.to(mu.dtype) if need_mu else None, dkappa.to(kappa.dtype), None
+        dcs = dcb = None
+        if ctx.colk:                                                    # cs, cb [1, H, N] broadcast over the batch
+            dcs, dcb = (g.sum(dim=0, keepdim=True) if g.shape != x.shape else g for g, x in zip(grads[5:], col))
+            dcs, dcb = dcs.to(col[0].dtype), dcb.to(col[1].dtype)
+        return dq, dk, dv, None, dmu.to(mu.dtype) if need_mu else None, dkappa.to(kappa.dtype), None, dcs, dcb
 
 
 
 @torch.compiler.disable      # the Triton launches and the tuner stay outside an enclosing torch.compile
-def _lean_call(q, k, v, t, mu, kappa, causal):
-    return FusedLean.apply(q, k, v, t, mu, kappa, causal)
+def _lean_call(q, k, v, t, mu, kappa, causal, cs=None, cb=None):
+    return FusedLean.apply(q, k, v, t, mu, kappa, causal, cs, cb)
 
 
-def triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
+def triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True, eta_k=None):
     """
     The layer's dV (and step) through the fused kernel, lean variant (flat precision, exponential weight): the logit
     -log eta^2 + log E - tau R^2 / (nu eta^2), i.e. kappa = tau / (nu eta^2) in the kernel and -log eta^2 added to both
     log-sum-exps before the null slot is combined. flex_update's interface; q, k, v enter the kernel in the autocast
     dtype (bf16 under autocast), everything else is float32. tau: [H], or [B|1, N, H] with length tempering (one
-    kappa per query row).
+    kappa per query row). eta_k [B, N, H]: each key's measurement noise eta_j^2 (key_noise), entering as the key's
+    precision scale cs_j = eta^2 / eta_j^2 and log bias cb_j = log(eta^2 / eta_j^2), so that the logit is
+    -log eta_j^2 + log E - tau R^2 / (nu eta_j^2), as the explicit layer's.
     """
     from .flex import combine, null_logit
     B, N, H, D, _ = Q.shape
@@ -672,7 +749,11 @@ def triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True):
     kappa = (tau.to(f32) if tau is not None else torch.ones_like(nu)) / (nu * eta)
     if kappa.dim() == 3:                                                             # [B|1, N, H] -> [B|1, H, N]
         kappa = kappa.transpose(1, 2).contiguous()
-    o1, lse1, lse2 = _lean_call(q, k, v, t.to(torch.float32), p["mu"].to(f32), kappa, causal)
+    cs = cb = None
+    if eta_k is not None:                                                            # [B, N, H] -> [B, H, N]
+        cb = (torch.log(eta) - torch.log(eta_k.to(f32))).transpose(1, 2).contiguous()
+        cs = torch.exp(cb)
+    o1, lse1, lse2 = _lean_call(q, k, v, t.to(torch.float32), p["mu"].to(f32), kappa, causal, cs, cb)
     shift = -torch.log(eta)                                                          # [H]
     o1 = o1.to(f32).transpose(1, 2).reshape(B, N, H, D, 2)
     lse1, lse2 = lse1.transpose(1, 2) + shift, lse2.transpose(1, 2) + shift          # [B, N, H]

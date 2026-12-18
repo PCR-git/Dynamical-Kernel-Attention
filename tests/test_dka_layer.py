@@ -799,6 +799,150 @@ def test_triton_layer_gpu():
                           a.grad.double() / a.grad.abs().max().clamp_min(1e-12), 1e-4)
 
 
+def test_value_rotation():
+    """value_rotation gamma (the values turn by gamma omega t, Q and K by omega t): gamma = 1 is the default layer and
+    gamma = 0 the layer without value rotation; in between the output depends on the times only through lags (a common
+    shift of every time changes nothing: a value carried from j to i turns by gamma omega (t_i - t_j)) and differs from
+    both ends; also with the linear transition."""
+    x, t = inputs(N=9, seed=3)
+    for extra in (dict(), dict(transition_dt=0.7)):
+        full, none = make_layer(seed=2, **extra), make_layer(seed=2, rotate_values=False, **extra)
+        g1, g0 = make_layer(seed=2, value_rotation=1.0, **extra), make_layer(seed=2, value_rotation=0.0, **extra)
+        half = make_layer(seed=2, value_rotation=0.5, **extra)
+        for m in (none, g1, g0, half):
+            m.load_state_dict(full.state_dict())
+        close(g1(x, t_measure=t)[0], full(x, t_measure=t)[0], 1e-12)
+        close(g0(x, t_measure=t)[0], none(x, t_measure=t)[0], 1e-12)
+        out = half(x, t_measure=t)[0]
+        close(half(x, t_measure=t + 37.25)[0], out, 1e-10)
+        assert (out - full(x, t_measure=t)[0]).abs().max() > 1e-4
+        assert (out - none(x, t_measure=t)[0]).abs().max() > 1e-4
+    for bad in (dict(value_rotation=1.5), dict(value_rotation=-0.1), dict(value_rotation=0.5, rotate_values=False)):
+        try:
+            DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=D, **bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+
+
+def test_triton_value_rotation_gpu():
+    """value_rotation = 0.5 through kernel='triton' equals the explicit layer (float32), outputs and every parameter
+    gradient, regular and irregular positions. GPU only."""
+    try:
+        assert torch.cuda.device_count() > 0
+        import dka.fused  # noqa: F401
+    except Exception:
+        print("        (skipped: no GPU or Triton)")
+        return
+    lean = dict(flat_precision=True, robust_weight=False, temperature=True, value_rotation=0.5)
+    x, t = inputs(N=150)
+    x, t = x.float().cuda(), t.float().cuda()
+    for t_m in (None, t):
+        torch.manual_seed(0)
+        ref = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean)).cuda()
+        fast = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean,
+                                               kernel="triton")).cuda()
+        with torch.no_grad():
+            ref.sigma_raw.add_(1.0)
+        fast.load_state_dict(ref.state_dict())
+        o_r, _ = ref(x, t_measure=t_m)
+        o_f, _ = fast(x, t_measure=t_m)
+        close(o_f.double(), o_r.double(), 2e-5)
+        o_r.square().mean().backward()
+        o_f.square().mean().backward()
+        for (n, a), (_, b) in zip(ref.named_parameters(), fast.named_parameters()):
+            if a.grad is not None:
+                close(b.grad.double() / a.grad.abs().max().clamp_min(1e-12),
+                      a.grad.double() / a.grad.abs().max().clamp_min(1e-12), 1e-4)
+
+
+def _dense_lean(q, k, v, t, mu, kappa, cs, cb, causal):
+    """The lean update's (o1, lse1, lse2) computed densely: w = log E - kappa cs_j R^2 + cb_j, R^2 = |k_j - E q_i|^2,
+    o1 = softmax(w) v, lse1 = logsumexp(w), lse2 = logsumexp(w + log E) (q, k [B, H, N, 2D], v [B, H, N, Dv])."""
+    lag = t[:, None, :, None] - t[:, None, None, :]                               # [B, 1, N, N]
+    lag = lag.clamp_min(0) if causal else lag.abs()
+    log_e = -mu[None, :, None, None] * lag
+    e = log_e.exp()
+    r2 = ((k[:, :, None] - e[..., None] * q[:, :, :, None]) ** 2).sum(-1)       # [B, H, N, N]
+    kap = kappa[None, :, None, None] if kappa.dim() == 1 else kappa[..., None]
+    w = log_e - kap * cs[:, :, None, :] * r2 + cb[:, :, None, :]
+    if causal:
+        n = t.shape[1]
+        w = w.masked_fill(torch.ones(n, n, dtype=torch.bool).triu(1).to(w.device), float("-inf"))
+    return torch.softmax(w, -1) @ v, torch.logsumexp(w, -1), torch.logsumexp(w + log_e, -1)
+
+
+def test_fused_lean_key_precision_gpu():
+    """FusedLean with per-key precision scales cs_j and log biases cb_j (content-dependent noise) against the dense
+    update in float64: outputs and the gradients of q, k, v, mu, kappa, cs and cb, causal and not, irregular times, a
+    length that is not a multiple of the block size; also with a per-row kappa (length tempering). GPU only."""
+    try:
+        assert torch.cuda.device_count() > 0
+        from dka.fused import FusedLean
+    except Exception:
+        print("        (skipped: no GPU or Triton)")
+        return
+    g = torch.Generator().manual_seed(1)
+    B, H, N = 2, 3, 150
+    q0, k0, v0 = (0.4 * torch.randn(B, H, N, 32, generator=g) for _ in range(3))
+    mu0 = torch.tensor([0.1, 0.4, 0.7])
+    cs0 = torch.exp(0.5 * torch.randn(B, H, N, generator=g))
+    cb0 = torch.log(cs0) + 0.3 * torch.randn(B, H, N, generator=g)                # (the layer ties cb = log cs)
+    w = [torch.randn(B, H, N, 32, generator=g), torch.randn(B, H, N, generator=g), torch.randn(B, H, N, generator=g)]
+    t = torch.cumsum(0.4 + torch.rand(B, N, generator=g), 1)
+    for kappa0 in (torch.tensor([0.05, 0.2, 0.1]), 0.05 + 0.2 * torch.rand(B, H, N, generator=g)):
+        for causal in (True, False):
+            ref_in = [x.double().clone().requires_grad_() for x in (q0, k0, v0, mu0, kappa0, cs0, cb0)]
+            outs_r = _dense_lean(*ref_in[:3], t.double(), *ref_in[3:], causal)
+            sum((o * wi.double()).sum() for o, wi in zip(outs_r, w)).backward()
+            gpu_in = [x.cuda().clone().requires_grad_() for x in (q0, k0, v0, mu0, kappa0, cs0, cb0)]
+            outs_f = FusedLean.apply(*gpu_in[:3], t.cuda(), gpu_in[3], gpu_in[4], causal, gpu_in[5], gpu_in[6])
+            for a, r in zip(outs_f, outs_r):
+                close(a.double().cpu(), r.detach(), 1e-4)
+            sum((o * wi.cuda()).sum() for o, wi in zip(outs_f, w)).backward()
+            for a, r in zip(gpu_in, ref_in):
+                close(a.grad.double().cpu() / r.grad.abs().max(), r.grad / r.grad.abs().max(), 1e-4)
+
+
+def test_triton_key_noise_gpu():
+    """DKA-C with content-dependent noise (key_noise, ablation C3) through kernel='triton' equals the explicit layer in
+    float32, outputs and every parameter gradient (the noise projection's included): token and magnitude noise,
+    regular, irregular and non-causal positions, with temperature and with length tempering. GPU only."""
+    try:
+        assert torch.cuda.device_count() > 0
+        import dka.fused  # noqa: F401
+    except Exception:
+        print("        (skipped: no GPU or Triton)")
+        return
+    lean = dict(flat_precision=True, robust_weight=False)
+    x, t = inputs(N=150)
+    x, t = x.float().cuda(), t.float().cuda()
+    for kw in (dict(temperature=True, key_noise="token"), dict(temperature=True, key_noise="magnitude"),
+               dict(temperature=True, key_noise="token", length_temper="all")):
+        for t_m, causal in ((None, True), (t, True), (t, False)):
+            torch.manual_seed(0)
+            ref = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean, **kw)).cuda()
+            fast = MultiheadIsotropicDKAC(DKACConfig(d_model=D_MODEL, n_heads=H, head_dim=16, **lean, **kw,
+                                                   kernel="triton")).cuda()
+            with torch.no_grad():                    # move eta_j^2 off its init so that every key's noise differs
+                if ref.key_noise_proj is not None:
+                    ref.key_noise_proj.weight.normal_(0, 0.5)
+                else:
+                    ref.key_noise_b.normal_(0, 1.0)
+                ref.sigma_raw.add_(1.0)
+                ref.log_tau.copy_(torch.tensor([0.3, -0.2, 0.5]))
+            fast.load_state_dict(ref.state_dict())
+            o_r, _ = ref(x, t_measure=t_m, causal=causal)
+            o_f, _ = fast(x, t_measure=t_m, causal=causal)
+            close(o_f.double(), o_r.double(), 2e-5)
+            o_r.square().mean().backward()
+            o_f.square().mean().backward()
+            for (n, a), (_, b) in zip(ref.named_parameters(), fast.named_parameters()):
+                if a.grad is not None:
+                    close(b.grad.double() / a.grad.abs().max().clamp_min(1e-12),
+                          a.grad.double() / a.grad.abs().max().clamp_min(1e-12), 1e-4)
+
+
 def test_length_prior():
     """length_prior adds log m_eff,i (i + 1, or N if not causal) to the static heads' null logit: with r = S_i / gamma^-2
     of the same layer without it, the step becomes r / (m_eff + r) in the static head and is unchanged in the others;

@@ -43,6 +43,8 @@ def test_presets_build_dka_layers():
               "K3.lean": dict(variance="adjoint", flat_precision=True, robust_weight=False),
               "K3.lean.tr": dict(flat_precision=True, robust_weight=False, kernel="triton"),
               "K3.lean.F": dict(variance="frozen", flat_precision=True, robust_weight=False),
+              "K3.lean.etaj": dict(variance="adjoint", flat_precision=True, robust_weight=False, key_noise="token"),
+              "K3.lean.tr.etaj": dict(flat_precision=True, robust_weight=False, kernel="triton", key_noise="token"),
               "K3.exp": dict(variance="adjoint", robust_weight=False),
               "K3.flat": dict(variance="adjoint", flat_precision=True)}
     for preset in K_PRESETS:

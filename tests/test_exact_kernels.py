@@ -164,9 +164,11 @@ def test_frozen_scan_matches_loop():
              else torch.cumsum(torch.rand(2, M, generator=g, dtype=F64) * 3, 1))
         eta = (torch.rand(H, generator=g, dtype=F64) * 3 + 0.01).requires_grad_()
         mu_bar, v1 = step_noise(MU, V_INF, t)
-        a, b = frozen_predicted_variance(mu_bar, v1, V_INF, eta), frozen_predicted_variance_loop(mu_bar, v1, V_INF, eta)
-        close(a, b, 1e-12)
-        close(torch.autograd.grad(a.log().sum(), eta)[0], torch.autograd.grad(b.log().sum(), eta)[0], 1e-10)
+        eta_k = (torch.rand(2, M, H, generator=g, dtype=F64) * 3 + 0.01).requires_grad_()   # per key (key_noise)
+        for e in (eta, eta_k):
+            a, b = frozen_predicted_variance(mu_bar, v1, V_INF, e), frozen_predicted_variance_loop(mu_bar, v1, V_INF, e)
+            close(a, b, 1e-12)
+            close(torch.autograd.grad(a.log().sum(), e)[0], torch.autograd.grad(b.log().sum(), e)[0], 1e-10)
 
 
 def test_gradients():

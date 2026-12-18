@@ -322,6 +322,71 @@ def test_triton_layer():
             close(grads[1][n], grads[0][n], 2e-3)
 
 
+def test_triton_layer_key_noise():
+    """Content-dependent noise (key_noise, ablation C3) through the fused kernel equals the explicit layer in float32:
+    output and the gradients of every parameter (the noise projection's included), token and magnitude noise, regular
+    and irregular positions, with a moderate and a wide spread of eta_j^2 (the latter reaching the log R clamp)."""
+    if not torch.cuda.is_available():
+        print("  (no GPU, skipped)")
+        return
+    import dataclasses
+    for key_noise, spread in (("token", 0.5), ("token", 3.0), ("magnitude", 1.0)):
+        for irregular in (False, True):
+            ref = lean_layer(seed=14, mu=(0.05, 0.3, 1.0), head_dim=8, key_noise=key_noise).float()
+            with torch.no_grad():                    # eta_j^2 off its init: every key's noise differs
+                if ref.key_noise_proj is not None:
+                    ref.key_noise_proj.weight.normal_(0, spread / D_MODEL ** 0.5)
+                else:
+                    ref.key_noise_b.normal_(0, spread)
+            ref = ref.cuda()
+            fused = MultiheadIsotropicDKA(dataclasses.replace(ref.config, kernel="triton")).float().cuda()
+            fused.load_state_dict(ref.state_dict())
+            g = torch.Generator().manual_seed(15)
+            x = torch.randn(2, 200, D_MODEL, generator=g).cuda()
+            t = torch.cumsum(0.4 + torch.rand(2, 200, generator=g), 1).cuda() if irregular else None
+            w = torch.randn(2, 200, D_MODEL, generator=g).cuda()
+            outs, grads = [], []
+            for layer in (ref, fused):
+                layer.zero_grad()
+                out, _ = layer(x, t_measure=t)
+                (out * w).sum().backward()
+                outs.append(out.detach())
+                grads.append({n: p.grad.clone() for n, p in layer.named_parameters() if p.grad is not None})
+            tag = (key_noise, spread, irregular)
+            close(outs[1], outs[0], 2e-4)
+            assert set(grads[0]) == set(grads[1]), tag
+            assert any("key_noise" in n for n in grads[0]), tag
+            for n in grads[0]:
+                close(grads[1][n], grads[0][n], 2e-3)
+
+
+def test_triton_layer_value_rotation():
+    """value_rotation = 0.5 through the fused kernel equals the explicit layer in float32: output and every parameter
+    gradient, regular and irregular positions."""
+    if not torch.cuda.is_available():
+        print("  (no GPU, skipped)")
+        return
+    import dataclasses
+    for irregular in (False, True):
+        ref = lean_layer(seed=16, mu=(0.05, 0.3, 1.0), head_dim=8, value_rotation=0.5).float().cuda()
+        fused = MultiheadIsotropicDKA(dataclasses.replace(ref.config, kernel="triton")).float().cuda()
+        fused.load_state_dict(ref.state_dict())
+        g = torch.Generator().manual_seed(17)
+        x = torch.randn(2, 200, D_MODEL, generator=g).cuda()
+        t = torch.cumsum(0.4 + torch.rand(2, 200, generator=g), 1).cuda() if irregular else None
+        w = torch.randn(2, 200, D_MODEL, generator=g).cuda()
+        outs, grads = [], []
+        for layer in (ref, fused):
+            layer.zero_grad()
+            out, _ = layer(x, t_measure=t)
+            (out * w).sum().backward()
+            outs.append(out.detach())
+            grads.append({n: p.grad.clone() for n, p in layer.named_parameters() if p.grad is not None})
+        close(outs[1], outs[0], 2e-4)
+        for n in grads[0]:
+            close(grads[1][n], grads[0][n], 2e-3)
+
+
 def test_triton_training():
     """A small lean-DKA language model trains the same for 60 Adam steps through the explicit layer and the fused
     kernel (float32): the loss curves agree to 1e-3."""

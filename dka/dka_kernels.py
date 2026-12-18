@@ -153,13 +153,16 @@ def row_riccati_chunked(log_R, mu_bar, v1, v_inf, chunk=16, i0=0):
 
 def frozen_predicted_variance_loop(mu_bar, v1, v_inf, eta_sq):
     """The unit-reliability filter's predicted variance Sigma^-_tau, one key at a time (reference for
-    frozen_predicted_variance). mu_bar, v1 [B|1, M, H]; v_inf, eta_sq [H]. Returns [B|1, M, H]."""
-    Sigma = v_inf.expand(mu_bar.shape[0], -1)
+    frozen_predicted_variance). mu_bar, v1 [B|1, M, H]; v_inf [H]; eta_sq [H], or [B, M, H] per key (key_noise).
+    Returns [B|1, M, H] ([B, M, H] with per-key noise)."""
+    batch = mu_bar.shape[0] if eta_sq.dim() == 1 else max(mu_bar.shape[0], eta_sq.shape[0])
+    Sigma = v_inf.expand(batch, -1)
     Sigma_minus = []
     for tau in range(mu_bar.shape[1]):                       # [B|1, H] per step
+        eta = eta_sq if eta_sq.dim() == 1 else eta_sq[:, tau]
         Sm = mu_bar[:, tau] * Sigma + v1[:, tau]
         Sigma_minus.append(Sm)
-        Sigma = Sm * eta_sq / (Sm + eta_sq)
+        Sigma = Sm * eta / (Sm + eta)
     return torch.stack(Sigma_minus, 1)
 
 
@@ -195,7 +198,8 @@ def row_riccati_frozen(log_R, mu_bar, v1, v_inf, eta_sq, i0=0):
     Each row's posterior variance is taken as (1 - K_ii) Sigma^-_i. Exact when all reliabilities equal one;
     otherwise Lemma 2 does not hold and S_i is DKA-C-like: an estimate normalized by sum_j alpha_ij h_ij, with a
     step size set by this approximate variance.
-    Same arguments and returns as row_riccati_loop, plus eta_sq [H]. Costs one scalar recursion per sequence.
+    Same arguments and returns as row_riccati_loop, plus eta_sq [H] (or [B, M, H], per-key noise: key_noise). Costs
+    one scalar recursion per sequence.
     """
     B, n, M, H = log_R.shape
     Sigma_minus = frozen_predicted_variance(mu_bar, v1, v_inf, eta_sq)   # [B|1, M, H]
@@ -328,11 +332,14 @@ def dka_update(log_alpha, log_Sigma, E, V, V_rot, cos, sin, log_prior_precision)
         dV_i = (Phi+_i * sum_j A_hat_ij V~_j - S_i V_i) / (gamma^-2 + S_i).
 
     log_alpha [B, N, N, H]; log_Sigma [B, N, H]; E [B|1, N, N, H]; V, V_rot [B, N, H, D, 2] (current estimate and
-    its rotation into the stationary frame); cos, sin [B|1, N, H, D]; log_prior_precision [H] (log gamma^-2).
+    its rotation into the stationary frame); cos, sin [B|1, N, H, D] (the counter-rotation Phi+), or None when the
+    values are not rotated (rotate_values=False); log_prior_precision [H] (log gamma^-2).
     Returns (dV [B, N, H, D, 2], A_hat, S [B, N, H]).
     """
     A_hat = torch.exp(log_alpha - log_Sigma[:, :, None, :]) * E
     S = (A_hat * E).sum(dim=2)
-    M = rotate(torch.einsum("bijh,bjhdc->bihdc", A_hat, V_rot), cos, sin)
+    M = torch.einsum("bijh,bjhdc->bihdc", A_hat, V_rot)
+    if cos is not None:
+        M = rotate(M, cos, sin)
     dV = (M - S[..., None, None] * V) / (torch.exp(log_prior_precision) + S)[..., None, None]
     return dV, A_hat, S

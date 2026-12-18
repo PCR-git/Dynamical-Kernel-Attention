@@ -294,6 +294,10 @@ class DKACConfig:
 
     # --- Ablations (as RFA's M2.4 / M2.5) and QK normalization ---
     rotate_values: bool = True       # False: aggregate the values in their own frames (no Phi^- / Phi^+ on V)
+    # Value rotation decoupled from the QK rotation: the values turn by gamma omega t (into the frame and back), so a
+    # value carried from key j to query i turns by gamma omega (t_i - t_j); Q and K keep omega. 1 = the full rotation
+    # (the default), 0 = none (as rotate_values=False)
+    value_rotation: float = 1.0
     zero_rotations: bool = False     # True: omega = 0 (decay only; mu keeps its spectral initialization)
     qk_norm: bool = False            # True: Q and K normalized per head to a learned length s_h (shared by Q and K)
     # p-RoPE (Barbero et al.): in heads whose horizon 1/mu exceeds this length (the training length), zero the
@@ -427,6 +431,11 @@ class DKACConfig:
             raise ValueError(f"kernel={self.kernel!r} supports the Student-t or exponential weight with the Euclidean "
                              "residual, without inflation, saturation, test_scale, key_evidence or plain values, and "
                              "flat precision only with 'blocked' and 'triton' (so far)")
+        if not 0.0 <= self.value_rotation <= 1.0:
+            raise ValueError(f"value_rotation must be in [0, 1], got {self.value_rotation}")
+        if self.value_rotation != 1.0 and not self.rotate_values:
+            raise ValueError("value_rotation < 1 scales the value rotation: it needs rotate_values=True "
+                             "(value_rotation=0 is the same model as rotate_values=False)")
         if self.learn_decay and (self.zero_decay or self.zero_rotations or self.decay_init != "spectral"):
             raise ValueError("learn_decay needs the coupled decay (no zero_decay, zero_rotations or log-linear init)")
         if self.length_temper is not None and (not self.temperature or self.kernel not in ("explicit", "triton")):
@@ -453,9 +462,11 @@ class DKACConfig:
             raise ValueError("far_evidence needs kernel='explicit' (the fused kernels have no T accumulator)")
         if self.key_gain_cap is not None and (self.key_gain_cap <= 0 or self.kernel != "explicit"):
             raise ValueError("key_gain_cap needs a positive cap and kernel='explicit' (the fused kernels have no gain)")
-        if (self.key_noise or self.query_prior) and self.kernel != "explicit":
-            raise ValueError("key_noise and query_prior need kernel='explicit' (the fused kernels have no per-token "
-                             "noise or prior)")
+        if self.key_noise and self.kernel not in ("explicit", "triton"):
+            raise ValueError("key_noise needs kernel='explicit' or 'triton' (the other fused kernels have no per-key "
+                             "noise)")
+        if self.query_prior and self.kernel != "explicit":
+            raise ValueError("query_prior needs kernel='explicit' (the fused kernels have no per-token prior)")
         if self.key_noise and (self.key_evidence or self.inflation is not None or self.residual == "polar_obs"
                                or self.test_scale != "sigma_n" or self.lean_params):
             raise ValueError("key_noise needs Sigma_n = forcing + eta^2 tested at Sigma_n (no key_evidence, inflation, "
@@ -541,6 +552,7 @@ class DKACConfig:
             clock_k=getattr(args, "dka_clock_k", 3.0),
             clock_weight=getattr(args, "dka_clock_weight", 0.0),
             rotate_values=getattr(args, "rotate_values", True),
+            value_rotation=getattr(args, "dka_value_rotation", 1.0),
             zero_rotations=getattr(args, "zero_rotations", False),
             qk_norm=getattr(args, "dka_qk_norm", False),
             prope_length=getattr(args, "prope_length", None),
@@ -574,7 +586,7 @@ class DKACConfig:
 _DKA_UNSUPPORTED = ("weight", "inflation", "saturation", "far_evidence", "static_heads", "brownian_static",
                     "length_prior", "transition_dt", "clock", "residual", "polar_forcing", "polar_magnitude",
                     "polar_test", "test_scale", "zero_decay", "pure_rotation", "plain_values", "key_evidence",
-                    "key_gain_cap", "key_noise", "query_prior", "token_step", "lean_params", "zero_decay_frac")
+                    "key_gain_cap", "query_prior", "token_step", "lean_params", "zero_decay_frac")
 
 
 @dataclass(frozen=True)
