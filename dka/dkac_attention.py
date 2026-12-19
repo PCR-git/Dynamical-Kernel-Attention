@@ -229,6 +229,9 @@ class MultiheadIsotropicDKAC(nn.Module):
         zeta0 = torch.full((H,), c.init_relevance_logit)
         self.zeta = nn.Parameter(zeta0) if relevance and c.relevance_prior == "head" else None
         self.zeta_proj = self._scalar_proj(zeta0) if relevance and c.relevance_prior == "query" else None
+        # --- Learned value-rotation rate per head (learn_value_rotation), from value_rotation ---
+        self.value_rot_rate = (nn.Parameter(torch.full((H,), float(c.value_rotation)))
+                               if c.learn_value_rotation else None)
         # --- Observation gain gamma_j = gain_max sigmoid(u_h . z_j + b_h), 1 at initialization ---
         self.gain_proj = (self._scalar_proj(torch.full((H,), -math.log(c.gain_max - 1)))
                           if c.obs_gain is not None else None)
@@ -344,8 +347,10 @@ class MultiheadIsotropicDKAC(nn.Module):
             Q = s * Q / Q.pow(2).sum(dim=(-1, -2), keepdim=True).add(c.epsilon).sqrt()
             K = s * K / K.pow(2).sum(dim=(-1, -2), keepdim=True).add(c.epsilon).sqrt()
         # V: the current estimate, in its own frame
-        if c.rotate_values and c.value_rotation != 1.0:   # values turn by gamma omega t, decoupled from Q and K
-            cos, sin = rotation_angles(c.value_rotation * p["omega"], t)
+        if c.rotate_values and (c.value_rotation != 1.0 or self.value_rot_rate is not None):
+            # values turn by gamma omega t, decoupled from Q and K (gamma learned per head: learn_value_rotation)
+            rate = c.value_rotation if self.value_rot_rate is None else self.value_rot_rate[:, None]
+            cos, sin = rotation_angles(rate * p["omega"], t)
         V_rot = rotate(V, cos, -sin) if c.rotate_values else V
         return cos, sin, Q, K, V, V_rot
 
@@ -434,9 +439,13 @@ class MultiheadIsotropicDKAC(nn.Module):
             tau = self._tau(p, t, 0, N)                             # [H], or [B|1, N, H] with length tempering
             if c.kernel == "triton":
                 from functools import partial
-                from .fused import triton_update                    # imports Triton only when used
                 eta_k = None if d_eta is None else p["eta_sq"] + d_eta[:, 0]   # key_noise: eta_j^2 [B, N, H]
-                update = partial(triton_update, eta_k=eta_k)
+                if c.weight in ("relevance", "rare_relevance"):     # the lag-dependent kernel (dka/fused_rel.py)
+                    from .fused_rel import rel_triton_update
+                    update = partial(rel_triton_update, eta_k=eta_k, zeta=zeta)
+                else:
+                    from .fused import triton_update                # imports Triton only when used
+                    update = partial(triton_update, eta_k=eta_k)
             elif c.kernel == "triton_window":
                 from functools import partial
                 from .fused_window import triton_window_update
@@ -683,6 +692,8 @@ class MultiheadIsotropicDKAC(nn.Module):
             summary["relevance_prior"] = torch.sigmoid(self.beta)
         if self.zeta is not None:                   # 1 - epsilon_h, the prior share of the query's thread
             summary["relevance_prior"] = torch.sigmoid(self.zeta)
+        if self.value_rot_rate is not None:         # learned value-rotation rate, logged for every block
+            summary["value_rotation_all"] = self.value_rot_rate
         if self.log_tau is not None:                # per-head scalars learned at scale, logged for every block
             summary["tau_all"] = torch.exp(self.log_tau)
         if self.step_gain is not None:

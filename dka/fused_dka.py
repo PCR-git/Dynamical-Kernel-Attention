@@ -36,13 +36,17 @@ def _moebius_combine(a1, b1, c1, a2, b2, c2):
 
 @triton.jit
 def _fwd_tile(acc, sig, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base, v_base, kn_base, t_base,
-              skn, svn, N, mu, v_inf, log_eta, kappa, CS, LB,
+              skn, svn, N, mu, v_inf, log_eta, kappa, CS, LB, zr,
               D2: tl.constexpr, DV: tl.constexpr, BLOCK_N: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
-              CKPT: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False):
+              CKPT: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False, REL: tl.constexpr = False,
+              SIG: tl.constexpr = False):
     """One key tile: the variances by a scan along the keys, then the update of sig and acc. MASK: the diagonal tiles
     (keys after a row's own, and beyond N). COLK: each key's precision scale cs_j and log bias lb_j [B, H, N]
     (content-dependent noise eta_j^2: cs = eta^2 / eta_j^2, lb = log(eta_j^2 / eta^2)), log R = log eta^2 + lb_j +
-    kappa cs_j R^2."""
+    kappa cs_j R^2. REL (the rare relevance with the lag-dependent variance): CS holds each key's eta_j^2, LB its bias
+    lb_j = log eta_j^2 - b_j, zr [BLOCK_M] the rows' zeta_i, and log_eta, kappa the head's beta and c = beta / d:
+    log R = lb_j - zeta_i + c R^2 / s + beta log s, s = v_inf (1 - E^2) + eta_j^2. REL with SIG (the relevance,
+    w = sigmoid(x)): LB holds b_j and log R = log eta_j^2 + softplus(-x), x = zeta_i + b_j - c R^2 / s - beta log s."""
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, D2)
     offs_v = tl.arange(0, DV)
@@ -55,7 +59,7 @@ def _fwd_tile(acc, sig, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
         k_sq = tl.load(KSQ + kn_base + offs_n, mask=col_ok, other=0.0)
         t_k = tl.load(T + t_base + offs_n, mask=col_ok, other=0.0)
         t_km1 = tl.load(T + t_base + tl.maximum(offs_n - 1, 0), mask=col_ok, other=0.0)
-        if COLK:
+        if COLK or REL:
             cs = tl.load(CS + kn_base + offs_n, mask=col_ok, other=1.0)
             lb = tl.load(LB + kn_base + offs_n, mask=col_ok, other=0.0)
     else:
@@ -64,7 +68,7 @@ def _fwd_tile(acc, sig, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
         k_sq = tl.load(KSQ + kn_base + offs_n)
         t_k = tl.load(T + t_base + offs_n)
         t_km1 = tl.load(T + t_base + tl.maximum(offs_n - 1, 0))
-        if COLK:
+        if COLK or REL:
             cs = tl.load(CS + kn_base + offs_n)
             lb = tl.load(LB + kn_base + offs_n)
 
@@ -90,7 +94,16 @@ def _fwd_tile(acc, sig, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
         t_ref = tl.max(t_k, 0)
         e = tl.exp2(-mu2 * (t_q - t_ref))[:, None] * tl.exp2(-mu2 * (t_ref - t_k))[None, :]
     r2 = tl.maximum(k_sq[None, :] + e * e * q_sq[:, None] - 2.0 * e * s, 0.0)
-    if COLK:                                     # log R = log eta_j^2 + kappa (eta^2 / eta_j^2) R^2
+    if REL and SIG:                              # log R = log eta_j^2 + softplus(-x), in units of log2
+        sv = v_inf * (1.0 - e * e) + cs[None, :]
+        x2 = (zr[:, None] + lb[None, :]) * LOG2E - (kappa * LOG2E) * (r2 / sv) - log_eta * tl.log2(sv)
+        log2_r = tl.minimum(tl.log2(cs)[None, :] + tl.maximum(-x2, 0.0) + tl.log2(1.0 + tl.exp2(-tl.abs(x2))),
+                            LOG_R_MAX * LOG2E)
+    elif REL:                                    # log R = lb_j - zeta_i + c R^2 / s + beta log s
+        sv = v_inf * (1.0 - e * e) + cs[None, :]
+        log2_r = tl.minimum((lb[None, :] - zr[:, None]) * LOG2E + (kappa * LOG2E) * (r2 / sv) + log_eta * tl.log2(sv),
+                            LOG_R_MAX * LOG2E)
+    elif COLK:                                   # log R = log eta_j^2 + kappa (eta^2 / eta_j^2) R^2
         log2_r = tl.minimum((log_eta * LOG2E + lb[None, :] * LOG2E) + (kappa * LOG2E) * (r2 * cs[None, :]),
                             LOG_R_MAX * LOG2E)
     else:
@@ -140,10 +153,11 @@ def _fwd_tile(acc, sig, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
 
 
 @triton.jit
-def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, LOGSIG, CK, CS, LB,
+def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, LOGSIG, CK, CS, LB, ZR,
                     sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sab, sah, san, stb, H, N, NT,
                     D2: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                    IEEE: tl.constexpr, CKPT: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False):
+                    IEEE: tl.constexpr, CKPT: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False,
+                    REL: tl.constexpr = False, SIG: tl.constexpr = False):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -160,6 +174,10 @@ def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, LOGSIG, 
     v_inf = tl.load(VINF + h)
     log_eta = tl.load(LOGETA + h)
     kappa = tl.load(KAPPA + h)
+    if REL:                                      # the rows' prior log-odds zeta_i
+        zr = tl.load(ZR + bh * N + offs_m, mask=row_ok, other=0.0)
+    else:
+        zr = 0.0
     k_base, v_base, kn_base, t_base = b * skb + h * skh, b * svb + h * svh, bh * N, b * stb
     ck_row = CK + (bh * N + tl.minimum(offs_m, N - 1)) * NT                   # [BLOCK_M] row bases (if CKPT)
 
@@ -168,12 +186,12 @@ def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, LOGSIG, 
     diag = pid_m * BLOCK_M                       # key tiles before the diagonal: every pair visible, no masks
     for start_n in range(0, diag, BLOCK_N):
         acc, sig = _fwd_tile(acc, sig, ck_row + start_n // BLOCK_N, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T,
-                             k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, log_eta, kappa, CS, LB,
-                             D2, DV, BLOCK_N, False, IEEE, CKPT, ABLATE, COLK)
+                             k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, log_eta, kappa, CS, LB, zr,
+                             D2, DV, BLOCK_N, False, IEEE, CKPT, ABLATE, COLK, REL, SIG)
     for start_n in range(diag, tl.minimum(diag + BLOCK_M, N), BLOCK_N):
         acc, sig = _fwd_tile(acc, sig, ck_row + start_n // BLOCK_N, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T,
-                             k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, log_eta, kappa, CS, LB,
-                             D2, DV, BLOCK_N, True, IEEE, CKPT, ABLATE, COLK)
+                             k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, log_eta, kappa, CS, LB, zr,
+                             D2, DV, BLOCK_N, True, IEEE, CKPT, ABLATE, COLK, REL, SIG)
 
     tl.store(ACC + b * sab + h * sah + offs_m[:, None] * san + offs_v[None, :], acc, mask=row_ok[:, None])
     tl.store(LOGSIG + bh * N + offs_m, tl.log(sig), mask=row_ok)
@@ -218,7 +236,7 @@ def _tune(key, make_args, N, BH, meta):
 
 
 def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, config=None, checkpoints=False,
-                      ablate=0, col=None):
+                      ablate=0, col=None, rel=None, sigmoid=False):
     """
     (acc, log_sig[, ckpt]) of the lean DKA forward pass (causal). q, k: [B, H, N, 2D]; v: [B, H, N, Dv] (same dtype);
     t: [B|1, N] increasing; q_sq, k_sq: [B, H, N]; mu, v_inf, log_eta_sq, kappa: [H]. acc [B, H, N, Dv] and log_sig
@@ -228,6 +246,9 @@ def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, conf
     wrong results): 1 skips the variance scan, 2 also the cumulative sum, to locate the kernel's cost.
     col = (cs, lb), each [B|1, H, N]: each key's precision scale and log bias (content-dependent noise), log R =
     log eta^2 + lb_j + kappa cs_j R^2.
+    rel = (eta, lb, zr), each [B|1, H, N]: the rare relevance with the lag-dependent variance (_fwd_tile's REL),
+    log R = lb_j - zr_i + c R^2 / s + beta log s, s = v_inf (1 - E^2) + eta_j^2, with log_eta_sq = beta and
+    kappa = c [H]. sigmoid=True (with rel): the relevance, lb holding b_j (log R = log eta_j^2 + softplus(-x)).
     """
     B, H, N, D2 = q.shape
     DV = v.shape[-1]
@@ -237,22 +258,26 @@ def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, conf
     consts = [x.to(torch.float32).contiguous() for x in (mu, v_inf, log_eta_sq, kappa)]
     acc = torch.empty(B, H, N, DV, device=q.device, dtype=torch.float32)
     log_sig = torch.empty(B, H, N, device=q.device, dtype=torch.float32)
-    colk = col is not None
-    cs, lb = ((x.to(torch.float32).expand(B, H, N).contiguous() for x in col) if colk
-              else (q_sq, q_sq))                                       # dummy pointers when off
-    meta = dict(D2=D2, DV=DV, IEEE=q.dtype == torch.float32, CKPT=checkpoints, ABLATE=ablate, COLK=colk)
+    colk, relk = col is not None, rel is not None
+    if colk and relk:
+        raise ValueError("col and rel are exclusive")
+    cs, lb, zr = ((x.to(torch.float32).expand(B, H, N).contiguous() for x in (tuple(col) + (q_sq,) if colk else rel))
+                  if colk or relk else (q_sq, q_sq, q_sq))               # dummy pointers when off
+    meta = dict(D2=D2, DV=DV, IEEE=q.dtype == torch.float32, CKPT=checkpoints, ABLATE=ablate, COLK=colk, REL=relk,
+                SIG=relk and sigmoid)
 
     def make_args(bn):
         nt = triton.cdiv(N, bn)
         ck = (torch.empty(B, H, N, nt, device=q.device, dtype=torch.float32) if checkpoints
               else torch.empty(1, device=q.device, dtype=torch.float32))
-        return (q, k, v, t, q_sq, k_sq, *consts, acc, log_sig, ck, cs, lb,
+        return (q, k, v, t, q_sq, k_sq, *consts, acc, log_sig, ck, cs, lb, zr,
                 q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
                 v.stride(0), v.stride(1), v.stride(2), acc.stride(0), acc.stride(1), acc.stride(2), t.stride(0),
                 H, N, nt)
 
     if config is None:
-        key = (N, D2, DV, q.dtype, B * H, torch.cuda.get_device_name(q.device), checkpoints, ablate, colk)
+        key = (N, D2, DV, q.dtype, B * H, torch.cuda.get_device_name(q.device), checkpoints, ablate, colk, relk,
+               sigmoid)
         config = _TUNED.get(key) or _tune(key, make_args, N, B * H, meta)
     args = make_args(config[1])
     _launch(config, args, N, B * H, meta)
@@ -288,12 +313,13 @@ def _affine_combine(a1, b1, a2, b2):
 
 
 @triton.jit
-def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap,
+def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
               q, q_sq, t_q, g_acc, gtot, dls, offs_m, start_n, ck_row, K, V, KSQ, T, DK, DVV, DKSQ,
               k_base, v_base, kn_base, t_base, dk_base, dv_base, skn, svn, sdkn, sdvn, N,
-              mu, v_inf, log_eta, kappa, CS, LB, DCS, DLB,
+              mu, v_inf, log_eta, kappa, CS, LB, DCS, DLB, zr,
               D2: tl.constexpr, DV: tl.constexpr, BLOCK_N: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
-              NEED_MU: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False):
+              NEED_MU: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False, REL: tl.constexpr = False,
+              SIG: tl.constexpr = False):
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, D2)
     offs_v = tl.arange(0, DV)
@@ -304,7 +330,7 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap,
     k_sq = tl.load(KSQ + kn_base + offs_n, mask=col_ok, other=0.0)
     t_k = tl.load(T + t_base + offs_n, mask=col_ok, other=0.0)
     t_km1 = tl.load(T + t_base + tl.maximum(offs_n - 1, 0), mask=col_ok, other=0.0)
-    if COLK:
+    if COLK or REL:
         cs = tl.load(CS + kn_base + offs_n, mask=col_ok, other=1.0)
         lb = tl.load(LB + kn_base + offs_n, mask=col_ok, other=0.0)
     # the variance entering the tile, for the rows that have reached it (the forward writes no checkpoint for a
@@ -330,7 +356,16 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap,
         e = tl.exp2(-mu2 * (t_q - t_ref))[:, None] * tl.exp2(-mu2 * (t_ref - t_k))[None, :]
     r2_raw = k_sq[None, :] + e * e * q_sq[:, None] - 2.0 * e * s
     r2 = tl.maximum(r2_raw, 0.0)
-    if COLK:
+    if REL:
+        sv = v_inf * (1.0 - e * e) + cs[None, :]
+        inv_s = 1.0 / sv
+        if SIG:                                  # log R = log eta_j^2 + softplus(-x)
+            x2 = (zr[:, None] + lb[None, :]) * LOG2E - (kappa * LOG2E) * (r2 * inv_s) - log_eta * tl.log2(sv)
+            log2_r_raw = tl.log2(cs)[None, :] + tl.maximum(-x2, 0.0) + tl.log2(1.0 + tl.exp2(-tl.abs(x2)))
+        else:                                    # log R = lb_j - zeta_i + c R^2 / s + beta log s
+            log2_r_raw = ((lb[None, :] - zr[:, None]) * LOG2E + (kappa * LOG2E) * (r2 * inv_s)
+                          + log_eta * tl.log2(sv))
+    elif COLK:
         log2_r_raw = (log_eta * LOG2E + lb[None, :] * LOG2E) + (kappa * LOG2E) * (r2 * cs[None, :])
     else:
         log2_r_raw = log_eta * LOG2E + (kappa * LOG2E) * r2
@@ -388,14 +423,35 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap,
 
     # --- through log R = log eta^2 + kappa R^2 (unclamped), R^2 = |k|^2 + E^2 |q|^2 - 2 E s (positive) ---
     dlogr = tl.where(valid & (log2_r_raw < LOG_R_MAX * LOG2E), -G + g_ell * k_omk + lam * kg * sigma, 0.0)
-    g_eta += tl.sum(dlogr, 1)
-    if COLK:                     # per key: dlb_j = sum_i dlogR, dcs_j = sum_i dlogR kappa R^2 (atomic over row blocks)
+    if REL:      # through x (G_x = dL/dx): g_eta, g_kap carry dbeta, dc; per key dlb_j and deta_j (in DCS)
+        if SIG:                                  # dlogR / dx = -sigmoid(-x) = -1 / (1 + 2^x2)
+            g_x = -dlogr / (1.0 + tl.exp2(x2))
+        else:                                    # dlogR / dx = -1
+            g_x = -dlogr
+        g_eta += tl.sum(-g_x * (tl.log2(sv) / LOG2E), 1)
+        g_kap += tl.sum(-g_x * (r2 * inv_s), 1)
+        g_z += tl.sum(g_x, 1)
+        gs = g_x * (kappa * r2 * inv_s - log_eta) * inv_s                           # dL/ds
+        g_vinf += tl.sum(gs * (1.0 - e * e), 1)
+        if NEED_MU:                                                             # s through E = e^{-mu lag}
+            g_mu += tl.sum(gs * (2.0 * v_inf) * e * e * lag, 1)
+        if ABLATE & 4 == 0:
+            if SIG:                              # LB = b_j; eta_j^2 also enters log R directly, as log eta_j^2
+                tl.atomic_add(DLB + kn_base + offs_n, tl.sum(g_x, 0), mask=col_ok)
+                tl.atomic_add(DCS + kn_base + offs_n, tl.sum(gs, 0) + tl.sum(dlogr, 0) / cs, mask=col_ok)
+            else:                                # LB = log eta_j^2 - b_j
+                tl.atomic_add(DLB + kn_base + offs_n, tl.sum(dlogr, 0), mask=col_ok)
+                tl.atomic_add(DCS + kn_base + offs_n, tl.sum(gs, 0), mask=col_ok)
+        dr2 = tl.where(r2_raw > 0.0, (-kappa * g_x) * inv_s, 0.0)
+    elif COLK:
+        g_eta += tl.sum(dlogr, 1)                     # per key: dlb_j = sum_i dlogR, dcs_j = sum_i dlogR kappa R^2 (atomic over row blocks)
         if ABLATE & 4 == 0:
             tl.atomic_add(DLB + kn_base + offs_n, tl.sum(dlogr, 0), mask=col_ok)
             tl.atomic_add(DCS + kn_base + offs_n, tl.sum(dlogr * (kappa * r2), 0), mask=col_ok)
         g_kap += tl.sum(dlogr * (r2 * cs[None, :]), 1)
         dr2 = tl.where(r2_raw > 0.0, (kappa * dlogr) * cs[None, :], 0.0)
     else:
+        g_eta += tl.sum(dlogr, 1)
         g_kap += tl.sum(dlogr * r2, 1)
         dr2 = tl.where(r2_raw > 0.0, kappa * dlogr, 0.0)
     if ABLATE & 4 == 0:
@@ -419,16 +475,17 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap,
     r = r + d_e
     suf = suf + tot
     lam_in = tl.where(active, lam_out, lam_in)
-    return dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap
+    return dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z
 
 
 @triton.jit
 def _dka_bwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, DACC, DLOGSIG, CK,
-                    DQ, DK, DVV, DQSQ, DKSQ, GPAR, CS, LB, DCS, DLB,
+                    DQ, DK, DVV, DQSQ, DKSQ, GPAR, CS, LB, DCS, DLB, ZR, DZR,
                     sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sab, sah, san, stb,
                     sdkb, sdkh, sdkn, sdvb, sdvh, sdvn, H, N, NT,
                     D2: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                    IEEE: tl.constexpr, NEED_MU: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False):
+                    IEEE: tl.constexpr, NEED_MU: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False,
+                    REL: tl.constexpr = False, SIG: tl.constexpr = False):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -449,6 +506,10 @@ def _dka_bwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, DACC, DL
     v_inf = tl.load(VINF + h)
     log_eta = tl.load(LOGETA + h)
     kappa = tl.load(KAPPA + h)
+    if REL:
+        zr = tl.load(ZR + bh * N + offs_m, mask=row_ok, other=0.0)
+    else:
+        zr = 0.0
     k_base, v_base, kn_base, t_base = b * skb + h * skh, b * svb + h * svh, bh * N, b * stb
     dk_base, dv_base = b * sdkb + h * sdkh, b * sdvb + h * sdvh
     ck_row = CK + (bh * N + tl.minimum(offs_m, N - 1)) * NT
@@ -462,27 +523,30 @@ def _dka_bwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, DACC, DL
     g_vinf = tl.zeros([BLOCK_M], dtype=tl.float32)
     g_eta = tl.zeros([BLOCK_M], dtype=tl.float32)
     g_kap = tl.zeros([BLOCK_M], dtype=tl.float32)
+    g_z = tl.zeros([BLOCK_M], dtype=tl.float32)          # REL: dzeta_i
     diag = pid_m * BLOCK_M
     n_diag = tl.cdiv(tl.minimum(diag + BLOCK_M, N) - diag, BLOCK_N)
     for idx in range(0, n_diag):                 # the diagonal tiles, last first
         start_n = diag + (n_diag - 1 - idx) * BLOCK_N
-        dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap = _bwd_tile(
-            dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, q, q_sq, t_q, g_acc, gtot, dls, offs_m, start_n,
+        dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z = _bwd_tile(
+            dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc, gtot, dls, offs_m, start_n,
             ck_row, K, V, KSQ, T, DK, DVV, DKSQ, k_base, v_base, kn_base, t_base, dk_base, dv_base, skn, svn, sdkn,
-            sdvn, N, mu, v_inf, log_eta, kappa, CS, LB, DCS, DLB, D2, DV, BLOCK_N, True, IEEE, NEED_MU, ABLATE,
-            COLK)
+            sdvn, N, mu, v_inf, log_eta, kappa, CS, LB, DCS, DLB, zr, D2, DV, BLOCK_N, True, IEEE, NEED_MU, ABLATE,
+            COLK, REL, SIG)
     n_below = diag // BLOCK_N
     for idx in range(0, n_below):                # the tiles below the diagonal, last first
         start_n = (n_below - 1 - idx) * BLOCK_N
-        dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap = _bwd_tile(
-            dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, q, q_sq, t_q, g_acc, gtot, dls, offs_m, start_n,
+        dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z = _bwd_tile(
+            dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc, gtot, dls, offs_m, start_n,
             ck_row, K, V, KSQ, T, DK, DVV, DKSQ, k_base, v_base, kn_base, t_base, dk_base, dv_base, skn, svn, sdkn,
-            sdvn, N, mu, v_inf, log_eta, kappa, CS, LB, DCS, DLB, D2, DV, BLOCK_N, False, IEEE, NEED_MU, ABLATE,
-            COLK)
+            sdvn, N, mu, v_inf, log_eta, kappa, CS, LB, DCS, DLB, zr, D2, DV, BLOCK_N, False, IEEE, NEED_MU, ABLATE,
+            COLK, REL, SIG)
     g_vinf += tl.where(row_ok, lam_in, 0.0)                                    # the variance entering the first tile
 
     tl.store(DQ + (bh * N + offs_m[:, None]) * D2 + offs_d[None, :], dq, mask=row_ok[:, None])
     tl.store(DQSQ + bh * N + offs_m, dq_sq, mask=row_ok)
+    if REL:
+        tl.store(DZR + bh * N + offs_m, g_z, mask=row_ok)
     tl.atomic_add(GPAR + bh * 4 + 0, tl.sum(g_mu, 0))
     tl.atomic_add(GPAR + bh * 4 + 1, tl.sum(g_vinf, 0))
     tl.atomic_add(GPAR + bh * 4 + 2, tl.sum(g_eta, 0))
@@ -495,7 +559,7 @@ _BWD_TUNED = {}
 
 
 def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc, ckpt, dacc, dlog_sig, block_n,
-                       config=None, need_mu=True, ablate=0, col=None):
+                       config=None, need_mu=True, ablate=0, col=None, rel=None, sigmoid=False):
     """
     Gradients of dka_fused_forward(..., checkpoints=True) for upstream (dacc, dlog_sig), with the forward's tile width
     block_n (the checkpoints' layout). Returns dq, dk, dv [B, H, N, .] float32 (including the paths through |q|^2 and
@@ -503,6 +567,8 @@ def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc
     config: (BLOCK_M, num_warps, num_stages), BLOCK_M a multiple of block_n; else tuned per shape on first use.
     need_mu=False skips the decay's gradient (returned as zeros), as when mu is a fixed buffer.
     col = (cs, lb) as in dka_fused_forward: their gradients dcs, dlb [B, H, N] are then appended to the returns.
+    rel = (eta, lb, zr) as in dka_fused_forward: their gradients deta, dlb, dzr [B, H, N] are appended instead, and
+    dlog_eta_sq, dkappa are dbeta, dc.
     """
     B, H, N, D2 = q.shape
     DV = v.shape[-1]
@@ -515,8 +581,9 @@ def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc
     nt = ckpt.shape[-1]
     if nt != triton.cdiv(N, block_n):
         raise ValueError(f"checkpoints for {nt} tiles do not match block_n={block_n}")
-    colk = col is not None
-    cs, lb = ((x.to(torch.float32).expand(B, H, N).contiguous() for x in col) if colk else (q_sq, q_sq))
+    colk, relk = col is not None, rel is not None
+    cs, lb, zr = ((x.to(torch.float32).expand(B, H, N).contiguous() for x in (tuple(col) + (q_sq,) if colk else rel))
+                  if colk or relk else (q_sq, q_sq, q_sq))
 
     def run(cfg):
         bm, nw, ns = cfg
@@ -526,19 +593,22 @@ def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc
         dq_sq = torch.empty(B, H, N, device=q.device, dtype=torch.float32)
         dk_sq = torch.zeros(B, H, N, device=q.device, dtype=torch.float32)
         gpar = torch.zeros(B * H, 4, device=q.device, dtype=torch.float32)
-        dcs, dlb = ((torch.zeros(B, H, N, device=q.device, dtype=torch.float32) for _ in range(2)) if colk
+        dcs, dlb = ((torch.zeros(B, H, N, device=q.device, dtype=torch.float32) for _ in range(2)) if colk or relk
                     else (gpar, gpar))                                 # dummy pointers when off
+        dzr = torch.zeros(B, H, N, device=q.device, dtype=torch.float32) if relk else gpar
         _dka_bwd_kernel[(triton.cdiv(N, bm), B * H)](
             q, k, v, t, q_sq, k_sq, *consts, acc, dacc, dlog_sig, ckpt, dq, dk, dv, dq_sq, dk_sq, gpar, cs, lb, dcs, dlb,
+            zr, dzr,
             q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
             v.stride(0), v.stride(1), v.stride(2), acc.stride(0), acc.stride(1), acc.stride(2), t.stride(0),
             dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2), H, N, nt,
             D2=D2, DV=DV, BLOCK_M=bm, BLOCK_N=block_n, IEEE=q.dtype == torch.float32, NEED_MU=need_mu,
-            ABLATE=ablate, COLK=colk, num_warps=nw, num_stages=ns)
-        return dq, dk, dv, dq_sq, dk_sq, gpar, dcs, dlb
+            ABLATE=ablate, COLK=colk, REL=relk, SIG=relk and sigmoid, num_warps=nw, num_stages=ns)
+        return dq, dk, dv, dq_sq, dk_sq, gpar, dcs, dlb, dzr
 
     if config is None:
-        key = (N, D2, DV, q.dtype, B * H, block_n, torch.cuda.get_device_name(q.device), need_mu, ablate, colk)
+        key = (N, D2, DV, q.dtype, B * H, block_n, torch.cuda.get_device_name(q.device), need_mu, ablate, colk, relk,
+               sigmoid)
         config = _BWD_TUNED.get(key)
         if config is None:
             best, best_ms = None, float("inf")
@@ -562,12 +632,14 @@ def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc
             if best is None:
                 raise RuntimeError(f"no backward configuration fits for {key}")
             config = _BWD_TUNED[key] = best
-    dq, dk, dv, dq_sq, dk_sq, gpar, dcs, dlb = run(config)
+    dq, dk, dv, dq_sq, dk_sq, gpar, dcs, dlb, dzr = run(config)
     dq = dq + 2 * q.float() * dq_sq[..., None]
     dk = dk + 2 * k.float() * dk_sq[..., None]
     g = gpar.view(B, H, 4).sum(0)
     if colk:
         return dq, dk, dv, g[:, 0], g[:, 1], g[:, 2], g[:, 3], dcs, dlb
+    if relk:
+        return dq, dk, dv, g[:, 0], g[:, 1], g[:, 2], g[:, 3], dcs, dlb, dzr
     return dq, dk, dv, g[:, 0], g[:, 1], g[:, 2], g[:, 3]
 
 
@@ -644,6 +716,84 @@ def triton_dka_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, eta_k=None):
         lb = (torch.log(eta_k.to(f32)) - torch.log(eta_sq)).transpose(1, 2).contiguous()
         cs = torch.exp(-lb)
     acc, log_sig = _fused_dka_call(q, k, v, t.to(torch.float32), mu, v_inf, torch.log(eta_sq), kappa, cs, lb)
+    acc = acc.transpose(1, 2).reshape(B, N, H, D, 2)
+    log_sig = log_sig.transpose(1, 2)                                                  # [B, N, H]
+    inv_sig = torch.exp(-log_sig)
+    J = inv_sig - 1 / v_inf
+    M = rotate(acc, cos.to(f32), sin.to(f32)) if config.rotate_values else acc
+    dV = (M * inv_sig[..., None, None] - J[..., None, None] * V.to(f32)) / \
+        (torch.exp(null_logit(p).to(f32)) + J)[..., None, None]
+    return dV, J
+
+
+class FusedDKARel(torch.autograd.Function):
+    """(acc, log_sig) of the DKA kernel for the relevance with the lag-dependent variance (_fwd_tile's REL):
+    q, k, v [B, H, N, 2D | Dv] (one dtype), t [B|1, N] (no gradient), mu, v_inf, beta, c [H], eta, lb, zr
+    [B|1, H, N]. sigmoid=False (the rare limit): log R = lb_j - zr_i + c R^2 / s + beta log s, lb_j = log eta_j^2 - b_j;
+    sigmoid=True: log R = log eta_j^2 + softplus(-x), x = zr_i + lb_j - c R^2 / s - beta log s, lb_j = b_j. s =
+    v_inf (1 - E^2) + eta_j^2."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, sigmoid=False):
+        q_sq, k_sq = q.float().pow(2).sum(-1), k.float().pow(2).sum(-1)
+        acc, log_sig, ckpt, block_n = dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, beta, c, checkpoints=True,
+                                                        rel=(eta, lb, zr), sigmoid=sigmoid)
+        ctx.save_for_backward(q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, acc, ckpt)
+        ctx.block_n, ctx.sigmoid = block_n, sigmoid
+        return acc, log_sig
+
+    @staticmethod
+    def backward(ctx, dacc, dlog_sig):
+        q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, acc, ckpt = ctx.saved_tensors
+        dacc = torch.zeros_like(acc) if dacc is None else dacc
+        dlog_sig = torch.zeros_like(acc[..., 0]) if dlog_sig is None else dlog_sig
+        q_sq, k_sq = q.float().pow(2).sum(-1), k.float().pow(2).sum(-1)
+        need_mu = ctx.needs_input_grad[4]
+        dq, dk, dv, dmu, dv_inf, dbeta, dc, deta, dlb, dzr = dka_fused_backward(
+            q, k, v, t, q_sq, k_sq, mu, v_inf, beta, c, acc, ckpt, dacc, dlog_sig, ctx.block_n, need_mu=need_mu,
+            rel=(eta, lb, zr), sigmoid=ctx.sigmoid)
+        fit = lambda g, x: (g.sum(dim=0, keepdim=True) if g.shape != x.shape else g).to(x.dtype)   # [1, H, N] inputs
+        return (dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype), None, dmu.to(mu.dtype) if need_mu else None,
+                dv_inf.to(v_inf.dtype), dbeta.to(beta.dtype), dc.to(c.dtype), fit(deta, eta), fit(dlb, lb),
+                fit(dzr, zr), None)
+
+
+@torch.compiler.disable      # the Triton launches and the tuner stay outside an enclosing torch.compile
+def _fused_dka_rel_call(q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, sigmoid=False):
+    return FusedDKARel.apply(q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, sigmoid)
+
+
+def triton_dka_rel_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, eta_k=None, zeta=None):
+    """
+    triton_dka_update for weight 'relevance' (sigmoid) or 'rare_relevance' (Gaussian f, lag-dependent variance):
+    log R_ij = log eta_j^2 - log w_ij with log w = -softplus(-x) or x, x = zeta_i + l (dka.kernels.
+    relevance_log_weight), the key-only part b_j = beta (|K_j|^2 / (d Sigma_inf,j) + log Sigma_inf,j) formed here
+    (entering as lb_j = b_j, or lb_j = log eta_j^2 - b_j in the rare limit), and c R^2 / s + beta log s per pair in
+    the kernel (c = beta / d). tau = beta [H] (None = 1); eta_k [B, N, H] (None: the head's eta^2);
+    zeta [H] or [B, N, H]. Returns (dV, J) as triton_dka_update.
+    """
+    from .flex import null_logit
+    from .kernels import rotate
+    B, N, H, D, _ = Q.shape
+    if 2 * D < 16 or (2 * D) & (2 * D - 1):
+        raise ValueError(f"kernel='triton' needs 2 head_dim >= 16 and a power of two, got head_dim={D}")
+    low = torch.is_autocast_enabled(Q.device.type)
+    dtype = torch.get_autocast_dtype(Q.device.type) if low else Q.dtype
+    f32 = torch.promote_types(dtype, torch.float32)
+    flat = lambda X: X.flatten(-2).transpose(1, 2).to(dtype).contiguous()          # [B, H, N, 2D]
+    q, k, v = flat(Q), flat(K), flat(V_rot)
+    mu = p["mu"].to(f32)
+    v_inf = p["sigma_sq"].to(f32) / (2 * mu)
+    beta = tau.to(f32) if tau is not None else torch.ones_like(mu)
+    eta = p["eta_sq"].to(f32).expand(B, N, H) if eta_k is None else eta_k.to(f32)  # [B, N, H]
+    s_inf = v_inf + eta
+    K_sq = K.to(f32).pow(2).sum(dim=(-1, -2))
+    b = beta * (K_sq / (config.head_dim * s_inf) + torch.log(s_inf))
+    sigmoid = config.weight == "relevance"
+    lb = b if sigmoid else torch.log(eta) - b
+    zr = (zeta.to(f32) if zeta is not None else torch.zeros_like(mu)).expand(B, N, H)
+    acc, log_sig = _fused_dka_rel_call(q, k, v, t.to(torch.float32), mu, v_inf, beta, beta / config.head_dim,
+                                       eta.transpose(1, 2), lb.transpose(1, 2), zr.transpose(1, 2), sigmoid)
     acc = acc.transpose(1, 2).reshape(B, N, H, D, 2)
     log_sig = log_sig.transpose(1, 2)                                                  # [B, N, H]
     inv_sig = torch.exp(-log_sig)

@@ -316,6 +316,7 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
               "relq": dict(dka_weight="relevance", dka_relevance_prior="query"),
               "gam": dict(dka_obs_gain="free"), "gam.etaj": dict(dka_obs_gain="free", dka_key_noise="token"),
               "kla": dict(dka_obs_gain="kla"),
+              "vrl": dict(dka_learn_value_rotation=True),       # value-rotation rate learned per head, from 1
               "nonSC.prope": dict(use_SC_RoPE=False, prope_length=512), "prope": dict(prope_length=512),
               "cap3": dict(dka_decay_cap=3 / 512), "cap5": dict(dka_decay_cap=5 / 512),
               "polar": dict(dka_residual="polar"), "polar.qkn": dict(dka_residual="polar", dka_qk_norm=True),

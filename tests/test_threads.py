@@ -189,6 +189,30 @@ def test_gradients_reach_the_new_maps():
                     assert param.grad.abs().sum() > 0, name
 
 
+def test_learned_value_rotation():
+    """learn_value_rotation: at its initial rate 1 the layer equals the full value rotation; a rate r on every head
+    equals the fixed value_rotation=r (r = 0: no value rotation); the rate receives a gradient."""
+    for make, x_t in ((dkac_t.make_layer, dkac_t.inputs), (dka_t.make_layer, dka_t.inputs)):
+        x, t = x_t()
+        base, learned = _pair_kw(make, dict(temperature=True), dict(learn_value_rotation=True))
+        close(learned(x, t_measure=t)[0], base(x, t_measure=t)[0], 1e-12)
+        for r in (0.0, 0.4):
+            fixed = make(temperature=True, **(dict(rotate_values=False) if r == 0 else dict(value_rotation=r)))
+            fixed.load_state_dict(base.state_dict())
+            with torch.no_grad():
+                learned.value_rot_rate.fill_(r)
+            close(learned(x, t_measure=t)[0], fixed(x, t_measure=t)[0], 1e-12)
+        learned(x, t_measure=t)[0].pow(2).sum().backward()
+        assert torch.isfinite(learned.value_rot_rate.grad).all() and learned.value_rot_rate.grad.abs().sum() > 0
+
+
+def _pair_kw(make, kw, extra):
+    base = make(**kw)
+    other = make(**dict(kw, **extra))
+    other.load_state_dict(base.state_dict(), strict=False)
+    return base, other
+
+
 def test_query_chunk_and_triton_guard():
     """query_chunk gives the same output with the new options (rows are independent); the fused kernels refuse the
     relevance."""

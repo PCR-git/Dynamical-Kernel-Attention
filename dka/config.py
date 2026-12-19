@@ -312,6 +312,10 @@ class DKACConfig:
     # value carried from key j to query i turns by gamma omega (t_i - t_j); Q and K keep omega. 1 = the full rotation
     # (the default), 0 = none (as rotate_values=False)
     value_rotation: float = 1.0
+    # True: the value rotation's rate is a learned scalar per head (unconstrained, initialized at value_rotation, a 1-D
+    # parameter and so never weight-decayed): the values and the counter-rotation of the estimate turn by
+    # rate_h omega t, so a head can learn to turn its value rotation off (0) or keep it (1)
+    learn_value_rotation: bool = False
     zero_rotations: bool = False     # True: omega = 0 (decay only; mu keeps its spectral initialization)
     qk_norm: bool = False            # True: Q and K normalized per head to a learned length s_h (shared by Q and K)
     # p-RoPE (Barbero et al.): in heads whose horizon 1/mu exceeds this length (the training length), zero the
@@ -445,9 +449,18 @@ class DKACConfig:
             raise ValueError(f"inflation must be in [0, 1), got {self.inflation}")
         if self.residual == "polar" and (self.inflation is not None or self.weight != "robust"):
             raise ValueError("residual='polar' needs h = E^2 (no inflation) and weight='robust'")
-        if self.kernel in ("triton", "triton_window") and (not self.flat_precision or self.robust_weight):
-            raise ValueError(f"kernel={self.kernel!r} supports the lean variant so far: flat_precision=True, "
-                             "robust_weight=False")
+        # the fused kernels: the lean variant (flat precision, exponential weight), or for kernel 'triton' the
+        # relevance or its rare limit with the exponential f and the lag-dependent variance (dka/fused_rel.py and
+        # the REL mode of dka/fused_dka.py)
+        rare_fused = (self.kernel == "triton" and self.weight in ("relevance", "rare_relevance")
+                      and not self.flat_precision and not self.robust_weight)
+        if self.kernel in ("triton", "triton_window") and not rare_fused and (
+                not self.flat_precision or self.robust_weight or self.weight != "robust"):
+            raise ValueError(f"kernel={self.kernel!r} supports the lean variant (flat_precision=True, "
+                             "robust_weight=False) and, for 'triton', weight 'relevance' or 'rare_relevance' with "
+                             "robust_weight=False and the lag-dependent variance")
+        if rare_fused and self.length_temper is not None:
+            raise ValueError("the relevance kernels take one beta per head (no length tempering)")
         if self.kernel == "triton_window" and (not self.window_horizons > 0 or (self.window_cap is not None
                                                                               and self.window_cap < 1)):
             raise ValueError(f"window_horizons must be positive and window_cap >= 1, got {self.window_horizons}, "
@@ -456,7 +469,8 @@ class DKACConfig:
                 and (self.zero_decay or self.zero_decay_frac > 0)):
             raise ValueError(f"kernel={self.kernel!r} needs mu > 0 in every head (it uses Sigma_n = v_inf (1 - E^2) "
                              "+ eta^2)")
-        if self.kernel != "explicit" and (self.weight != "robust" or self.residual != "euclidean"
+        if self.kernel != "explicit" and (self.weight not in ("robust",) + ((self.weight,) if rare_fused else ())
+                                          or self.residual != "euclidean"
                                           or self.inflation is not None or self.saturation is not None
                                           or (self.flat_precision
                                               and self.kernel not in ("blocked", "triton", "triton_window"))
@@ -467,6 +481,8 @@ class DKACConfig:
                              "flat precision only with 'blocked' and 'triton' (so far)")
         if not 0.0 <= self.value_rotation <= 1.0:
             raise ValueError(f"value_rotation must be in [0, 1], got {self.value_rotation}")
+        if self.learn_value_rotation and not self.rotate_values:
+            raise ValueError("learn_value_rotation learns the rate of the value rotation: it needs rotate_values=True")
         if self.value_rotation != 1.0 and not self.rotate_values:
             raise ValueError("value_rotation < 1 scales the value rotation: it needs rotate_values=True "
                              "(value_rotation=0 is the same model as rotate_values=False)")
@@ -590,6 +606,7 @@ class DKACConfig:
             clock_weight=getattr(args, "dka_clock_weight", 0.0),
             rotate_values=getattr(args, "rotate_values", True),
             value_rotation=getattr(args, "dka_value_rotation", 1.0),
+            learn_value_rotation=getattr(args, "dka_learn_value_rotation", False),
             zero_rotations=getattr(args, "zero_rotations", False),
             qk_norm=getattr(args, "dka_qk_norm", False),
             prope_length=getattr(args, "prope_length", None),

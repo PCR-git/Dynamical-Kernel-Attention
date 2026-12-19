@@ -83,9 +83,13 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         if c.kernel == "triton":            # the fused kernel (lean, proximal): no per-pair weights
             if return_metadata:
                 raise ValueError("return_metadata needs kernel='explicit'")
-            from .fused_dka import triton_dka_update                         # imports Triton only when used
             tau = None if self.log_tau is None else torch.exp(self.log_tau)
-            dV, S = triton_dka_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, eta_k=eta_k)
+            if c.weight in ("relevance", "rare_relevance"):                  # lag-dependent variance, zeta per row
+                from .fused_dka import triton_dka_rel_update
+                dV, S = triton_dka_rel_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, eta_k=eta_k, zeta=zeta)
+            else:
+                from .fused_dka import triton_dka_update                     # imports Triton only when used
+                dV, S = triton_dka_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, eta_k=eta_k)
             dV, A_hat = dV.to(V.dtype), None
         else:
             # --- Rows in blocks when query_chunk is set (evaluation): rows are independent, and the rows i0..i1-1
