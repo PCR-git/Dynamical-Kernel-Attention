@@ -120,6 +120,26 @@ def mixture_logits(R_sq, K_sq, Sigma, Sigma_inf, d, beta, tau=None):
     return -torch.log(Sigma) - F.softplus(-(lam + beta))
 
 
+def relevance_log_weight(R_sq, K_sq, Sigma, Sigma_inf, d, zeta, beta=None, nu=None, rare=False):
+    """
+    log w of the thread model's relevance (paper Eq. relevance; DKA-C's Eq. logits_rel, Algorithms DKA and DKA-C):
+    a key is on the query's thread, N(E Q~_i, Sigma_n), or a background draw from the stationary law, N(0, Sigma_inf),
+    with prior log-odds zeta, and
+
+        w = sigmoid(zeta + l),   l = beta (f(D_0^2) - f(D^2)) + beta log(Sigma_inf / Sigma_n),
+        D^2 = R^2 / Sigma_n,   D_0^2 = |K_j|^2 / Sigma_inf,
+
+    f(x) = x / d (Gaussian) or, given nu = nu_s d, the Student-t form (nu_s + 1) log(1 + x / (nu_s d)). beta (None = 1)
+    tempers the whole log-likelihood ratio, its log term included. log sigmoid(x) = -softplus(-x), so w < 1; rare=True
+    gives the rare-relevance limit log w = zeta + l (C2). R_sq, Sigma: [B|1, nq, N, H]; K_sq: [B, 1, N, H]; Sigma_inf:
+    [H] or per key [B, 1, N, H]; zeta: [H] or per query [B, nq, 1, H]; beta, nu: [H].
+    """
+    f = (lambda x: x / d) if nu is None else (lambda x: (nu + d) / d * torch.log1p(x / nu))
+    ell = f(K_sq / Sigma_inf) - f(R_sq / Sigma) + torch.log(Sigma_inf / Sigma)
+    x = zeta + (ell if beta is None else beta * ell)
+    return x if rare else -F.softplus(-x)
+
+
 def temper_content(logits, Sigma, tau):
     """
     Robust logits L = -log Sigma + content with only the content term multiplied by tau:

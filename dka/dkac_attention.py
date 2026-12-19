@@ -10,7 +10,8 @@ from .init import (inv_softplus_exact as inv_softplus, init_complex_matrix, init
                    init_rope, init_spectrally_coupled_rope, init_decay_per_head)
 from .flex import flex_update, two_pass_update
 from .fused_reference import blocked_update
-from .kernels import (rotate, rotation_angles, pairwise_lags, robust_logits, temper_content, mixture_logits, inflation_terms, dkac_covariance,
+from .kernels import (rotate, rotation_angles, pairwise_lags, robust_logits, temper_content, mixture_logits,
+                      relevance_log_weight, inflation_terms, dkac_covariance,
                       dka_residual_norm_sq, polar_residual_norm_sq, cosine_distance, dot_residual, calibrated_evidence, forcing_variance)
 
 
@@ -223,6 +224,14 @@ class MultiheadIsotropicDKAC(nn.Module):
 
         # --- Contamination model: beta_h = logit of the prior probability of relevance ---
         self.beta = nn.Parameter(torch.full((H,), c.init_relevance_logit)) if c.weight == "mixture" else None
+        # --- Relevance: prior log-odds zeta_h per head, or zeta_i = u_h . z_i + b_h from the query (u_h = 0) ---
+        relevance = c.weight in ("relevance", "rare_relevance")
+        zeta0 = torch.full((H,), c.init_relevance_logit)
+        self.zeta = nn.Parameter(zeta0) if relevance and c.relevance_prior == "head" else None
+        self.zeta_proj = self._scalar_proj(zeta0) if relevance and c.relevance_prior == "query" else None
+        # --- Observation gain gamma_j = gain_max sigmoid(u_h . z_j + b_h), 1 at initialization ---
+        self.gain_proj = (self._scalar_proj(torch.full((H,), -math.log(c.gain_max - 1)))
+                          if c.obs_gain is not None else None)
 
         # --- Evaluation memory: process the queries in blocks of this size (None = all at once) ---
         self.query_chunk = None
@@ -255,6 +264,22 @@ class MultiheadIsotropicDKAC(nn.Module):
             m_j = K.pow(2).mean(dim=(-1, -2)).add(c.epsilon).sqrt()
             u = self.key_noise_a + self.key_noise_b * m_j
         return self.eta_min_sq + F.softplus(u.to(p["eta_sq"].dtype))
+
+    def _gains(self, Z_q, Z_k, Z_v):
+        """config.obs_gain: each token's gain gamma_j = gain_max sigmoid(u_h . z_j + b_h), as (gamma_q, gamma_k,
+        gamma_v), each [B, N, H] (computed once when the inputs are the same tensor); None without obs_gain."""
+        if self.gain_proj is None:
+            return None
+        gain = lambda Z: self.config.gain_max * torch.sigmoid(self.gain_proj(Z))
+        g_q = gain(Z_q)
+        g_k = g_q if Z_k is Z_q else gain(Z_k)
+        g_v = g_q if Z_v is Z_q else g_k if Z_v is Z_k else gain(Z_v)
+        return g_q, g_k, g_v
+
+    def _relevance_prior(self, Z_q):
+        """The relevance's prior log-odds: zeta_h [H], or zeta_i [B, N, H] from the query (relevance_prior='query');
+        None without the relevance."""
+        return self.zeta if self.zeta_proj is None else self.zeta_proj(Z_q)
 
     # ------------------------------------------------------------------
 
@@ -301,20 +326,24 @@ class MultiheadIsotropicDKAC(nn.Module):
         B, N, _ = Z.shape
         return W(Z).view(B, N, 2, self.config.n_heads, self.config.head_dim).permute(0, 1, 3, 4, 2)
 
-    def _frame(self, p, Z_q, Z_k, Z_v, t):
+    def _frame(self, p, Z_q, Z_k, Z_v, t, gains=None):
         """Project and rotate into the stationary frame (Phi^-): (cos, sin, Q, K, V, V_rot), shared by forward and
         the decoding step (dka/decode.py). t: [B|1, N] positions in p's dtype. The returned cos, sin are the values'
         angles (every update uses them only for the counter-rotation Phi^+ of the aggregate): gamma omega t with
-        config.value_rotation = gamma, the QK angles omega t at gamma = 1."""
+        config.value_rotation = gamma, the QK angles omega t at gamma = 1. gains: (gamma_q, gamma_k, gamma_v) from
+        _gains, dividing each token's query, key and value (its estimate gamma_j^-1 C^-1 z_j), or None."""
         c = self.config
         cos, sin = rotation_angles(p["omega"], t)
-        Q = rotate(self._project_in(self.W_q, Z_q), cos, -sin)
-        K = rotate(self._project_in(self.W_k, Z_k), cos, -sin)
+        Q, K, V = (self._project_in(W, Z) for W, Z in ((self.W_q, Z_q), (self.W_k, Z_k), (self.W_v, Z_v)))
+        if gains is not None:                        # a scalar per token and head: commutes with the rotation
+            Q, K, V = (X / g.to(X.dtype)[..., None, None] for X, g in zip((Q, K, V), gains))
+        Q = rotate(Q, cos, -sin)
+        K = rotate(K, cos, -sin)
         if self.log_qk_scale is not None:            # rotations preserve the norm
             s = torch.exp(self.log_qk_scale)[:, None, None]
             Q = s * Q / Q.pow(2).sum(dim=(-1, -2), keepdim=True).add(c.epsilon).sqrt()
             K = s * K / K.pow(2).sum(dim=(-1, -2), keepdim=True).add(c.epsilon).sqrt()
-        V = self._project_in(self.W_v, Z_v)          # current estimate, in its own frame
+        # V: the current estimate, in its own frame
         if c.rotate_values and c.value_rotation != 1.0:   # values turn by gamma omega t, decoupled from Q and K
             cos, sin = rotation_angles(c.value_rotation * p["omega"], t)
         V_rot = rotate(V, cos, -sin) if c.rotate_values else V
@@ -373,7 +402,8 @@ class MultiheadIsotropicDKAC(nn.Module):
         else:
             t = t_measure.to(p["mu"].dtype)
 
-        cos, sin, Q, K, V, V_rot = self._frame(p, Z_q, Z_k, Z_v, t)
+        gains = self._gains(Z_q, Z_k, Z_v)
+        cos, sin, Q, K, V, V_rot = self._frame(p, Z_q, Z_k, Z_v, t, gains)
 
         # --- Key gain: log g_j = cap * sigmoid(u_h . K_j + b_h), from the unrotated key (content, not position) ---
         log_gain = None
@@ -389,6 +419,9 @@ class MultiheadIsotropicDKAC(nn.Module):
         # --- Key noise: eta_j^2 = eta_min^2 + softplus(u_j), entering Sigma_n as its change from eta^2 ---
         if c.key_noise:
             d_eta = (self._key_noise(p, Z_k, K) - p["eta_sq"])[:, None]         # [B, 1, N, H]
+        elif c.obs_gain == "kla":           # KLA's observation model: eta_j^2 = eta^2 / gamma_j^2
+            d_eta = (p["eta_sq"] / gains[1].to(p["eta_sq"].dtype).pow(2) - p["eta_sq"])[:, None]
+        zeta = self._relevance_prior(Z_q)                                       # [H] or [B, N, H], or None
         # --- Query prior: log gamma_i^-2 = log(c_min + softplus(w . z_i + b)) - log eta^2 [B, N, H] ---
         null_q = None
         if self.prior_proj is not None:
@@ -426,7 +459,7 @@ class MultiheadIsotropicDKAC(nn.Module):
             rows = []
             for i0 in range(0, N, chunk):    # keep the per-pair weights only for the metadata (one block then)
                 r = self._rows(p, t, Q, K, V, V_rot, cos, sin, i0, min(i0 + chunk, N), causal, d_eta, log_gain,
-                               null_q)
+                               null_q, zeta)
                 rows.append(r if return_metadata else (r[0], None, None, None, r[4], None, r[6]))
             dV = torch.cat([r[0] for r in rows], dim=1)
             S_eff = torch.cat([r[4] for r in rows], dim=1)
@@ -441,6 +474,8 @@ class MultiheadIsotropicDKAC(nn.Module):
             theta = p["omega"] * self.transition_step()                         # [H, D]
             dV = rotate(V + dV, torch.cos(theta).to(dV.dtype), torch.sin(theta).to(dV.dtype)) - V
         X = dV + V if c.output == "estimate" else dV                            # new estimate, or innovation
+        if gains is not None:                                                   # times the query's gain gamma_i
+            X = X * gains[0].to(X.dtype)[..., None, None]
         out = self.W_o(X.permute(0, 1, 4, 2, 3).reshape(B, N, -1))     # [re heads..., im heads...]
 
         info = self._param_summary(p)
@@ -471,11 +506,13 @@ class MultiheadIsotropicDKAC(nn.Module):
             m_eff = torch.where(two_mu > 0, torch.expm1(-two_mu * n) / torch.expm1(-two_mu).clamp_max(-1e-12), n)
         return tau + F.softplus(self.temper_slope) * self.temper_mask * torch.log(m_eff)
 
-    def _rows(self, p, t, Q, K, V, V_rot, cos, sin, i0, i1, causal, d_eta=None, log_gain=None, null_q=None):
+    def _rows(self, p, t, Q, K, V, V_rot, cos, sin, i0, i1, causal, d_eta=None, log_gain=None, null_q=None,
+              zeta=None):
         """The update of queries i0..i1-1 against all keys: (dV, A_hat, null, S, S_eff, m, denom), rows i0..i1-1.
-        d_eta [B, 1, N, H]: each key's change of measurement noise (key_evidence, key_noise), or None.
+        d_eta [B, 1, N, H]: each key's change of measurement noise (key_evidence, key_noise, obs_gain='kla'), or None.
         log_gain [B, 1, N, H]: each key's log gain (key_gain_cap), added to its logit, or None.
-        null_q [B, N, H]: each query's null logit log gamma_i^-2 (query_prior), or None (the head's)."""
+        null_q [B, N, H]: each query's null logit log gamma_i^-2 (query_prior), or None (the head's).
+        zeta: the relevance's prior log-odds, [H] or per query [B, N, H] (weight 'relevance', 'rare_relevance')."""
         c = self.config
         N = K.shape[1]
 
@@ -537,6 +574,15 @@ class MultiheadIsotropicDKAC(nn.Module):
             Sigma_inf = p["sigma_sq"] / (2 * p["mu"]) + p["eta_sq"]
             K_sq = K.pow(2).sum(dim=(-1, -2))[:, None]
             logits = mixture_logits(R_sq, K_sq, Sigma, Sigma_inf, c.head_dim, self.beta, tau)
+        elif c.weight in ("relevance", "rare_relevance"):   # thread model: L = -log Sigma_n + log w (Eq. logits_rel)
+            Sigma_inf = p["sigma_sq"] / (2 * p["mu"]) + p["eta_sq"]
+            if d_eta is not None:                                               # v_inf + eta_j^2 per key
+                Sigma_inf = Sigma_inf + d_eta
+            K_sq = K.pow(2).sum(dim=(-1, -2))[:, None]
+            zeta_r = zeta if zeta.dim() == 1 else zeta[:, i0:i1, None, :].to(Sigma.dtype)
+            logits = -torch.log(Sigma) + relevance_log_weight(
+                R_sq, K_sq, Sigma, Sigma_inf, c.head_dim, zeta_r, tau, p["nu"] if c.robust_weight else None,
+                rare=c.weight == "rare_relevance")
         elif c.test_scale != "sigma_n":      # match tested at its own scale, influence from 1/Sigma_n
             if c.test_scale == "measurement":                                   # Sigma_test = eta^2
                 Sigma_test = p["eta_sq"].expand_as(Sigma)
@@ -635,6 +681,8 @@ class MultiheadIsotropicDKAC(nn.Module):
             summary["saturation"] = torch.exp(self.log_n_sat)
         if self.beta is not None:
             summary["relevance_prior"] = torch.sigmoid(self.beta)
+        if self.zeta is not None:                   # 1 - epsilon_h, the prior share of the query's thread
+            summary["relevance_prior"] = torch.sigmoid(self.zeta)
         if self.log_tau is not None:                # per-head scalars learned at scale, logged for every block
             summary["tau_all"] = torch.exp(self.log_tau)
         if self.step_gain is not None:

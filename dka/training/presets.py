@@ -309,6 +309,13 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
               "exp": dict(use_robust_weight=False), "noVR": dict(rotate_values=False), "noR": dict(zero_rotations=True),
               "nonSC": dict(use_SC_RoPE=False), "Z": dict(dka_inflation=0.5), "qkn": dict(dka_qk_norm=True),
               "mix": dict(dka_weight="mixture"), "flat": dict(dka_flat_precision=True), "mu0": dict(dka_zero_decay=True),
+              # the thread model (paper's ablations): C1 relevance with zeta_h from 0, C2 its rare-relevance limit,
+              # C5 zeta_i read from the query; C3 learned gain and noise (gamma_max = 2, eta_min^2 = e^-5 eta^2), the gain
+              # alone (.gam), and C4 the gain in KLA's form, eta_j = eta / gamma_j
+              "rel": dict(dka_weight="relevance"), "rare": dict(dka_weight="rare_relevance"),
+              "relq": dict(dka_weight="relevance", dka_relevance_prior="query"),
+              "gam": dict(dka_obs_gain="free"), "gam.etaj": dict(dka_obs_gain="free", dka_key_noise="token"),
+              "kla": dict(dka_obs_gain="kla"),
               "nonSC.prope": dict(use_SC_RoPE=False, prope_length=512), "prope": dict(prope_length=512),
               "cap3": dict(dka_decay_cap=3 / 512), "cap5": dict(dka_decay_cap=5 / 512),
               "polar": dict(dka_residual="polar"), "polar.qkn": dict(dka_residual="polar", dka_qk_norm=True),

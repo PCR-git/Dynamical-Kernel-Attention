@@ -11,6 +11,8 @@ Notation follows the paper:
     Phi(dt) = e^{A dt},   V(dt) solves the DLE with V(0) = 0,   V_inf solves the Lyapunov equation.
 """
 
+import math
+
 import torch
 
 
@@ -82,7 +84,17 @@ def student_t_weight(d2, nu, d):
     return (1 + d2 / nu) ** (-(nu + d) / d)
 
 
-def dkac_update(Xq, Xk, Xv, t, A, Q, R, U, nu, inflation=0.0, saturation=None):
+def relevance_weight(D2, D02, s, s_inf, d, zeta, beta=1.0, nu=None, rare=False):
+    """
+    The thread model's relevance (paper Eq. relevance), for one pair: w = sigmoid(zeta + l) (rare: e^(zeta + l)),
+    l = beta (f(D_0^2) - f(D^2)) + beta log(s_inf / s), f(x) = x / d, or with nu (Student-t) (nu + d) / d log(1 + x / nu).
+    """
+    f = (lambda x: x / d) if nu is None else (lambda x: (nu + d) / d * math.log1p(x / nu))
+    x = zeta + beta * (f(D02) - f(D2) + math.log(s_inf / s))
+    return math.exp(x) if rare else 1 / (1 + math.exp(-x))
+
+
+def dkac_update(Xq, Xk, Xv, t, A, Q, R, U, nu, inflation=0.0, saturation=None, relevance=None):
     """
     One DKA-C layer for a single head, literally per Eqs. 9-10 with p = 1 (absorbed into U).
 
@@ -98,9 +110,15 @@ def dkac_update(Xq, Xk, Xv, t, A, Q, R, U, nu, inflation=0.0, saturation=None):
     to J_eff = J (I + J / S_max)^-1 and the step becomes dV_i = (U^{-1} + J_eff)^{-1} J_eff J^{-1} g_i, i.e. the
     same estimate J^{-1} g with a smaller gain.
 
+    relevance: dict(zeta [N] (per query), beta, robust, rare) replaces the Student-t weight by the relevance of an
+    isotropic head (Eq. relevance): D^2 = d^2, s = Sigma / E^2 (the total variance s_ij), D_0^2 = |Xk_j|^2 / s_inf with
+    s_inf = v_inf + eta^2 (the background, the key's stationary law).
+
     Returns dict with dV [N, d], weights w [N, N] (0 above the diagonal), information J [N, d, d].
     """
     N, d = Xq.shape
+    if relevance is not None:
+        s_inf = (stationary_covariance(A, Q)[0, 0] + R[0, 0]).real.item()
     U_inv = torch.linalg.inv(U)
     dV = torch.zeros_like(Xv)
     w = torch.zeros(N, N, dtype=torch.float64)
@@ -112,7 +130,13 @@ def dkac_update(Xq, Xk, Xv, t, A, Q, R, U, nu, inflation=0.0, saturation=None):
             P = torch.linalg.inv(Sigma)
             r = Phi @ Xk[j] - H @ Xq[i]
             d2 = (r.conj() @ P @ r).real
-            w[i, j] = student_t_weight(d2, nu, d)
+            if relevance is None:
+                w[i, j] = student_t_weight(d2, nu, d)
+            else:
+                s = (Sigma[0, 0] / Phi[0, 0].abs() ** 2).real.item()
+                D02 = (Xk[j].abs() ** 2).sum().item() / s_inf
+                w[i, j] = relevance_weight(d2.item(), D02, s, s_inf, d, float(relevance["zeta"][i]),
+                                           relevance["beta"], nu if relevance["robust"] else None, relevance["rare"])
             HP = _H(H) @ P
             g = g + w[i, j] * HP @ (Phi @ Xv[j] - H @ Xv[i])
             J[i] = J[i] + w[i, j] * HP @ H

@@ -35,7 +35,7 @@ import math
 
 import torch
 
-from .reference import student_t_weight
+from .reference import student_t_weight, relevance_weight
 
 F64, C128 = torch.float64, torch.complex128
 
@@ -101,7 +101,12 @@ def reliabilities(Xq, Xk, t, p, anchor_noise=False):
             if anchor_noise:
                 B = B + math.exp(-2 * p["mu"] * dt) * p["gamma_sq"]
             d2 = (r.abs() ** 2).sum().item() / (p["eta_sq"] + (0.0 if p.get("flat", False) else B))
-            if p.get("robust", True):
+            if p.get("weight", "robust") != "robust":   # the relevance, against the background N(0, v_inf + eta^2)
+                s_inf = p["var"] + p["eta_sq"]
+                D02 = (Xk[j].abs() ** 2).sum().item() / s_inf
+                w[i, j] = relevance_weight(d2, D02, p["eta_sq"] + B, s_inf, d, float(p["zeta"][i]), p.get("tau", 1.0),
+                                           p["nu"] if p.get("robust", True) else None, p["weight"] == "rare_relevance")
+            elif p.get("robust", True):
                 w[i, j] = student_t_weight(d2, p["nu"], d) ** p.get("tau", 1.0)
             else:
                 w[i, j] = math.exp(-p.get("tau", 1.0) * d2 / p["nu"])

@@ -2,7 +2,7 @@ import torch
 
 from .config import DKAConfig
 from .dkac_attention import MultiheadIsotropicDKAC
-from .kernels import rotate, forcing_variance, dka_residual_norm_sq
+from .kernels import rotate, forcing_variance, dka_residual_norm_sq, relevance_log_weight
 from .dka_kernels import (log_reliability, log_measurement_variance, step_noise, row_riccati_loop,
                           row_riccati_chunked, row_riccati_adjoint, row_riccati_frozen, kalman_log_weights,
                           dka_update)
@@ -38,6 +38,10 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
     filter; the null slot keeps the head's eta^2, as in DKA-C. With kernel="triton" (lean), the fused kernel takes
     each key's log bias log(eta_j^2 / eta^2) and precision scale eta^2 / eta_j^2 (dka/fused_dka.py).
 
+    With config.weight = "relevance" (or "rare_relevance"), the weights are the thread model's relevance against the
+    background N(0, v_inf + eta_j^2) (dka.kernels.relevance_log_weight), R_ij = eta_j^2 / w_ij (Algorithm DKA). With
+    config.obs_gain, each token's gain divides its query, key and value, and the query's gain multiplies the update.
+
     The weights are materialized ([B, N, N, H] tensors) with kernel="explicit"; kernel="triton" is the fused kernel
     of the lean variant (dka/fused_dka.py).
     """
@@ -68,9 +72,13 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             t = t_measure.to(mu.dtype)
 
         # --- Project and rotate into the stationary frame (Phi^-) ---
-        cos, sin, Q, K, V, V_rot = self._frame(p, Z_q, Z_k, Z_v, t)
+        gains = self._gains(Z_q, Z_k, Z_v)                                     # gamma_j (obs_gain), or None
+        cos, sin, Q, K, V, V_rot = self._frame(p, Z_q, Z_k, Z_v, t, gains)
         mu_bar, v1 = step_noise(mu, v_inf, t)                                  # per key step [B|1, N, H]
         eta_k = self._key_noise(p, Z_k, K) if c.key_noise else None            # eta_j^2 [B, N, H] (C3), or None
+        if c.obs_gain == "kla":                                                # KLA: eta_j^2 = eta^2 / gamma_j^2
+            eta_k = p["eta_sq"] / gains[1].to(p["eta_sq"].dtype).pow(2)
+        zeta = self._relevance_prior(Z_q)                                      # [H] or [B, N, H], or None
 
         if c.kernel == "triton":            # the fused kernel (lean, proximal): no per-pair weights
             if return_metadata:
@@ -85,7 +93,8 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             chunk = self.query_chunk if self.query_chunk and not return_metadata and N > self.query_chunk else N
             rows = []
             for i0 in range(0, N, chunk):    # keep the per-pair weights only for the metadata (one block then)
-                r = self._filter_rows(p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, min(i0 + chunk, N), eta_k)
+                r = self._filter_rows(p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, min(i0 + chunk, N), eta_k,
+                                      zeta)
                 rows.append(r if return_metadata else (r[0], None, r[2]))
             dV = torch.cat([r[0] for r in rows], dim=1)
             S = torch.cat([r[2] for r in rows], dim=1)
@@ -96,6 +105,8 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         if self.step_gain is not None:
             dV = dV * self.step_gain[:, None, None].to(dV.dtype)                # dV [B, N, H, D, 2]
         X = dV + V if c.output == "estimate" else dV                            # new estimate, or innovation
+        if gains is not None:                                                   # times the query's gain gamma_i
+            X = X * gains[0].to(X.dtype)[..., None, None]
         out = self.W_o(X.permute(0, 1, 4, 2, 3).reshape(B, N, -1))
 
         info = self._param_summary(p)
@@ -108,13 +119,14 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
                 info.update(self._metadata(p, A_hat, null, S, S, torch.zeros_like(S), denom, dV))
         return out, info
 
-    def _filter_rows(self, p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, i1, eta_k=None):
+    def _filter_rows(self, p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, i1, eta_k=None, zeta=None):
         """
         Rows (queries) i0..i1-1 over the keys 0..i1-1: reliabilities, each row's Kalman filter, its weights and
         the update. Returns (dV [B, n, H, D, 2], A_hat [B, n, i1, H] (the observation variant: alpha E), S [B, n, H]:
         the exact information J_i, logged as the evidence).
-        eta_k [B, N, H]: each key's measurement noise eta_j^2 (config.key_noise, ablation C3), in the test, in
-        R_ij = eta_j^2 / w_ij and in the frozen variance's unit-reliability filter; None: the head's eta^2.
+        eta_k [B, N, H]: each key's measurement noise eta_j^2 (config.key_noise, ablation C3; obs_gain='kla'), in the
+        test, in R_ij = eta_j^2 / w_ij and in the frozen variance's unit-reliability filter; None: the head's eta^2.
+        zeta: the relevance's prior log-odds, [H] or per query [B, N, H] (weight 'relevance', 'rare_relevance').
         """
         c = self.config
         mu, eta_sq, log_prior_precision = p["mu"], p["eta_sq"], p["log_prior_precision"]
@@ -134,7 +146,13 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         # --- Reliabilities and measurement variances ---
         R_sq = dka_residual_norm_sq(Q[:, i0:i1], K[:, :i1], E, E * E)          # ||K~_j - E Q~_i||^2
         tau = None if self.log_tau is None else torch.exp(self.log_tau)
-        log_w = log_reliability(R_sq, Sigma_n, p["nu"], c.head_dim, tau, c.robust_weight)
+        if c.weight == "robust":
+            log_w = log_reliability(R_sq, Sigma_n, p["nu"], c.head_dim, tau, c.robust_weight)
+        else:                           # the relevance (Algorithm DKA): against the background N(0, v_inf + eta_j^2)
+            K_sq = K[:, :i1].pow(2).sum(dim=(-1, -2))[:, None]                 # [B, 1, i1, H]
+            zeta_r = zeta if zeta.dim() == 1 else zeta[:, i0:i1, None, :].to(Sigma_n.dtype)
+            log_w = relevance_log_weight(R_sq, K_sq, Sigma_n, v_inf + eta_sq, c.head_dim, zeta_r, tau,
+                                         p["nu"] if c.robust_weight else None, rare=c.weight == "rare_relevance")
         log_R = log_measurement_variance(log_w, eta_sq)
         if c.anchor == "observation":                                         # own token: noise gamma^2, unscored
             own = torch.arange(i1, device=Q.device)[None, :] == torch.arange(i0, i1, device=Q.device)[:, None]

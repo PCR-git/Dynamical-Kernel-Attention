@@ -226,6 +226,8 @@ class Decoder:
             layer = block.attn
             if not isinstance(layer, MultiheadIsotropicDKAC) or layer.config.kernel != "triton_window":
                 raise ValueError("Decoder needs DKA-C layers with kernel='triton_window'")
+            if layer.config.obs_gain is not None:
+                raise ValueError("Decoder does not apply the observation gain (obs_gain)")
             consts = _Consts(layer)
             W = layer._windows(consts.p, max_len)
             D2 = 2 * layer.config.head_dim

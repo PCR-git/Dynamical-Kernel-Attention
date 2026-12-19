@@ -206,8 +206,22 @@ class DKACConfig:
     # components): w = sigmoid(lambda + beta_h), lambda = log(Sigma_inf / Sigma_n) + (|K|^2 / Sigma_inf - R^2 / Sigma_n) / d,
     # beta_h = logit pi_h learned. Far keys (E -> 0) get w -> pi_h whatever their content. temperature=True multiplies
     # the content term (|K|^2 / Sigma_inf - R^2 / Sigma_n) by tau_h.
-    weight: Literal["robust", "mixture"] = "robust"
-    init_relevance_logit: float = 0.0  # initial beta_h (weight="mixture")
+    # "relevance": the thread model's relevance (paper Eq. relevance, ablation C1), w = sigmoid(zeta + l),
+    # l = beta (f(D_0^2) - f(D^2)) + beta log(Sigma_inf,j / Sigma_n), D^2 = R^2 / Sigma_n, D_0^2 = |K_j|^2 / Sigma_inf,j,
+    # Sigma_inf,j = v_inf + eta_j^2, f(x) = x / d (robust_weight=False) or the Student-t form ((nu + d) / d) log(1 + x / nu)
+    # (robust_weight=True), beta = tau_h (temperature=True; else 1). Unlike "mixture", beta also tempers the log term.
+    # "rare_relevance": its rare-relevance limit, log w = zeta + l (C2)
+    weight: Literal["robust", "mixture", "relevance", "rare_relevance"] = "robust"
+    init_relevance_logit: float = 0.0  # initial beta_h (weight="mixture"), or zeta_h / the bias of zeta_i (relevance)
+    # The relevance's prior log-odds: "head" a learned zeta_h per head (threads of equal size); "query" zeta_i =
+    # u_h . z_i + b_h read from the query's token, u_h = 0 at initialization (C5)
+    relevance_prior: Literal["head", "query"] = "head"
+    # Learned observation model (paper, Appendix "Gains, noise, and prior relevance"): each token's gain gamma_j =
+    # gain_max sigmoid(u_h . z_j + b_h) (1 at initialization) divides its query, key and value, and the query's gain
+    # multiplies the update before W_o. "free": the gain alone (with key_noise="token" as well: C3); "kla": Kalman
+    # Linear Attention's form, the gain with the noise eta_j^2 = eta^2 / gamma_j^2 (C4). None: gamma_j = 1
+    obs_gain: Optional[Literal["free", "kla"]] = None
+    gain_max: float = 2.0
 
     # --- Proximal prior on the current estimate (the null slot) ---
     # "tokens": gamma^-2 = c_h I(0) = c_h / eta^2, the prior is worth c_h agreeing tokens at lag 0, so a single
@@ -407,6 +421,26 @@ class DKACConfig:
             raise ValueError(f"head_dim must be even (conjugate frequency pairs), got {self.head_dim}")
         if self.weight == "mixture" and (self.inflation is not None or self.zero_decay_frac > 0):
             raise ValueError("weight='mixture' needs the stationary prior (no inflation) and mu > 0 in every head")
+        relevance = self.weight in ("relevance", "rare_relevance")
+        if relevance and (self.inflation is not None or self.zero_decay_frac > 0 or self.static_heads
+                          or self.zero_decay or self.residual != "euclidean" or self.key_evidence):
+            raise ValueError(f"weight={self.weight!r} needs the stationary background (no inflation, mu > 0 in every "
+                             "head) and the Euclidean residual, without key_evidence")
+        if self.relevance_prior not in ("head", "query") or (self.relevance_prior == "query" and not relevance):
+            raise ValueError("relevance_prior='query' needs weight 'relevance' or 'rare_relevance'")
+        if self.obs_gain is not None:
+            if self.obs_gain not in ("free", "kla") or not self.gain_max > 1:
+                raise ValueError(f"obs_gain must be 'free' or 'kla' with gain_max > 1, got {self.obs_gain!r}, "
+                                 f"{self.gain_max}")
+            if self.qk_norm:
+                raise ValueError("obs_gain divides Q and K by the gain, which qk_norm would undo")
+            if self.obs_gain == "kla" and (self.key_noise or self.key_evidence or self.lean_params
+                                           or self.kernel not in ("explicit", "triton")
+                                           or self.inflation is not None or self.test_scale != "sigma_n"
+                                           or self.residual == "polar_obs"):
+                raise ValueError("obs_gain='kla' sets each key's noise eta^2 / gamma_j^2: not with key_noise, "
+                                 "key_evidence, lean_params, inflation, test_scale or polar_obs, and kernel 'explicit' "
+                                 "or 'triton'")
         if self.inflation is not None and not 0.0 <= self.inflation < 1.0:
             raise ValueError(f"inflation must be in [0, 1), got {self.inflation}")
         if self.residual == "polar" and (self.inflation is not None or self.weight != "robust"):
@@ -529,6 +563,9 @@ class DKACConfig:
             robust_weight=args.use_robust_weight,
             weight=getattr(args, "dka_weight", "robust"),
             init_relevance_logit=getattr(args, "dka_init_relevance_logit", 0.0),
+            relevance_prior=getattr(args, "dka_relevance_prior", "head"),
+            obs_gain=getattr(args, "dka_obs_gain", None),
+            gain_max=getattr(args, "dka_gain_max", 2.0),
             prior=getattr(args, "dka_prior", "tokens"),
             init_prior_weight=getattr(args, "dka_init_prior_weight", 1.0),
             calibration_length=args.seq_len,
@@ -583,7 +620,7 @@ class DKACConfig:
 
 
 # DKA-C options that the exact estimator does not implement: each must keep its DKACConfig default
-_DKA_UNSUPPORTED = ("weight", "inflation", "saturation", "far_evidence", "static_heads", "brownian_static",
+_DKA_UNSUPPORTED = ("inflation", "saturation", "far_evidence", "static_heads", "brownian_static",
                     "length_prior", "transition_dt", "clock", "residual", "polar_forcing", "polar_magnitude",
                     "polar_test", "test_scale", "zero_decay", "pure_rotation", "plain_values", "key_evidence",
                     "key_gain_cap", "query_prior", "token_step", "lean_params", "zero_decay_frac")
@@ -626,6 +663,10 @@ class DKAConfig(DKACConfig):
             raise ValueError(f"DKA (exact pooling) does not implement the DKA-C options {changed}")
         if self.length_temper is not None:
             raise ValueError("length tempering is DKA-C-only (it needs static heads)")
+        if self.weight == "mixture":
+            raise ValueError("DKA's weights are 'robust', 'relevance' or 'rare_relevance' (not the DKA-C 'mixture')")
+        if self.weight != "robust" and self.anchor != "proximal":
+            raise ValueError("the relevance needs anchor='proximal' (its background is the key's stationary law)")
         if self.prior == "window":
             raise ValueError("prior='window' calibrates DKA-C's composite evidence; use 'tokens' or 'direct'")
         if self.anchor == "observation" and (self.prior == "none" or self.output != "innovation"
