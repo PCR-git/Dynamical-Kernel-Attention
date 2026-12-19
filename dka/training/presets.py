@@ -731,6 +731,16 @@ for _base in ("K3.ref", "D3.ref", "K3.ref.frz", "K3.ref.full", "B2"):
     PRESETS.setdefault(f"{_base}.p12", dict(PRESETS[_base], **_P12))
     PRESETS.setdefault(f"{_base}.p12p", dict(PRESETS[_base], **dict(_P12, p12_seeds=(1,))))
 
+# PhysioNet next-measurement prediction (the paper's protocol since 2026-12-19; physionet.py p12_task="next"):
+# <model>.pn (five seeds), .pnp (one). Sequences reach 3002 tokens, so the models whose attention is materialized (the
+# baselines, which take the times on their explicit kernel, and DKA's frozen variance) accumulate the batch of 32
+# stays over micro-batches of 4 (the same gradient)
+_PN = dict(_P12, p12_task="next")
+for _base in ("K3.ref", "D3.ref", "K3.ref.frz", "K3.ref.full", "B1", "B2", "B2.rope", "B11", "B11.rope"):
+    _micro = {} if _base in ("K3.ref", "D3.ref", "K3.ref.full") else dict(p12_micro_batch=4)
+    PRESETS.setdefault(f"{_base}.pn", dict(PRESETS[_base], **_PN, **_micro))
+    PRESETS.setdefault(f"{_base}.pnp", dict(PRESETS[_base], **dict(_PN, p12_seeds=(1,)), **_micro))
+
 # Pilots of S2 and S3 (one seed, 3000 steps, as the .trkp pilots of S1): <base>.trk3p, <base>.thrp.k<K>.<sep>
 for _name in [n for n in PRESETS if n.endswith(".trk3") or ".thr.k" in n]:
     PRESETS.setdefault(_name.replace(".trk3", ".trk3p").replace(".thr.", ".thrp."), dict(

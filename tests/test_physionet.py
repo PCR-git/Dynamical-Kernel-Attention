@@ -7,6 +7,7 @@ Runs on the CPU; needs datasets/physionet2012 (set-a/b/c).
     python tests/test_physionet.py
 """
 
+import math
 import os
 import sys
 import tempfile
@@ -197,6 +198,95 @@ def test_fused_matches_explicit_gpu():
         pred = model(b["var"], b["value"].float(), b["time"])
         P.batch_loss(pred, b["target"].float(), b["var"], b["is_query"]).backward()
         assert torch.isfinite(pred).all(), preset
+
+
+# ---------------------------------------------------------------------------------------------------
+# Next-measurement prediction (p12_task="next")
+# ---------------------------------------------------------------------------------------------------
+
+def test_next_buckets():
+    """A query's bucket counts its variable's strictly earlier readings: dense >= 3 in the last 6 h, sparse exactly
+    1, after gap none in the last 12 h but some before, first none before."""
+    t = np.array([0.0, 1.0, 2.0, 3.0, 3.5, 20.0, 20.5, 33.0, 0.5])
+    k = np.array([7, 7, 7, 7, 7, 7, 7, 7, 9])
+    order = np.argsort(t, kind="stable")
+    b = dict(zip(order, P.query_buckets(t[order], k[order])))
+    names = [P.BUCKETS[b[i]] for i in range(len(t))]
+    assert names == ["first", "sparse", "other", "dense", "dense", "gap", "sparse", "gap", "first"], names
+
+
+def test_next_tokens_and_split():
+    """Each measurement is a query token then an observation token with the same variable and time; the query's
+    target is the observation's value; the split is 80/10/10, disjoint, in record order; the static descriptors'
+    missing value -1 is dropped."""
+    records, (tr, va, te), (lo, hi) = P.load_records_next(ROOT)
+    assert (len(tr), len(va), len(te)) == (9600, 1200, 1200)
+    assert not (set(tr) & set(va) or set(tr) & set(te) or set(va) & set(te))
+    for _, t, k, x in records[:200]:
+        assert not ((k < P.N_STATIC) & (x == -1)).any()
+    s = P.build_split_next(records, tr[:5], lo, hi)
+    for r in range(5):
+        n = int((s.var[r] >= 0).sum())
+        var, q = s.var[r, :n], s.is_query[r, :n]
+        assert q[0::2].all() and not q[1::2].any()
+        assert (var[0::2] - P.N_VARS == var[1::2]).all()
+        assert np.allclose(s.target[r, :n:2], s.value[r, 1:n:2]) and (s.value[r, :n:2] == 0).all()
+        assert (s.time[r, :n:2] == s.time[r, 1:n:2]).all() and (np.diff(s.time[r, :n]) >= 0).all()
+        assert (s.bucket[r, 1:n:2] == -1).all() and (s.bucket[r, :n:2] >= 0).all()
+
+
+def test_next_micro_batches_give_the_same_gradient():
+    """The pooled loss accumulated over micro-batches (each part's squared errors over the batch's query count)
+    gives the full batch's gradient."""
+    from dka.training.presets import make_args, build_backbone
+    records, (tr, _, _), (lo, hi) = P.load_records_next(ROOT)
+    s = P.build_split_next(records, tr[:6], lo, hi)
+    args = make_args("B2.rope.pn", device="cpu", d_e=32, d_k_total=32, d_v_total=32, n_heads=2, num_blocks=1)
+    torch.manual_seed(0)
+    model = P.PhysioNetModel(build_backbone(args), args.d_e).double()
+
+    def grads(micro):
+        model.zero_grad()
+        n_q = float(s.is_query.sum())
+        for m0 in range(0, 6, micro):
+            b = P.to_device(s, np.arange(m0, min(m0 + micro, 6)), "cpu")
+            L = int((b["var"] >= 0).sum(1).max())
+            b = {k: v[:, :L] for k, v in b.items()}
+            pred = model(b["var"], b["value"], b["time"])
+            ((((pred - b["target"]) ** 2) * b["is_query"]).sum() / n_q).backward()
+        return [p.grad.clone() for p in model.parameters() if p.grad is not None]
+    full, parts = grads(6), grads(2)
+    for g1, g2 in zip(full, parts):
+        assert torch.allclose(g1, g2, atol=1e-12)
+
+
+def test_reference_filter_recovers_an_ou_process():
+    """evals/physionet_reference.py: the maximum-likelihood fit of the OU-with-noise filter recovers the parameters
+    of simulated irregular readings, and its predictions beat the last value when the readings are noisy."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ref", os.path.join(REPO, "evals", "physionet_reference.py"))
+    ref = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ref)
+    rng = np.random.default_rng(0)
+    m, v, mu, eta = 0.4, 0.02, 0.2, 0.01
+    T, X = np.zeros((400, 30)), np.zeros((400, 30))
+    for i in range(400):
+        t = np.cumsum(rng.exponential(1.0, 30))
+        x = m + math.sqrt(v) * rng.standard_normal()
+        for j in range(30):
+            if j:
+                a = math.exp(-mu * (t[j] - t[j - 1]))
+                x = m + a * (x - m) + math.sqrt(v * (1 - a * a)) * rng.standard_normal()
+            T[i, j], X[i, j] = t[j], x + math.sqrt(eta) * rng.standard_normal()
+    M = np.ones_like(T, bool)
+    th = ref.fit_variable(T, X, M, X.mean())
+    est = (float(th[0]), *(float(np.exp(th[i])) for i in (1, 2, 3)))
+    for got, want in zip(est, (m, v, mu, eta)):
+        assert abs(got - want) < 0.25 * want + 0.01, (est, (m, v, mu, eta))
+    _, pred = ref.ou_filter(th, *(torch.as_tensor(a) for a in (T, X, M)))
+    filt = ((pred.numpy()[:, 1:] - X[:, 1:]) ** 2).mean()
+    last = ((X[:, :-1] - X[:, 1:]) ** 2).mean()
+    assert filt < 0.9 * last, (filt, last)
 
 
 if __name__ == "__main__":

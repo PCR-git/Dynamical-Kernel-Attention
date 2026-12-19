@@ -19,9 +19,19 @@ Each stay becomes one token sequence, in time order: an observation token per hi
 x, time t) and then a query token per target (variable k, time t, no value). Times are in units of 6 minutes (48 h =
 480 units, about the length the models' positional spectra were set for: ~9 measurements per hour).
 
-    python train_lm.py --dataset physionet --preset <model>.p12        # (presets ending in .p12)
+Next-measurement prediction (p12_task="next"; the paper's protocol since 2026-12-19, Appendix "PhysioNet"): all
+12,000 stays sorted by record ID and split 80/10/10 (train / val / test) by a seeded permutation; repeated measurements
+averaged; the static descriptors are readings at time 0, a missing one (-1) dropped; per-variable min-max
+normalization with the training stays' extremes. Each measurement gives a query token (variable, time) followed by an
+observation token (variable, time, value), in time order with ties by variable; the model predicts the value at each
+query, which the causal mask lets see only earlier observations. Loss and metric: the mean squared (absolute) error
+over the query tokens. Queries are bucketed by their variable's earlier readings in the stay: dense (at least 3 in the
+preceding 6 h), sparse (exactly 1), after gap (none in the preceding 12 h but some earlier), first (none before).
+
+    python train_lm.py --dataset physionet --preset <model>.p12        # (presets ending in .p12, .pn)
 """
 
+import bisect
 import glob
 import json
 import math
@@ -118,6 +128,7 @@ class Split:
     time: np.ndarray
     is_query: np.ndarray
     target: np.ndarray               # [n, L] normalized target at queries, 0 elsewhere
+    bucket: np.ndarray = None        # [n, L] next-measurement protocol: the query's bucket (BUCKETS), -1 elsewhere
 
     def __len__(self):
         return self.var.shape[0]
@@ -154,6 +165,122 @@ def load_splits(root="datasets/physionet2012"):
     tr, va, te = split_indices(len(records))
     lo, hi = min_max(records, np.concatenate([tr, va]))
     return tuple(build_split(records, i, lo, hi) for i in (tr, va, te)), (lo, hi)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Next-measurement prediction (p12_task="next")
+# ---------------------------------------------------------------------------------------------------------------------
+N_STATIC = 5                         # Age, Gender, Height, ICUType, Weight: the static descriptors, read at time 0
+DENSE_H, GAP_H = 6.0, 12.0
+BUCKETS = ("other", "dense", "sparse", "gap", "first")
+
+
+def clean_record(t, k, x):
+    """Drops the missing-value marker -1 of the static descriptors at time 0 (a missing Height, Weight or Gender)."""
+    keep = ~((k < N_STATIC) & (x == -1) & (t == 0))
+    return t[keep], k[keep], x[keep]
+
+
+def split_indices_next(n, seed=0):
+    """(train, val, test) index arrays, 80/10/10 of the n stays (in record-ID order) by a seeded permutation."""
+    perm = np.random.default_rng(seed).permutation(n)
+    a, b = int(0.8 * n), int(0.9 * n)
+    return np.sort(perm[:a]), np.sort(perm[a:b]), np.sort(perm[b:])
+
+
+def query_buckets(t, k):
+    """Each measurement's bucket as a query (index into BUCKETS), from its variable's earlier readings in the stay:
+    dense (>= 3 in the preceding DENSE_H hours), sparse (exactly 1), gap (none in the preceding GAP_H hours, some
+    before), first (none before), other. t [n] hours in time order, k [n] variables."""
+    out = np.zeros(len(t), np.int64)
+    seen = {}
+    for i, (ti, ki) in enumerate(zip(t, k)):
+        prev = seen.setdefault(int(ki), [])
+        j = bisect.bisect_left(prev, ti)                 # readings strictly before ti
+        if j == 0:
+            out[i] = 4
+        else:
+            n6 = j - bisect.bisect_left(prev, ti - DENSE_H, 0, j)
+            n12 = j - bisect.bisect_left(prev, ti - GAP_H, 0, j)
+            out[i] = 1 if n6 >= 3 else 2 if n6 == 1 else 3 if n12 == 0 else 0
+        prev.insert(j, ti)
+    return out
+
+
+def build_split_next(records, idx, lo, hi):
+    """Token sequences of the stays idx: per measurement a query token (N_VARS + k, value 0, its target and bucket)
+    then an observation token (k, its normalized value)."""
+    scale = hi - lo
+    scale = scale + (scale == 0) * 1e-8
+    seqs = []
+    for i in idx:
+        _, t, k, x = records[i]
+        t, k, x = clean_record(t, k, x)
+        xn = (x - lo[k]) / scale[k]
+        n = len(t)
+        var = np.empty(2 * n, np.int64)
+        var[0::2], var[1::2] = N_VARS + k, k
+        val = np.zeros(2 * n)
+        val[1::2] = xn
+        q = np.zeros(2 * n, bool)
+        q[0::2] = True
+        tgt = np.zeros(2 * n)
+        tgt[0::2] = xn
+        bkt = np.full(2 * n, -1, np.int64)
+        bkt[0::2] = query_buckets(t, k)
+        seqs.append((var, val, np.repeat(t, 2) / TIME_UNIT_H, q, tgt, bkt))
+    L = max(len(s[0]) for s in seqs)
+    n = len(seqs)
+    out = Split(np.full((n, L), -1, np.int64), np.zeros((n, L)), np.zeros((n, L)), np.zeros((n, L), bool),
+                np.zeros((n, L)), np.full((n, L), -1, np.int64))
+    for r, (var, val, tim, q, tgt, bkt) in enumerate(seqs):
+        m = len(var)
+        out.var[r, :m], out.value[r, :m], out.is_query[r, :m], out.target[r, :m] = var, val, q, tgt
+        out.bucket[r, :m] = bkt
+        out.time[r, :m], out.time[r, m:] = tim, tim[-1] if m else 0.0
+    return out
+
+
+def load_records_next(root="datasets/physionet2012"):
+    """The stays with the missing static descriptors dropped, (train, val, test) indices and the training stays'
+    per-variable (lo, hi)."""
+    records = [(i, *clean_record(t, k, x)) for i, t, k, x in load_records(root)]
+    tr, va, te = split_indices_next(len(records))
+    return records, (tr, va, te), min_max(records, tr)
+
+
+def load_splits_next(root="datasets/physionet2012"):
+    """(train, val, test) Splits of the next-measurement protocol and the normalization (lo, hi)."""
+    records, idx, (lo, hi) = load_records_next(root)
+    return tuple(build_split_next(records, i, lo, hi) for i in idx), (lo, hi)
+
+
+class PooledErrors:
+    """The next-measurement metric: squared (absolute) errors pooled over the query tokens, overall and per bucket."""
+
+    def __init__(self):
+        self.se, self.ae, self.n = (np.zeros(len(BUCKETS)) for _ in range(3))
+
+    def add(self, pred, target, bucket, is_query):
+        to_np = lambda a: a.detach().double().cpu().numpy() if torch.is_tensor(a) else np.asarray(a)
+        pred, target, bucket, q = to_np(pred), to_np(target), to_np(bucket), to_np(is_query).astype(bool)
+        b, err = bucket[q].astype(np.int64), pred[q] - target[q]
+        np.add.at(self.se, b, err ** 2)
+        np.add.at(self.ae, b, np.abs(err))
+        np.add.at(self.n, b, 1)
+
+    def result(self):
+        out = {"mse": float(self.se.sum() / self.n.sum()), "mae": float(self.ae.sum() / self.n.sum())}
+        for i, name in enumerate(BUCKETS):
+            out[f"mse_{name}"] = float(self.se[i] / self.n[i]) if self.n[i] else float("nan")
+            out[f"share_{name}"] = float(self.n[i] / self.n.sum())
+        return out
+
+
+def pooled_loss(pred, target, is_query):
+    """The next-measurement training loss: the mean squared error over the query tokens of the batch."""
+    q = is_query.to(pred.dtype)
+    return (((pred - target) ** 2) * q).sum() / q.sum()
 
 
 class ErrorSums:
@@ -210,20 +337,23 @@ class PhysioNetModel(nn.Module):
 
 
 def to_device(split, rows, device):
-    return {name: torch.as_tensor(getattr(split, name)[rows], device=device)
-            for name in ("var", "value", "time", "is_query", "target")}
+    names = ("var", "value", "time", "is_query", "target") + (("bucket",) if split.bucket is not None else ())
+    return {name: torch.as_tensor(getattr(split, name)[rows], device=device) for name in names}
 
 
 @torch.no_grad()
 def evaluate(model, split, batch_size, device):
     model.eval()
-    sums = ErrorSums()
+    sums = ErrorSums() if split.bucket is None else PooledErrors()
     for s in range(0, len(split), batch_size):
         b = to_device(split, slice(s, s + batch_size), device)
         L = int((b["var"] >= 0).sum(1).max())                        # drop all-padding columns
         b = {k: v[:, :L] for k, v in b.items()}
         pred = model(b["var"], b["value"].float(), b["time"])
-        sums.add(pred, b["target"], b["var"], b["is_query"])
+        if split.bucket is None:
+            sums.add(pred, b["target"], b["var"], b["is_query"])
+        else:
+            sums.add(pred, b["target"], b["bucket"], b["is_query"])
     model.train()
     return sums.result()
 
@@ -233,12 +363,16 @@ def train_physionet(args, cli, device, build_backbone):
     args.p12_patience); writes results.json and metrics.txt to <out-dir>/physionet2012/<name>__<date>/."""
     import datetime
     from dka.utils import seed_everything, count_parameters
-    (train, val, test), _ = load_splits(os.path.join(cli.data_dir, "physionet2012"))
+    nxt = getattr(args, "p12_task", "forecast") == "next"
+    root = os.path.join(cli.data_dir, "physionet2012")
+    (train, val, test), _ = load_splits_next(root) if nxt else load_splits(root)
     name = cli.name or cli.preset
     run_dir = os.path.join(cli.out_dir, "physionet2012", f"{name}__{datetime.date.today()}")
     os.makedirs(run_dir, exist_ok=True)
-    results = {"preset": cli.preset, "seeds": {}, "sizes": [len(train), len(val), len(test)]}
+    results = {"preset": cli.preset, "task": "next" if nxt else "forecast", "seeds": {},
+               "sizes": [len(train), len(val), len(test)]}
     bs, ebs = args.batch_size, getattr(args, "p12_eval_batch", 32)
+    micro = getattr(args, "p12_micro_batch", None) or bs   # next measurement: micro-batches of the batch (same gradient)
     for seed in args.p12_seeds:
         seed_everything(seed)
         model = PhysioNetModel(build_backbone(args), args.d_e, use_time=getattr(args, "p12_use_time", True)).to(device)
@@ -252,31 +386,52 @@ def train_physionet(args, cli, device, build_backbone):
             run, nb = 0.0, 0
             order = rng.permutation(len(train))
             for s in range(0, len(train), bs):
-                b = to_device(train, order[s:s + bs], device)
-                L = int((b["var"] >= 0).sum(1).max())
-                b = {k: v[:, :L] for k, v in b.items()}
-                pred = model(b["var"], b["value"].float(), b["time"])
-                loss = batch_loss(pred, b["target"].to(pred.dtype), b["var"], b["is_query"])
+                rows = order[s:s + bs]
                 opt.zero_grad(set_to_none=True)
-                loss.backward()
+                if nxt:     # the pooled loss over the batch's queries, accumulated over micro-batches (exact)
+                    n_q = float(train.is_query[rows].sum())
+                    loss = 0.0
+                    for m0 in range(0, len(rows), micro):
+                        b = to_device(train, rows[m0:m0 + micro], device)
+                        L = int((b["var"] >= 0).sum(1).max())
+                        b = {k: v[:, :L] for k, v in b.items()}
+                        pred = model(b["var"], b["value"].float(), b["time"])
+                        part = (((pred - b["target"].to(pred.dtype)) ** 2) * b["is_query"]).sum() / n_q
+                        part.backward()
+                        loss += part.item()
+                else:
+                    b = to_device(train, rows, device)
+                    L = int((b["var"] >= 0).sum(1).max())
+                    b = {k: v[:, :L] for k, v in b.items()}
+                    pred = model(b["var"], b["value"].float(), b["time"])
+                    loss = batch_loss(pred, b["target"].to(pred.dtype), b["var"], b["is_query"])
+                    loss.backward()
+                    loss = loss.item()
                 nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
-                run, nb = run + loss.item(), nb + 1
+                run, nb = run + loss, nb + 1
             v = evaluate(model, val, ebs, device)
             history.append((run / nb, v["mse"]))
             if v["mse"] < best:
                 best, best_epoch = v["mse"], epoch
                 best_state = {k: x.detach().clone() for k, x in model.state_dict().items()}
-            print(f"seed {seed} epoch {epoch}: train {run / nb * 1e3:.3f} | val mse {v['mse'] * 1e3:.3f} "
-                  f"(best {best * 1e3:.3f} @ {best_epoch}) | {time.time() - t0:.0f}s", flush=True)
+            sc = 1e2 if nxt else 1e3                             # the tables' units: x1e-2 (next), x1e-3 (forecast)
+            print(f"seed {seed} epoch {epoch}: train {run / nb * sc:.3f} | val mse {v['mse'] * sc:.3f} "
+                  f"(best {best * sc:.3f} @ {best_epoch}) | {time.time() - t0:.0f}s", flush=True)
             if epoch - best_epoch >= args.p12_patience:
                 break
         model.load_state_dict(best_state)
         res = {"val": evaluate(model, val, ebs, device), "test": evaluate(model, test, ebs, device),
                "best_epoch": best_epoch, "epochs": epoch + 1, "train_time_s": time.time() - t0, "history": history}
         results["seeds"][seed] = res
-        print(f"seed {seed} final: test mse {res['test']['mse'] * 1e3:.3f} x1e-3, mae {res['test']['mae'] * 1e2:.3f} "
-              f"x1e-2 (best epoch {best_epoch})", flush=True)
+        if nxt:
+            t_ = res["test"]
+            print(f"seed {seed} final: test mse x1e-2 all {t_['mse'] * 1e2:.3f} dense {t_['mse_dense'] * 1e2:.3f} "
+                  f"sparse {t_['mse_sparse'] * 1e2:.3f} gap {t_['mse_gap'] * 1e2:.3f} (best epoch {best_epoch})",
+                  flush=True)
+        else:
+            print(f"seed {seed} final: test mse {res['test']['mse'] * 1e3:.3f} x1e-3, mae {res['test']['mae'] * 1e2:.3f} "
+                  f"x1e-2 (best epoch {best_epoch})", flush=True)
         torch.save(best_state, os.path.join(run_dir, f"model_seed{seed}.pt"))
         with open(os.path.join(run_dir, "results.json"), "w") as f:
             json.dump(results, f, indent=1)
@@ -284,8 +439,22 @@ def train_physionet(args, cli, device, build_backbone):
 
 
 def write_summary(results, path):
-    """Mean and standard deviation over seeds (as t-PatchGNN's Table 1: MSE x 1e-3, MAE x 1e-2)."""
+    """Mean and standard deviation over seeds (forecasting, as t-PatchGNN's Table 1: MSE x 1e-3, MAE x 1e-2; next
+    measurement, as the paper's tables: MSE x 1e-2 overall and per bucket, MAE x 1e-1)."""
     seeds = list(results["seeds"].values())
+    if results.get("task") == "next":
+        def stat(key, scale):
+            v = np.array([s["test"][key] for s in seeds]) * scale
+            return f"{np.nanmean(v):.3f} +- {np.nanstd(v, ddof=1) if len(v) > 1 else 0:.3f}"
+        lines = [f"# {results['preset']}: PhysioNet 2012 next measurement, {len(seeds)} seed(s)",
+                 f"test MSE x1e-2  all {stat('mse', 1e2)} | dense {stat('mse_dense', 1e2)} | sparse "
+                 f"{stat('mse_sparse', 1e2)} | after gap {stat('mse_gap', 1e2)}",
+                 f"test MAE x1e-1  {stat('mae', 1e1)}", f"best epochs {[s['best_epoch'] for s in seeds]}",
+                 f"train time per seed {np.mean([s['train_time_s'] for s in seeds]):.0f}s"]
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        print("\n".join(lines), flush=True)
+        return
 
     def stat(key, scale):
         v = np.array([s["test"][key] for s in seeds]) * scale
