@@ -427,9 +427,9 @@ class DKACConfig:
             raise ValueError("weight='mixture' needs the stationary prior (no inflation) and mu > 0 in every head")
         relevance = self.weight in ("relevance", "rare_relevance")
         if relevance and (self.inflation is not None or self.zero_decay_frac > 0 or self.static_heads
-                          or self.zero_decay or self.residual != "euclidean" or self.key_evidence):
+                          or self.zero_decay or self.residual not in ("euclidean", "dot") or self.key_evidence):
             raise ValueError(f"weight={self.weight!r} needs the stationary background (no inflation, mu > 0 in every "
-                             "head) and the Euclidean residual, without key_evidence")
+                             "head) and the Euclidean or cross-term residual, without key_evidence")
         if self.relevance_prior not in ("head", "query") or (self.relevance_prior == "query" and not relevance):
             raise ValueError("relevance_prior='query' needs weight 'relevance' or 'rare_relevance'")
         if self.obs_gain is not None:
@@ -540,10 +540,13 @@ class DKACConfig:
             raise ValueError("residual='polar_obs' needs no inflation, weight='robust' and prior 'tokens' or 'none'")
         if (self.polar_magnitude != "token" or self.polar_test != "total") and self.residual != "polar_obs":
             raise ValueError("polar_magnitude and polar_test apply to residual='polar_obs' only")
-        if self.residual in ("dot", "dot_noE") and (self.inflation is not None or self.weight != "robust" or self.robust_weight):
+        # the relevance also takes the cross-term residual (ablation A14) and flat precision (A5), explicit kernel
+        if self.residual in ("dot", "dot_noE") and (self.inflation is not None or self.robust_weight
+                                                    or self.weight not in ("robust", "relevance", "rare_relevance")):
             raise ValueError(f"residual={self.residual!r} needs no inflation and the exponential weight (robust_weight=False)")
-        if self.flat_precision and (self.inflation is not None or self.weight != "robust"):
-            raise ValueError("flat_precision needs no inflation and weight='robust'")
+        if self.flat_precision and (self.inflation is not None
+                                    or self.weight not in ("robust", "relevance", "rare_relevance")):
+            raise ValueError("flat_precision needs no inflation and weight 'robust', 'relevance' or 'rare_relevance'")
 
     @classmethod
     def from_args(cls, args, d_model, n_heads, head_dim):

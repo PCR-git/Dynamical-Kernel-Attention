@@ -233,7 +233,8 @@ def test_query_chunk_and_triton_guard():
 
 def test_config_checks():
     """Combinations the model does not define are refused."""
-    bad = [(DKAConfig, dict(weight="mixture")), (DKACConfig, dict(weight="relevance", flat_precision=True)),
+    bad = [(DKAConfig, dict(weight="mixture")),
+           (DKACConfig, dict(weight="relevance", robust_weight=False, flat_precision=True, kernel="triton")),
            (DKACConfig, dict(relevance_prior="query")), (DKACConfig, dict(obs_gain="kla", key_noise="token")),
            (DKACConfig, dict(obs_gain="free", qk_norm=True)), (DKACConfig, dict(obs_gain="free", gain_max=1.0)),
            (DKACConfig, dict(weight="relevance", static_heads=1)),

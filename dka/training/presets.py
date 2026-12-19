@@ -680,6 +680,61 @@ for _base in _SYN_MODELS:
         for _s, _obs in _SEPARATION.items():
             PRESETS.setdefault(f"{_base}.thr.k{_k}.{_s}", dict(PRESETS[_base], **dict(
                 _TRK, track_kind="threads", track_task=dict(n_threads=_k, obs_var=_obs))))
+# The small-scale language models of the paper (Appendix "Small Models"): 17.6M, 6 x 256, 8 heads of 32 channels (no
+# lift), RMSNorm and SwiGLU (672), PG-19 (1.76B tokens of a fixed random subset, one pass in 15 parts), 16 x 512, bf16,
+# Adam (0.9, 0.999) without weight decay, peak lr 1e-3. <model>.sm: B1 RoPE, B2 ALiBi, B3 RoPE + ALiBi (B2.rope),
+# D3.ref.sm (reference DKA-C) and K3.ref.sm (reference DKA); <ref>.A<n>: the ablations A1-A22 of Table "ablation"
+# (A2, A3, A5, A13, A14, A18 and A22 on the explicit kernel, the rest fused). Run with train_lm --dataset pg19.
+_SM = dict(_PGS, seq_len=512, train_batch_size=16, norm_type="rms", ffn_type="swiglu", io_projections=False,
+           train_embed_init_std=0.02, no_lift=True, train_weight_decay=0.0)
+for _key, _base in (("B1", "B1"), ("B2", "B2"), ("B2.rope", "B2.rope")):
+    PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_base], **_SM, dka_kernel="flex"))
+for _key in ("D3.ref", "K3.ref"):
+    PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_key], **_SM))
+_EXPL = dict(dka_kernel="explicit")
+_ABL = {
+    "A1": dict(dka_weight="relevance"),                                         # sigmoid relevance
+    "A2": dict(dka_weight="robust", **_EXPL),                                   # no background (Welsch)
+    "A3": dict(use_robust_weight=True, **_EXPL),                                # Student-t relevance (rare limit)
+    "A4": dict(dka_relevance_prior="query"),                                    # prior per query
+    "A5": dict(dka_flat_precision=True, **_EXPL),                               # flat variance
+    "A6": dict(dka_key_noise="token"),                                          # learned noise
+    "A7": dict(dka_obs_gain="free"),                                            # learned gain
+    "A8": dict(dka_obs_gain="free", dka_key_noise="token"),                     # learned gain and noise
+    "A9": dict(dka_obs_gain="kla"),                                             # learned gain, KLA's form
+    "A10": dict(dka_weight="relevance", dka_relevance_prior="query", dka_obs_gain="free",
+                dka_key_noise="token"),                                         # the full model
+    "A11": dict(dka_prior="none"),                                              # no null slot
+    "A12": dict(dka_output="estimate"),                                         # estimate output
+    "A13": dict(dka_plain_values=True, **_EXPL),                                # values as in softmax
+    "A14": dict(dka_residual="dot", **_EXPL),                                   # cross-term score
+    "A15": dict(dka_learn_value_rotation=False),                                # full value rotation (rate 1)
+    "A16": dict(dka_learn_value_rotation=False, rotate_values=False),           # no value rotation
+    "A17": dict(zero_rotations=True),                                           # no rotations
+    "A18": dict(dka_weight="robust", dka_zero_decay=True, **_EXPL),   # zero decay (no stationary law: Welsch weight)
+    "A19": dict(use_SC_RoPE=False, dka_decay_init="alibi"),                     # ALiBi's decays, RoPE's full spectrum
+    "A20": dict(dka_learn_decay=True),                                          # learned decay
+}
+for _name, _change in _ABL.items():
+    PRESETS.setdefault(f"D3.ref.sm.{_name}", dict(PRESETS["D3.ref.sm"], **_change))
+for _name in ("A2", "A5", "A8", "A10", "A11"):                                # DKA's critical subset (A14: DKA-C only)
+    PRESETS.setdefault(f"K3.ref.sm.{_name}", dict(PRESETS["K3.ref.sm"], **_ABL[_name]))
+PRESETS.setdefault("K3.ref.sm.A22", dict(PRESETS["K3.ref.sm"], dka_variance="frozen", **_EXPL))   # frozen variance
+PRESETS.setdefault("B2.rope.sm.A21", dict(PRESETS["B2.rope.sm"], baseline_output="innovation",
+                                          baseline_null=True))                 # RoPE + ALiBi, innovation, null slot
+# The seeds of Table "extrapolation": <model>.sm.s2026 and .s2027 (the .sm runs are seed 2025)
+for _key in ("B1.sm", "B2.sm", "B2.rope.sm", "D3.ref.sm", "K3.ref.sm"):
+    for _seed in (2026, 2027):
+        PRESETS.setdefault(f"{_key}.s{_seed}", dict(PRESETS[_key], train_seed=_seed))
+# PhysioNet (Table "physionet") for the reference models, DKA's frozen-variance and full variants, and ALiBi
+for _base in ("K3.ref", "D3.ref", "K3.ref.frz", "K3.ref.full", "B2"):
+    PRESETS.setdefault(f"{_base}.p12", dict(PRESETS[_base], **_P12))
+    PRESETS.setdefault(f"{_base}.p12p", dict(PRESETS[_base], **dict(_P12, p12_seeds=(1,))))
+
+# Pilots of S2 and S3 (one seed, 3000 steps, as the .trkp pilots of S1): <base>.trk3p, <base>.thrp.k<K>.<sep>
+for _name in [n for n in PRESETS if n.endswith(".trk3") or ".thr.k" in n]:
+    PRESETS.setdefault(_name.replace(".trk3", ".trk3p").replace(".thr.", ".thrp."), dict(
+        PRESETS[_name], track_steps=3000, track_seeds=(2025,), track_eval_seqs=(256, 64)))
 
 
 def make_args(preset, **overrides):
