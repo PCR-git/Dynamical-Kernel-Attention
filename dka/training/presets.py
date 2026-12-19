@@ -652,6 +652,35 @@ for _base in ("K3.lean.tr", "K3.lean.F", "K3.lean.etaj", "D3.b1.r1e4.lean", "B11
               "B2.rope"):
     PRESETS.setdefault(f"{_base}.trk2", dict(PRESETS[_base], **dict(_TRK, track_task=_TRK_PILOT["burst"])))
 
+# The reference DKA (K3.ref) and DKA-C (D3.ref) of the paper's small-scale studies (Appendix "Reference and Full
+# Models"): the rare-relevance weight with the background, the lag-dependent variance, a fixed observation model and a
+# learned value-rotation rate per head, on the fused kernels. Ablations A2 (.nobg: the Welsch weight, no background;
+# explicit kernel), A10 (.full: sigmoid relevance, prior per query, learned gain and noise) and A22 (K3.ref.frz:
+# DKA's frozen variance; explicit kernel)
+for _key, _base in (("K3.ref", "K3"), ("D3.ref", "D3.b1.r1e4")):
+    _ref = dict(PRESETS[_base], use_robust_weight=False, dka_weight="rare_relevance", dka_learn_value_rotation=True,
+                dka_kernel="triton")
+    PRESETS.setdefault(_key, _ref)
+    PRESETS.setdefault(f"{_key}.nobg", dict(_ref, dka_weight="robust", dka_kernel="explicit"))
+    PRESETS.setdefault(f"{_key}.full", dict(_ref, dka_weight="relevance", dka_relevance_prior="query",
+                                            dka_obs_gain="free", dka_key_noise="token"))
+PRESETS.setdefault("K3.ref.frz", dict(PRESETS["K3.ref"], dka_variance="frozen", dka_kernel="explicit"))
+
+# The synthetic tasks (Appendix "Synthetic Tasks") for every model of their table: S1 .trk2 (labeled tracking, bursty),
+# S3 .trk3 (S1 in continuous time: Poisson arrivals, the times given to every model), and S2 .thr.k<K>.s<sep>
+# (unlabeled threads: K = 4 or 16 threads in R^8, separation v_inf / eta^2 = 4, 1 or 0.5)
+_SYN_MODELS = ("K3.ref", "K3.ref.nobg", "K3.ref.frz", "K3.ref.full", "D3.ref", "D3.ref.nobg", "D3.ref.full",
+               "B11", "B11.rbgn", "B11.rope", "B11.upd", "B2.rope", "B1")
+_TRK3 = dict(_TRK, track_task=dict(_TRK_PILOT["burst"], irregular=True))
+_SEPARATION = {"s4": 0.25, "s1": 1.0, "s05": 2.0}                     # obs_var = 1 / separation
+for _base in _SYN_MODELS:
+    PRESETS.setdefault(f"{_base}.trk2", dict(PRESETS[_base], **dict(_TRK, track_task=_TRK_PILOT["burst"])))
+    PRESETS.setdefault(f"{_base}.trk3", dict(PRESETS[_base], **_TRK3))
+    for _k in (4, 16):
+        for _s, _obs in _SEPARATION.items():
+            PRESETS.setdefault(f"{_base}.thr.k{_k}.{_s}", dict(PRESETS[_base], **dict(
+                _TRK, track_kind="threads", track_task=dict(n_threads=_k, obs_var=_obs))))
+
 
 def make_args(preset, **overrides):
     """Namespace of BASE_ARGS, updated with PRESETS[preset], then with `overrides`."""

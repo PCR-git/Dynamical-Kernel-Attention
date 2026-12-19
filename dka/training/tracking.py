@@ -21,7 +21,12 @@ reports accumulate and recovers after a gap, and differs for every query. Metric
 the oracle's (1.00 is optimal), over all queries and split by how densely the queried variable was reported in the
 last `window` positions (dense: at least `dense_min` reports; sparse: at most `sparse_max`).
 
-    python train_lm.py --dataset tracking --preset K3.lean.tr.trk      # (presets ending in .trk)
+Two variants (paper, Appendix "Synthetic Tasks"): S3, TrackingTask(irregular=True), the same task in continuous time
+(positions arrive as a Poisson process, the processes drift over the elapsed time, and the models receive the times);
+S2, ThreadTask, the thread model with its labels hidden: K threads of one OU process in R^m, each token a noisy report
+of one thread that does not name it, and the target at every token its own thread's current state.
+
+    python train_lm.py --dataset tracking --preset K3.lean.tr.trk      # (presets ending in .trk, .trk3, .thr...)
 """
 
 import json
@@ -50,12 +55,17 @@ class TrackingTask:
     burst_len: float = 0.0
     idle_len: float = 256.0
     idle_weight: float = 0.02
+    # Irregular sampling (S3): the gaps between positions are exponential with mean `mean_gap` time units and the
+    # processes drift over each gap (a = exp(-gap / corr_time)); the sample then also returns the times
+    irregular: bool = False
+    mean_gap: float = 1.0
 
     def sample(self, n_seq, length, rng):
         """A batch of sequences (numpy): tokens [n, L] int64 (report of k: k; query of k: K + k), values [n, L]
         (report value, 0 at queries), is_query [n, L] bool, target [n, L] (queried variable's value, 0 at reports),
         and the oracle's prediction and posterior variance [n, L] and the queried variable's recent report count
-        [n, L] (0 at reports)."""
+        [n, L] (0 at reports); with irregular=True also times [n, L] (the regular task draws the same sequences as
+        before: the gaps are drawn after everything else)."""
         K, a = self.n_vars, math.exp(-1 / self.corr_time)
         q = 1 - a * a
         rates = self.rate_ratio ** (-np.arange(K) / (K - 1))
@@ -87,8 +97,17 @@ class TrackingTask:
         target, pred, post_var = (np.zeros((n_seq, length)) for _ in range(3))
         noise = rng.standard_normal((n_seq, length)) * math.sqrt(self.obs_var)
         drive = rng.standard_normal((n_seq, length, K)) * math.sqrt(q)
+        if self.irregular:          # per-gap decay and forcing (the first position at time 0)
+            gaps = rng.exponential(self.mean_gap, (n_seq, length))
+            gaps[:, 0] = 0.0
+            a_t = np.exp(-gaps / self.corr_time)
+            q_t = 1 - a_t * a_t
         for t in range(length):
-            if t > 0:
+            if t > 0 and self.irregular:
+                at, qt = a_t[:, t, None], q_t[:, t, None]
+                x = at * x + drive[:, t] * np.sqrt(qt / q)
+                m, P = at * m, at * at * P + qt
+            elif t > 0:
                 x = a * x + drive[:, t]
                 m, P = a * m, a * a * P + q
             rep = coin[:, t] | ~seen.any(1)                                   # nothing reported yet: a report
@@ -112,25 +131,135 @@ class TrackingTask:
                   - counts[rows[:, None], np.maximum(t_idx - self.window, 0)[None, :], var])
         is_query = ~is_report
         tokens = np.where(is_report, var, K + var)
-        return dict(tokens=tokens, values=values, is_query=is_query, target=target, oracle=pred,
-                    oracle_var=post_var, recent=np.where(is_query, recent, 0))
+        out = dict(tokens=tokens, values=values, is_query=is_query, target=target, oracle=pred,
+                   oracle_var=post_var, recent=np.where(is_query, recent, 0))
+        if self.irregular:
+            out["times"] = np.cumsum(gaps, 1)
+        return out
+
+
+def bursty_rates(n_seq, length, K, rate_ratio, burst_len, idle_len, idle_weight, rng):
+    """Per-position rates [n, L, K] of K sources as in TrackingTask: base rates log-uniform over a factor rate_ratio
+    (in a random order per sequence), each source alternating between active spells (mean burst_len) and idle ones
+    (mean idle_len) in which its rate is scaled by idle_weight; burst_len = 0: no bursts."""
+    rates = rate_ratio ** (-np.arange(K) / max(K - 1, 1))
+    p = np.stack([rates[rng.permutation(K)] for _ in range(n_seq)])
+    p /= p.sum(1, keepdims=True)
+    if burst_len <= 0:
+        return np.broadcast_to(p[:, None, :], (n_seq, length, K))
+    active = rng.random((n_seq, K)) < burst_len / (burst_len + idle_len)
+    flip = rng.random((n_seq, length, K))
+    p_t = np.empty((n_seq, length, K))
+    for t in range(length):
+        active = active ^ (flip[:, t] < np.where(active, 1 / burst_len, 1 / idle_len))
+        p_t[:, t] = p * np.where(active, 1.0, idle_weight)
+    return p_t / p_t.sum(-1, keepdims=True)
+
+
+@dataclass(frozen=True)
+class ThreadTask:
+    """
+    S2, unlabeled threads: the thread model of the paper with its labels hidden. K threads are independent stationary
+    OU processes in R^dim (unit variance per coordinate, correlation time corr_time), reported at bursty rates as in
+    TrackingTask; each position is a report of one thread, its current state plus noise of variance obs_var per
+    coordinate (the separation is v_inf / eta^2 = 1 / obs_var), and names no thread. The target at every position is
+    the current state of that position's own thread; the oracle is the Kalman filter that knows the labels (its
+    posterior mean after the report), so the gap to it includes the cost of inferring the labels. Dense / sparse:
+    reports of the position's thread in the previous `window` positions.
+    """
+    n_threads: int = 4
+    dim: int = 8
+    rate_ratio: float = 30.0
+    corr_time: float = 256.0
+    obs_var: float = 0.25
+    window: int = 64
+    dense_min: int = 4
+    sparse_max: int = 1
+    burst_len: float = 32.0
+    idle_len: float = 256.0
+    idle_weight: float = 0.02
+    irregular: bool = False
+    mean_gap: float = 1.0
+
+    def sample(self, n_seq, length, rng):
+        """tokens [n, L] (all 0: no labels), values [n, L, dim], is_query [n, L] (all True), target and oracle
+        [n, L, dim], the oracle's posterior variance per coordinate oracle_var [n, L], recent [n, L], the hidden labels
+        thread [n, L] (for analysis; the model does not see them), and times [n, L] if irregular."""
+        K, D = self.n_threads, self.dim
+        p_t = bursty_rates(n_seq, length, K, self.rate_ratio, self.burst_len, self.idle_len, self.idle_weight, rng)
+        u = rng.random((n_seq, length, 1))
+        var = (u > np.cumsum(p_t, -1)).sum(-1).clip(max=K - 1)
+        gaps = rng.exponential(self.mean_gap, (n_seq, length)) if self.irregular else np.ones((n_seq, length))
+        gaps[:, 0] = 0.0
+        a_t = np.exp(-gaps / self.corr_time)
+        q_t = 1 - a_t * a_t
+        rows = np.arange(n_seq)
+        x = rng.standard_normal((n_seq, K, D))                               # stationary start
+        m, P = np.zeros((n_seq, K, D)), np.ones((n_seq, K))                 # the oracle's filter per thread
+        values, target, oracle = (np.zeros((n_seq, length, D)) for _ in range(3))
+        P_hist = np.zeros((n_seq, length))
+        counts = np.zeros((n_seq, length + 1, K), dtype=np.int32)
+        for t in range(length):
+            if t > 0:
+                at, qt = a_t[:, t, None], q_t[:, t, None]
+                x = at[..., None] * x + np.sqrt(qt)[..., None] * rng.standard_normal((n_seq, K, D))
+                m, P = at[..., None] * m, at * at * P + qt
+            k = var[:, t]
+            y = x[rows, k] + rng.standard_normal((n_seq, D)) * math.sqrt(self.obs_var)
+            gain = P[rows, k] / (P[rows, k] + self.obs_var)
+            m[rows, k] = m[rows, k] + gain[:, None] * (y - m[rows, k])
+            P[rows, k] = P[rows, k] * (1 - gain)
+            values[:, t], target[:, t], oracle[:, t], P_hist[:, t] = y, x[rows, k], m[rows, k], P[rows, k]
+            counts[:, t + 1] = counts[:, t]
+            counts[rows, t + 1, k] += 1
+        t_idx = np.arange(length)
+        recent = (counts[rows[:, None], t_idx[None, :], var]
+                  - counts[rows[:, None], np.maximum(t_idx - self.window, 0)[None, :], var])
+        out = dict(tokens=np.zeros((n_seq, length), dtype=np.int64), values=values,
+                   is_query=np.ones((n_seq, length), dtype=bool), target=target, oracle=oracle, recent=recent,
+                   oracle_var=P_hist, thread=var)
+        if self.irregular:
+            out["times"] = np.cumsum(gaps, 1)
+        return out
 
 
 class TrackingModel(nn.Module):
-    """A backbone with the task's inputs and output: report and query tokens embedded (2K entries), plus the report
-    value through a linear map; a linear readout of the prediction at every position."""
+    """A backbone with the task's inputs and output: tokens embedded (n_tokens entries: report and query tokens, 2K
+    of them, in TrackingTask; one in ThreadTask), plus the report value (dim entries) through a linear map; a linear
+    readout of the prediction (dim entries) at every position. Times, when given, go to the backbone as t_measure."""
 
-    def __init__(self, backbone, n_vars, d_model):
+    def __init__(self, backbone, n_tokens, d_model, dim=1):
         super().__init__()
         self.backbone = backbone
-        self.embedding = nn.Embedding(2 * n_vars, d_model)
-        self.value_in = nn.Linear(1, d_model)
-        self.readout = nn.Linear(d_model, 1)
+        self.dim = dim
+        self.embedding = nn.Embedding(n_tokens, d_model)
+        self.value_in = nn.Linear(dim, d_model)
+        self.readout = nn.Linear(d_model, dim)
 
-    def forward(self, tokens, values):
-        h = self.embedding(tokens) + self.value_in(values[..., None].to(self.value_in.weight.dtype))
-        out, _ = self.backbone(h)
-        return self.readout(out)[..., 0]
+    def forward(self, tokens, values, times=None):
+        v = values[..., None] if self.dim == 1 else values
+        h = self.embedding(tokens) + self.value_in(v.to(self.value_in.weight.dtype))
+        out, _ = self.backbone(h, t_measure=None if times is None else times.float())
+        y = self.readout(out)
+        return y[..., 0] if self.dim == 1 else y
+
+
+def make_task(args):
+    """The task of a preset: ThreadTask (args.track_kind = "threads") or TrackingTask."""
+    kind = getattr(args, "track_kind", "tracking")
+    return (ThreadTask if kind == "threads" else TrackingTask)(**getattr(args, "track_task", {}))
+
+
+def make_model(task, backbone, d_model):
+    if isinstance(task, ThreadTask):
+        return TrackingModel(backbone, 1, d_model, dim=task.dim)
+    return TrackingModel(backbone, 2 * task.n_vars, d_model)
+
+
+def squared_error(pred, target):
+    """Squared error per position: summed over the value's coordinates for vector targets."""
+    sq = (pred - target) ** 2
+    return sq.sum(-1) if sq.dim() == 3 else sq
 
 
 def to_device(batch, device):
@@ -145,10 +274,12 @@ def evaluate(model, task, data, batch_size):
     sq = []
     for s in range(0, n, batch_size):
         b = {k: torch.as_tensor(v[s:s + batch_size], device=next(model.parameters()).device) for k, v in data.items()}
-        pred = model(b["tokens"], b["values"].float()).double()
-        sq.append(((pred - b["target"]) ** 2).cpu().numpy())
+        pred = model(b["tokens"], b["values"].float(), b.get("times")).double()
+        sq.append(squared_error(pred, b["target"]).cpu().numpy())
     sq = np.concatenate(sq)
     oracle_sq = (data["oracle"] - data["target"]) ** 2
+    if oracle_sq.ndim == 3:
+        oracle_sq = oracle_sq.sum(-1)
     q = data["is_query"]
     splits = {"all": q, "dense": q & (data["recent"] >= task.dense_min), "sparse": q & (data["recent"] <= task.sparse_max)}
     model.train()
@@ -162,17 +293,18 @@ def train_tracking(args, cli, device, build_backbone):
     <out-dir>/tracking/<name>__<date>/."""
     import datetime
     from dka.utils import seed_everything, count_parameters
-    task = TrackingTask(**getattr(args, "track_task", {}))
+    task = make_task(args)
     steps, lengths = args.track_steps, args.track_eval_lengths
     name = cli.name or cli.preset
     run_dir = os.path.join(cli.out_dir, "tracking", f"{name}__{datetime.date.today()}")
     os.makedirs(run_dir, exist_ok=True)
     test = {L: task.sample(n, L, np.random.default_rng(10_000 + L)) for L, n in zip(lengths, args.track_eval_seqs)}
-    results = {"preset": cli.preset, "task": asdict(task), "steps": steps, "batch": args.batch_size, "seeds": {}}
+    results = {"preset": cli.preset, "kind": type(task).__name__, "task": asdict(task), "steps": steps,
+               "batch": args.batch_size, "seeds": {}}
     path = os.path.join(run_dir, "results.json")
     for seed in args.track_seeds:
         seed_everything(seed)
-        model = TrackingModel(build_backbone(args), task.n_vars, args.d_e).to(device)
+        model = make_model(task, build_backbone(args), args.d_e).to(device)
         if seed == args.track_seeds[0]:
             print(f"{cli.preset}: {count_parameters(model):,} parameters, {steps} steps of {args.batch_size} x "
                   f"{args.seq_len}", flush=True)
@@ -184,9 +316,9 @@ def train_tracking(args, cli, device, build_backbone):
         t0, run_loss = time.time(), 0.0
         for step in range(1, steps + 1):
             b = to_device(task.sample(args.batch_size, args.seq_len, rng), device)
-            pred = model(b["tokens"], b["values"].float())
+            pred = model(b["tokens"], b["values"].float(), b.get("times"))
             mask = b["is_query"]
-            loss = ((pred - b["target"].float()) ** 2)[mask].mean()
+            loss = squared_error(pred, b["target"].float())[mask].mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
