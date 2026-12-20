@@ -665,6 +665,18 @@ for _key, _base in (("K3.ref", "K3"), ("D3.ref", "D3.b1.r1e4")):
     PRESETS.setdefault(f"{_key}.full", dict(_ref, dka_weight="relevance", dka_relevance_prior="query",
                                             dka_obs_gain="free", dka_key_noise="token"))
 PRESETS.setdefault("K3.ref.frz", dict(PRESETS["K3.ref"], dka_variance="frozen", dka_kernel="explicit"))
+# The stick-breaking ladder (paper, Appendix "Stick-Breaking Ladder"; added 2026-12-19): K3.ref.sbl<k> takes the first k
+# steps from the reference DKA to stick-breaking attention, cumulatively, on the explicit kernel: 1 constant filter
+# variance (K = sigmoid(zeta + l)), 2 dot-product logit (no background, norm terms or lag-dependent test), 3 the filter's
+# mean as the output (no null slot or proximal step; stick-breaking with DKA's decay and rotation), 4 no rotation,
+# 5 no decay, 6 the query's own key excluded (stick-breaking attention, with DKA's per-head zeta_h and beta_h)
+_SB_LADDER = (dict(dka_variance="constant"), dict(dka_weight="dot"), dict(dka_output="filter_mean"),
+              dict(zero_rotations=True), dict(dka_zero_decay=True), dict(dka_exclude_current=True))
+_step = dict(PRESETS["K3.ref"], dka_kernel="explicit")
+for _k, _change in enumerate(_SB_LADDER, 1):
+    _step = dict(_step, **_change)
+    PRESETS.setdefault(f"K3.ref.sbl{_k}", _step)
+_SBL_MODELS = tuple(f"K3.ref.sbl{_k}" for _k in range(1, len(_SB_LADDER) + 1))
 
 # The synthetic tasks (Appendix "Synthetic Tasks") for every model of their table: S1 .trk2 (labeled tracking, bursty),
 # S2 .ovw (frequency against recency: bursts of correlated reports against single newer ones), S3 .trk3 (S1 in
@@ -679,7 +691,7 @@ _SYN_MODELS = ("K3.ref", "K3.ref.nobg", "K3.ref.frz", "K3.ref.full", "D3.ref", "
 _ARCH = dict(no_lift=True, norm_type="rms", ffn_type="swiglu", io_projections=False)
 _TRK3 = dict(_TRK, **_ARCH, track_task=dict(_TRK_PILOT["burst"], irregular=True))
 _SEPARATION = {"s4": 0.25, "s1": 1.0, "s05": 2.0}                     # obs_var = 1 / separation
-for _base in _SYN_MODELS:
+for _base in _SYN_MODELS + _SBL_MODELS:
     PRESETS[f"{_base}.trk2"] = dict(PRESETS[_base], **dict(_TRK, **_ARCH, track_task=_TRK_PILOT["burst"]))
     PRESETS[f"{_base}.trk3"] = dict(PRESETS[_base], **_TRK3)
     PRESETS[f"{_base}.ovw"] = dict(PRESETS[_base], **dict(_TRK, **_ARCH, track_kind="overwrite", track_task={}))
@@ -693,7 +705,7 @@ for _base in _SYN_MODELS:
 # with 16 keys and 64 values, one block, trained at 1-32 updates per key (up to 528 tokens), tested at 1-128 (2064)
 _STATE_MODELS = ("K3.ref", "K3.ref.frz", "D3.ref", "B11", "B11.rope", "B2.rope", "B1")
 _STATE = dict(_TRK, **_ARCH, task="state", train_lr=1e-3, state_seeds=(2025, 2026, 2027))
-for _base in _STATE_MODELS:
+for _base in _STATE_MODELS + _SBL_MODELS:
     for _depth in (1, 2, 3, 4):
         PRESETS.setdefault(f"{_base}.a5.d{_depth}", dict(PRESETS[_base], **dict(
             _STATE, state_kind="a5", num_blocks=_depth, seq_len=64, train_batch_size=64, state_steps=15000,
@@ -710,7 +722,7 @@ _SM = dict(_PGS, seq_len=512, train_batch_size=16, norm_type="rms", ffn_type="sw
            train_embed_init_std=0.02, no_lift=True, train_weight_decay=0.0)
 for _key, _base in (("B1", "B1"), ("B2", "B2"), ("B2.rope", "B2.rope")):
     PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_base], **_SM, dka_kernel="flex"))
-for _key in ("D3.ref", "K3.ref"):
+for _key in ("D3.ref", "K3.ref") + _SBL_MODELS:
     PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_key], **_SM))
 _EXPL = dict(dka_kernel="explicit")
 _ABL = {

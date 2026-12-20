@@ -211,7 +211,9 @@ class DKACConfig:
     # Sigma_inf,j = v_inf + eta_j^2, f(x) = x / d (robust_weight=False) or the Student-t form ((nu + d) / d) log(1 + x / nu)
     # (robust_weight=True), beta = tau_h (temperature=True; else 1). Unlike "mixture", beta also tempers the log term.
     # "rare_relevance": its rare-relevance limit, log w = zeta + l (C2)
-    weight: Literal["robust", "mixture", "relevance", "rare_relevance"] = "robust"
+    # "dot" (DKA only; the stick-breaking ladder): log w = zeta + beta 2 E Re<Q~_i, K~_j> / (d eta^2), the decayed dot
+    # product with no background, no norm terms and no lag-dependent test
+    weight: Literal["robust", "mixture", "relevance", "rare_relevance", "dot"] = "robust"
     init_relevance_logit: float = 0.0  # initial beta_h (weight="mixture"), or zeta_h / the bias of zeta_i (relevance)
     # The relevance's prior log-odds: "head" a learned zeta_h per head (threads of equal size); "query" zeta_i =
     # u_h . z_i + b_h read from the query's token, u_h = 0 at initialization (C5)
@@ -278,8 +280,9 @@ class DKACConfig:
     length_prior: bool = False
 
     # --- Output: "innovation" = W_o dV (the paper); "estimate" = W_o (V + dV), the new estimate itself, as in RFA's
-    # published runs (an abstaining head then passes its own value through) ---
-    output: Literal["innovation", "estimate"] = "innovation"
+    # published runs (an abstaining head then passes its own value through); "filter_mean" (DKA only; the
+    # stick-breaking ladder) = W_o m_i, the row filter's mean from a zero prior mean, with no proximal step ---
+    output: Literal["innovation", "estimate", "filter_mean"] = "innovation"
     # --- Step gain: True = a learned unconstrained scalar alpha_h per head (initialized at 1, not weight-decayed)
     # multiplies dV before W_o, so the step is not tied to the scale of W_o (which weight decay shrinks) ---
     step_gain: bool = False
@@ -428,6 +431,8 @@ class DKACConfig:
             raise ValueError(f"head_dim must be even (conjugate frequency pairs), got {self.head_dim}")
         if self.weight == "mixture" and (self.inflation is not None or self.zero_decay_frac > 0):
             raise ValueError("weight='mixture' needs the stationary prior (no inflation) and mu > 0 in every head")
+        if type(self) is DKACConfig and (self.weight == "dot" or self.output == "filter_mean"):
+            raise ValueError("weight='dot' and output='filter_mean' are DKA's (the stick-breaking ladder), not DKA-C's")
         relevance = self.weight in ("relevance", "rare_relevance")
         if relevance and (self.inflation is not None or self.zero_decay_frac > 0 or self.static_heads
                           or self.zero_decay or self.residual not in ("euclidean", "dot") or self.key_evidence):
@@ -552,7 +557,7 @@ class DKACConfig:
             raise ValueError("flat_precision needs no inflation and weight 'robust', 'relevance' or 'rare_relevance'")
 
     @classmethod
-    def from_args(cls, args, d_model, n_heads, head_dim):
+    def from_args(cls, args, d_model, n_heads, head_dim, **extra):
         """
         Build a config from the argparse-style `args` of the presets and notebooks. The dynamics and noise
         flags are shared with RFAConfig.from_args; DKA-C's own are dka_prior, dka_init_prior_weight,
@@ -640,13 +645,14 @@ class DKACConfig:
             window_horizons=getattr(args, "dka_window_horizons", 5.0),
             window_cap=getattr(args, "dka_window_cap", None),
             epsilon=args.epsilon,
+            **extra,                                 # a subclass's own fields (DKAConfig), validated together
         )
 
 
 # DKA-C options that the exact estimator does not implement: each must keep its DKACConfig default
 _DKA_UNSUPPORTED = ("inflation", "saturation", "far_evidence", "static_heads", "brownian_static",
                     "length_prior", "transition_dt", "clock", "residual", "polar_forcing", "polar_magnitude",
-                    "polar_test", "test_scale", "zero_decay", "pure_rotation", "plain_values", "key_evidence",
+                    "polar_test", "test_scale", "pure_rotation", "plain_values", "key_evidence",
                     "key_gain_cap", "query_prior", "token_step", "lean_params", "zero_decay_frac")
 
 
@@ -675,9 +681,13 @@ class DKAConfig(DKACConfig):
     """
 
     damping: float = 1.0             # the default spectrum: RoPE's base with b = 1 (DKACConfig keeps 0.05)
-    variance: Literal["chunked", "loop", "adjoint", "frozen"] = "chunked"
+    # "constant" (the stick-breaking ladder): Sigma^- = eta^2 before every key, so K = w / (1 + w) = sigmoid(log w)
+    # depends only on its pair (no recursion, no retained evidence)
+    variance: Literal["chunked", "loop", "adjoint", "frozen", "constant"] = "chunked"
     chunk: int = 16
     anchor: Literal["proximal", "observation"] = "proximal"
+    # The stick-breaking ladder's last step: the query's own key is not scored (K_ii = 0, keys j < i only)
+    exclude_current: bool = False
 
     def __post_init__(self):
         super().__post_init__()
@@ -697,8 +707,15 @@ class DKAConfig(DKACConfig):
                                              or self.flat_precision):
             raise ValueError("the observation variant needs gamma^2 (the anchor's noise; prior='none' has none), "
                              "outputs the innovation m_i - V_i, and scores against Sigma_n (no flat precision)")
-        if self.variance not in ("chunked", "loop", "adjoint", "frozen") or self.anchor not in ("proximal", "observation"):
+        if self.variance not in ("chunked", "loop", "adjoint", "frozen", "constant") \
+                or self.anchor not in ("proximal", "observation"):
             raise ValueError(f"unknown variance {self.variance!r} or anchor {self.anchor!r}")
+        ladder = (self.variance == "constant" or self.weight == "dot" or self.output == "filter_mean"
+                  or self.exclude_current or self.zero_decay)
+        if ladder and (self.kernel != "explicit" or self.anchor != "proximal"):
+            raise ValueError("the stick-breaking ladder's options run on kernel='explicit' with anchor='proximal'")
+        if self.zero_decay and not (self.variance == "constant" and self.weight == "dot"):
+            raise ValueError("zero_decay (mu = 0: no stationary law) needs variance='constant' and weight='dot'")
         if self.chunk < 1:
             raise ValueError(f"chunk must be positive, got {self.chunk}")
         if self.kernel not in ("explicit", "triton"):
@@ -710,9 +727,9 @@ class DKAConfig(DKACConfig):
     def from_args(cls, args, d_model, n_heads, head_dim):
         """DKACConfig.from_args (the dynamics, noise, prior, temperature and step-gain flags are shared), plus
         dka_variance, dka_chunk and dka_anchor."""
-        base = super().from_args(args, d_model, n_heads, head_dim)
-        return replace(base, variance=getattr(args, "dka_variance", "chunked"), chunk=getattr(args, "dka_chunk", 16),
-                       anchor=getattr(args, "dka_anchor", "proximal"))
+        return super().from_args(args, d_model, n_heads, head_dim, variance=getattr(args, "dka_variance", "chunked"),
+                                 chunk=getattr(args, "dka_chunk", 16), anchor=getattr(args, "dka_anchor", "proximal"),
+                                 exclude_current=getattr(args, "dka_exclude_current", False))
 
 
 # RFA ablation flags (args name -> RFA default) that have no DKA-C counterpart

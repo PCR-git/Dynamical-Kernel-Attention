@@ -56,6 +56,12 @@ def test_presets_build_dka_layers():
                     robust_weight=True)
         base = re.sub(r"\.(trk2?|trkp\.[\w.]+|p12p?)$", "", preset)     # task variants keep their model's options
         want.update(expect.get(base, {}))
+        if preset.startswith("K3.ref"):     # the thread-model references and their variants: the preset's own flags
+            a = small(preset)
+            want.update(robust_weight=a.use_robust_weight, weight=a.dka_weight, kernel=a.dka_kernel,
+                        variance=getattr(a, "dka_variance", "chunked"), output=getattr(a, "dka_output", "innovation"),
+                        exclude_current=getattr(a, "dka_exclude_current", False),
+                        flat_precision=getattr(a, "dka_flat_precision", False))
         assert all(getattr(cfg, k) == v for k, v in want.items()), (preset, cfg)
 
 

@@ -226,8 +226,9 @@ class MultiheadIsotropicDKAC(nn.Module):
 
         # --- Contamination model: beta_h = logit of the prior probability of relevance ---
         self.beta = nn.Parameter(torch.full((H,), c.init_relevance_logit)) if c.weight == "mixture" else None
-        # --- Relevance: prior log-odds zeta_h per head, or zeta_i = u_h . z_i + b_h from the query (u_h = 0) ---
-        relevance = c.weight in ("relevance", "rare_relevance")
+        # --- Relevance: prior log-odds zeta_h per head, or zeta_i = u_h . z_i + b_h from the query (u_h = 0); the
+        # dot weight of DKA's stick-breaking ladder keeps zeta_h as its logit's bias ---
+        relevance = c.weight in ("relevance", "rare_relevance", "dot")
         zeta0 = torch.full((H,), c.init_relevance_logit)
         self.zeta = nn.Parameter(zeta0) if relevance and c.relevance_prior == "head" else None
         self.zeta_proj = self._scalar_proj(zeta0) if relevance and c.relevance_prior == "query" else None

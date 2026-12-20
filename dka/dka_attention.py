@@ -1,11 +1,12 @@
 import torch
+import torch.nn.functional as F
 
 from .config import DKAConfig
 from .dkac_attention import MultiheadIsotropicDKAC
-from .kernels import rotate, forcing_variance, dka_residual_norm_sq, relevance_log_weight
+from .kernels import rotate, forcing_variance, dka_residual_norm_sq, relevance_log_weight, dot_residual
 from .dka_kernels import (log_reliability, log_measurement_variance, step_noise, row_riccati_loop,
                           row_riccati_chunked, row_riccati_adjoint, row_riccati_frozen, kalman_log_weights,
-                          dka_update)
+                          dka_update, _diagonal)
 
 
 class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
@@ -44,14 +45,20 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
 
     The weights are materialized ([B, N, N, H] tensors) with kernel="explicit"; kernel="triton" is the fused kernel
     of the lean variant (dka/fused_dka.py).
+
+    The stick-breaking ladder (paper, Appendix "Stick-Breaking Ladder"; explicit kernel) removes, one at a time, what
+    separates DKA from stick-breaking attention: variance="constant" (Sigma^- = eta^2, so K_ij = sigmoid(log w_ij)),
+    weight="dot" (log w = zeta_h + beta_h 2 E Re<Q~_i, K~_j> / (d eta^2)), output="filter_mean" (W_o m_i, no proximal
+    step), zero_rotations, zero_decay (mu = 0) and exclude_current (keys j < i). With all six, the filter mean is
+    stick-breaking attention, m_i = sum_{j<i} sigmoid(l_ij) prod_{j<k<i} (1 - sigmoid(l_ik)) V_j.
     """
 
     def __init__(self, config: DKAConfig):
         if not isinstance(config, DKAConfig):
             raise TypeError("MultiheadIsotropicDKA needs a DKAConfig")
         super().__init__(config)
-        if not (self.sde_params()["mu"] > 0).all():
-            raise ValueError("DKA supports decaying heads only (every mu_h > 0)")
+        if not config.zero_decay and not (self.sde_params()["mu"] > 0).all():
+            raise ValueError("DKA supports decaying heads only (every mu_h > 0), except on the stick-breaking ladder")
 
     def forward(self, Z_q, Z_k=None, Z_v=None, t_measure=None, causal=True, return_metadata=False, key_share=None):
         """Same interface and returns as MultiheadIsotropicDKAC.forward (key_share is not used). DKA is causal only."""
@@ -108,7 +115,7 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
 
         if self.step_gain is not None:
             dV = dV * self.step_gain[:, None, None].to(dV.dtype)                # dV [B, N, H, D, 2]
-        X = dV + V if c.output == "estimate" else dV                            # new estimate, or innovation
+        X = dV + V if c.output in ("estimate", "filter_mean") else dV           # new estimate, or innovation
         if gains is not None:                                                   # times the query's gain gamma_i
             X = X * gains[0].to(X.dtype)[..., None, None]
         out = self.W_o(X.permute(0, 1, 4, 2, 3).reshape(B, N, -1))
@@ -148,15 +155,23 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             Sigma_n = Sigma_n + E * E * torch.exp(-log_prior_precision)
 
         # --- Reliabilities and measurement variances ---
-        R_sq = dka_residual_norm_sq(Q[:, i0:i1], K[:, :i1], E, E * E)          # ||K~_j - E Q~_i||^2
         tau = None if self.log_tau is None else torch.exp(self.log_tau)
-        if c.weight == "robust":
+        if c.weight != "dot":
+            R_sq = dka_residual_norm_sq(Q[:, i0:i1], K[:, :i1], E, E * E)      # ||K~_j - E Q~_i||^2
+        if c.weight == "dot":           # the ladder's logit: zeta_h + beta_h 2 E Re<Q~_i, K~_j> / (d eta^2)
+            x = -dot_residual(Q[:, i0:i1], K[:, :i1], E) / (c.head_dim * eta_sq)
+            zeta_r = zeta if zeta.dim() == 1 else zeta[:, i0:i1, None, :].to(x.dtype)
+            log_w = zeta_r + (x if tau is None else tau * x)
+        elif c.weight == "robust":
             log_w = log_reliability(R_sq, Sigma_n, p["nu"], c.head_dim, tau, c.robust_weight)
         else:                           # the relevance (Algorithm DKA): against the background N(0, v_inf + eta_j^2)
             K_sq = K[:, :i1].pow(2).sum(dim=(-1, -2))[:, None]                 # [B, 1, i1, H]
             zeta_r = zeta if zeta.dim() == 1 else zeta[:, i0:i1, None, :].to(Sigma_n.dtype)
             log_w = relevance_log_weight(R_sq, K_sq, Sigma_n, v_inf + eta_sq, c.head_dim, zeta_r, tau,
                                          p["nu"] if c.robust_weight else None, rare=c.weight == "rare_relevance")
+        if c.exclude_current:           # the query's own key is not scored: K_ii = 0
+            own = torch.arange(i1, device=Q.device)[None, :] == torch.arange(i0, i1, device=Q.device)[:, None]
+            log_w = log_w.masked_fill(own[None, :, :, None], float("-inf"))
         log_R = log_measurement_variance(log_w, eta_sq)
         if c.anchor == "observation":                                         # own token: noise gamma^2, unscored
             own = torch.arange(i1, device=Q.device)[None, :] == torch.arange(i0, i1, device=Q.device)[:, None]
@@ -164,7 +179,10 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
 
         # --- Row recursion and Kalman weights ---
         mb, vv = mu_bar[:, :i1], v1[:, :i1]
-        if c.variance == "adjoint" and n == t.shape[1]:          # all rows: the hand-written backward
+        if c.variance == "constant":    # Sigma^- = eta^2 before every key: K = w / (1 + w), no recursion
+            log_K, log_1mK = F.logsigmoid(log_w), F.logsigmoid(-log_w)
+            log_Sigma = torch.log(p["eta_sq"]) + _diagonal(log_1mK, i0)
+        elif c.variance == "adjoint" and n == t.shape[1]:          # all rows: the hand-written backward
             log_K, log_1mK, log_Sigma = row_riccati_adjoint(log_R, mb, vv, v_inf, chunk=c.chunk)
         elif c.variance in ("chunked", "adjoint"):               # (a block of rows: the same forward values)
             log_K, log_1mK, log_Sigma = row_riccati_chunked(log_R, mb, vv, v_inf, chunk=c.chunk, i0=i0)
@@ -177,6 +195,11 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
 
         # --- Update (the counter-rotation Phi+ only when the values were rotated in) ---
         cos_i, sin_i = (cos[:, i0:i1], sin[:, i0:i1]) if c.rotate_values else (None, None)
+        if c.output == "filter_mean":   # m_i = Phi+_i sum_j alpha_ij E_ij V~_j, returned as dV = m_i - V_i
+            A_hat = torch.exp(log_alpha) * E
+            M = torch.einsum("bijh,bjhdc->bihdc", A_hat, V_rot[:, :i1])
+            M = M if cos_i is None else rotate(M, cos_i, sin_i)
+            return M - V[:, i0:i1], A_hat, (A_hat * E).sum(dim=2)
         if c.anchor == "proximal":
             return dka_update(log_alpha, log_Sigma, E, V[:, i0:i1], V_rot[:, :i1], cos_i, sin_i, log_prior_precision)
         A_hat = torch.exp(log_alpha) * E
