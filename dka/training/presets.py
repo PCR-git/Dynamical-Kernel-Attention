@@ -722,6 +722,7 @@ _SM = dict(_PGS, seq_len=512, train_batch_size=16, norm_type="rms", ffn_type="sw
            train_embed_init_std=0.02, no_lift=True, train_weight_decay=0.0)
 for _key, _base in (("B1", "B1"), ("B2", "B2"), ("B2.rope", "B2.rope")):
     PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_base], **_SM, dka_kernel="flex"))
+PRESETS.setdefault("B11.sm", dict(PRESETS["B11"], **_SM))    # stick-breaking as published (explicit): the ladder's end
 for _key in ("D3.ref", "K3.ref") + _SBL_MODELS:
     PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_key], **_SM))
 _EXPL = dict(dka_kernel="explicit")
