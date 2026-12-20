@@ -667,8 +667,9 @@ for _key, _base in (("K3.ref", "K3"), ("D3.ref", "D3.b1.r1e4")):
 PRESETS.setdefault("K3.ref.frz", dict(PRESETS["K3.ref"], dka_variance="frozen", dka_kernel="explicit"))
 
 # The synthetic tasks (Appendix "Synthetic Tasks") for every model of their table: S1 .trk2 (labeled tracking, bursty),
-# S3 .trk3 (S1 in continuous time: Poisson arrivals, the times given to every model), and S2 .thr.k<K>.s<sep>
-# (unlabeled threads: K = 4 or 16 threads in R^8, separation v_inf / eta^2 = 4, 1 or 0.5)
+# S2 .ovw (frequency against recency: bursts of correlated reports against single newer ones), S3 .trk3 (S1 in
+# continuous time: Poisson arrivals, the times given to every model); .thr.k<K>.s<sep> (unlabeled threads: K = 4 or 16
+# threads in R^8, separation v_inf / eta^2 = 4, 1 or 0.5) was the first S2, dropped from the paper 2026-12-19
 _SYN_MODELS = ("K3.ref", "K3.ref.nobg", "K3.ref.frz", "K3.ref.full", "D3.ref", "D3.ref.nobg", "D3.ref.full",
                "B11", "B11.rbgn", "B11.rope", "B11.upd", "B2.rope", "B1")
 _TRK3 = dict(_TRK, track_task=dict(_TRK_PILOT["burst"], irregular=True))
@@ -676,6 +677,7 @@ _SEPARATION = {"s4": 0.25, "s1": 1.0, "s05": 2.0}                     # obs_var 
 for _base in _SYN_MODELS:
     PRESETS.setdefault(f"{_base}.trk2", dict(PRESETS[_base], **dict(_TRK, track_task=_TRK_PILOT["burst"])))
     PRESETS.setdefault(f"{_base}.trk3", dict(PRESETS[_base], **_TRK3))
+    PRESETS.setdefault(f"{_base}.ovw", dict(PRESETS[_base], **dict(_TRK, track_kind="overwrite", track_task={})))
     for _k in (4, 16):
         for _s, _obs in _SEPARATION.items():
             PRESETS.setdefault(f"{_base}.thr.k{_k}.{_s}", dict(PRESETS[_base], **dict(
@@ -722,6 +724,16 @@ for _name in ("A2", "A5", "A8", "A10", "A11"):                                # 
 PRESETS.setdefault("K3.ref.sm.A22", dict(PRESETS["K3.ref.sm"], dka_variance="frozen", **_EXPL))   # frozen variance
 PRESETS.setdefault("B2.rope.sm.A21", dict(PRESETS["B2.rope.sm"], baseline_output="innovation",
                                           baseline_null=True))                 # RoPE + ALiBi, innovation, null slot
+# Horizon under weight decay (added 2026-12-19): <ref>.sm.wd adds AdamW decay 0.1 (betas unchanged) at the RoPE ladder
+# (slowest horizon 3162 = 6.2 L), where DKA-C's lean predecessor failed beyond L (D3.b1.lean.p512.h6.wd); .wd.h1.5
+# keeps the RoPE base and floors every head's decay at 1 / (1.5 L) (only the slowest head changes, 3162 -> 768).
+# Exact DKA does not overcount correlated far keys, so it may extrapolate at 6.2 L where DKA-C does not
+for _key in ("D3.ref.sm", "K3.ref.sm"):
+    PRESETS.setdefault(f"{_key}.wd", dict(PRESETS[_key], train_weight_decay=0.1))
+    PRESETS.setdefault(f"{_key}.wd.h1.5", dict(PRESETS[f"{_key}.wd"], dka_decay_floor=1 / (1.5 * 512)))
+# K3.ref.sm's loss turned non-finite near step 3200 of 214k (2026-12-19, after a healthy start): replay it with the
+# diagnosis on (the state before the first non-finite loss or gradient and its batch go to diagnose_dump.pt)
+PRESETS.setdefault("K3.ref.sm.diag", dict(PRESETS["K3.ref.sm"], train_diagnose=True, train_stop_after=3700))
 # The seeds of Table "extrapolation": <model>.sm.s2026 and .s2027 (the .sm runs are seed 2025)
 for _key in ("B1.sm", "B2.sm", "B2.rope.sm", "D3.ref.sm", "K3.ref.sm"):
     for _seed in (2026, 2027):

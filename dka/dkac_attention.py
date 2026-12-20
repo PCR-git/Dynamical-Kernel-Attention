@@ -79,6 +79,8 @@ class MultiheadIsotropicDKAC(nn.Module):
         mu = mu * c.decay_scale
         if c.decay_cap is not None:
             mu = mu.clamp(max=c.decay_cap)
+        if c.decay_floor is not None:
+            mu = mu.clamp(min=c.decay_floor)
         mu_noise = mu                                # sets the initial forcing: sigma^2 = 2 mu v_inf
         if c.zero_decay:                             # mu = 0, with each head's forcing as at its coupled decay
             mu = torch.zeros_like(mu)

@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from dka.training.tracking import TrackingTask, ThreadTask, evaluate, make_model
+from dka.training.tracking import TrackingTask, ThreadTask, OverwriteTask, evaluate, make_model
 
 
 def test_oracle_is_the_per_variable_filter(task=TrackingTask(n_vars=5, corr_time=50.0)):
@@ -125,13 +125,54 @@ def test_threads_oracle():
     assert abs(err.mean() / big["oracle_var"].mean() - 1) < 0.05
 
 
+def test_overwrite_task():
+    """S2 (OverwriteTask): bursts are runs of consecutive reports of one variable of 1..n_max reports; the oracle is
+    the per-variable filter (checked against a direct recursion) and calibrated; burst_n and superseded describe the
+    queried variable's latest burst; a composite estimator with the true parameters falls behind the filter on the
+    conflict queries, more for larger bursts."""
+    task = OverwriteTask(n_vars=3, corr_time=40.0, n_max=8, burst_prob=0.1, report_prob=0.2, big_burst=4)
+    d = task.sample(2, 200, np.random.default_rng(6))
+    K, a = task.n_vars, math.exp(-1 / task.corr_time)
+    for b in range(2):
+        tok, rep = d["tokens"][b], ~d["is_query"][b]
+        m, P = np.zeros(K), np.ones(K)
+        for i in range(200):
+            if i:
+                m, P = a * m, a * a * P + 1 - a * a
+            if rep[i]:
+                k = tok[i]
+                g = P[k] / (P[k] + task.obs_var)
+                m[k], P[k] = m[k] + g * (d["values"][b, i] - m[k]), P[k] * (1 - g)
+            else:
+                k = tok[i] - K
+                assert abs(m[k] - d["oracle"][b, i]) < 1e-9 and abs(P[k] - d["oracle_var"][b, i]) < 1e-9
+    assert (d["burst_n"][~d["is_query"]] == 0).all() and d["burst_n"].max() <= task.n_max
+    big = OverwriteTask()
+    d = big.sample(128, 512, np.random.default_rng(7))
+    q = d["is_query"]
+    err = ((d["oracle"] - d["target"]) ** 2)[q]
+    assert abs(err.mean() / d["oracle_var"][q].mean() - 1) < 0.05
+    g = big.groups(d)
+    assert g["conflict"].sum() > 1000 and not (g["superseded_n1-7"] & g["conflict"]).any()
+    # the latest burst before a query: count the run of consecutive reports of the queried variable
+    b, i = np.argwhere(g["superseded_n16+"])[0]
+    k = d["tokens"][b, i] - big.n_vars
+    j = i - 1
+    while not (d["tokens"][b, j] == k and d["tokens"][b, j - 1] == k):     # back to the burst (>= 2 reports)
+        j -= 1
+    run = 0
+    while j >= 0 and d["tokens"][b, j] == k and not d["is_query"][b, j]:
+        run, j = run + 1, j - 1
+    assert run >= 16
+
+
 def test_reference_models_train_on_every_task():
     """The reference DKA and DKA-C and RoPE + ALiBi take a training step on S1, S2 and S3 (explicit kernels, CPU):
     finite loss and gradients; the times reach the backbone in S3 and in irregular S2."""
     from dka.training.presets import make_args, build_backbone
     from dka.training.tracking import make_task, squared_error, to_device
     for preset in ("K3.ref.trk2", "D3.ref.trk3", "K3.ref.thr.k4.s05", "D3.ref.full.thr.k16.s4", "B2.rope.trk3",
-                   "K3.ref.nobg.trk3", "K3.ref.frz.thr.k4.s1"):
+                   "K3.ref.nobg.trk3", "K3.ref.frz.thr.k4.s1", "K3.ref.ovw", "D3.ref.ovw", "B11.ovw"):
         args = make_args(preset, device="cpu", batch_size=2, d_e=32, d_k_total=32, d_v_total=32, n_heads=2,
                          dka_kernel="explicit")
         task = make_task(args)

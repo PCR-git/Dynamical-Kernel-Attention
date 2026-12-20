@@ -324,6 +324,9 @@ class DKACConfig:
     # Decay ceiling: mu_h = min(mu_h, decay_cap). With decay_cap = c / L the fast SC heads keep their high frequencies
     # alive over the training length L (E(L) = e^-c) instead of dying within a few tokens; slower heads are unchanged
     decay_cap: Optional[float] = None
+    # Decay floor: mu_h = max(mu_h, decay_floor), a ceiling 1 / decay_floor on every head's horizon that keeps the RoPE
+    # base (the rotations): with decay_floor = 1 / (1.5 L) only the heads slower than 1.5 L are damped further
+    decay_floor: Optional[float] = None
     init_qk_scale_sq: float = 4.0    # initial s_h^2 / head_dim
     # Content residual: "euclidean" = ||K~ - E Q~||^2 (the paper); "polar" = the polar model's directional residual
     # E^2 |K|^2 2 (1 - cos(Q~, K~)): the key against the query direction, lag-invariant match (with qk_norm, |K| = s_h
@@ -614,6 +617,7 @@ class DKACConfig:
             qk_norm=getattr(args, "dka_qk_norm", False),
             prope_length=getattr(args, "prope_length", None),
             decay_cap=getattr(args, "dka_decay_cap", None),
+            decay_floor=getattr(args, "dka_decay_floor", None),
             residual=getattr(args, "dka_residual", "euclidean"),
             polar_forcing=getattr(args, "dka_polar_forcing", "constant"),
             polar_magnitude=getattr(args, "dka_polar_magnitude", "token"),
