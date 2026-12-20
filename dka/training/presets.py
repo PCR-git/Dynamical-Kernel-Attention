@@ -672,12 +672,17 @@ PRESETS.setdefault("K3.ref.frz", dict(PRESETS["K3.ref"], dka_variance="frozen", 
 # threads in R^8, separation v_inf / eta^2 = 4, 1 or 0.5) was the first S2, dropped from the paper 2026-12-19
 _SYN_MODELS = ("K3.ref", "K3.ref.nobg", "K3.ref.frz", "K3.ref.full", "D3.ref", "D3.ref.nobg", "D3.ref.full",
                "B11", "B11.rbgn", "B11.rope", "B11.upd", "B2.rope", "B1")
-_TRK3 = dict(_TRK, track_task=dict(_TRK_PILOT["burst"], irregular=True))
+# Since 2026-12-19 every paper task uses the small language models' layout (_ARCH: no lift, RMSNorm, SwiGLU, no
+# input / output projections; no weight decay, as the task trainers' Adam); the S1 / S3 runs before that (lifted,
+# LayerNorm, ReLU) are in C:/dka_runs/archive_lifted_synthetic_2026-12-19. These presets are assigned, not
+# setdefault, so they replace the older .trk2 of the stick-breaking models above
+_ARCH = dict(no_lift=True, norm_type="rms", ffn_type="swiglu", io_projections=False)
+_TRK3 = dict(_TRK, **_ARCH, track_task=dict(_TRK_PILOT["burst"], irregular=True))
 _SEPARATION = {"s4": 0.25, "s1": 1.0, "s05": 2.0}                     # obs_var = 1 / separation
 for _base in _SYN_MODELS:
-    PRESETS.setdefault(f"{_base}.trk2", dict(PRESETS[_base], **dict(_TRK, track_task=_TRK_PILOT["burst"])))
-    PRESETS.setdefault(f"{_base}.trk3", dict(PRESETS[_base], **_TRK3))
-    PRESETS.setdefault(f"{_base}.ovw", dict(PRESETS[_base], **dict(_TRK, track_kind="overwrite", track_task={})))
+    PRESETS[f"{_base}.trk2"] = dict(PRESETS[_base], **dict(_TRK, **_ARCH, track_task=_TRK_PILOT["burst"]))
+    PRESETS[f"{_base}.trk3"] = dict(PRESETS[_base], **_TRK3)
+    PRESETS[f"{_base}.ovw"] = dict(PRESETS[_base], **dict(_TRK, **_ARCH, track_kind="overwrite", track_task={}))
     for _k in (4, 16):
         for _s, _obs in _SEPARATION.items():
             PRESETS.setdefault(f"{_base}.thr.k{_k}.{_s}", dict(PRESETS[_base], **dict(
@@ -687,7 +692,7 @@ for _base in _SYN_MODELS:
 # 64 and 256 (the minimum depth that solves a length, as in KLA's Figure 1). <model>.pi: proactive interference (PI-LLM)
 # with 16 keys and 64 values, one block, trained at 1-32 updates per key (up to 528 tokens), tested at 1-128 (2064)
 _STATE_MODELS = ("K3.ref", "K3.ref.frz", "D3.ref", "B11", "B11.rope", "B2.rope", "B1")
-_STATE = dict(_TRK, task="state", train_lr=1e-3, state_seeds=(2025, 2026, 2027))
+_STATE = dict(_TRK, **_ARCH, task="state", train_lr=1e-3, state_seeds=(2025, 2026, 2027))
 for _base in _STATE_MODELS:
     for _depth in (1, 2, 3, 4):
         PRESETS.setdefault(f"{_base}.a5.d{_depth}", dict(PRESETS[_base], **dict(
@@ -761,7 +766,7 @@ for _base in ("K3.ref", "D3.ref", "K3.ref.frz", "K3.ref.full", "B2"):
 # <model>.pn (five seeds), .pnp (one). Sequences reach 3002 tokens, so the models whose attention is materialized (the
 # baselines, which take the times on their explicit kernel, and DKA's frozen variance) accumulate the batch of 32
 # stays over micro-batches of 4 (the same gradient)
-_PN = dict(_P12, p12_task="next")
+_PN = dict(_P12, **_ARCH, p12_task="next")
 for _base in ("K3.ref", "D3.ref", "K3.ref.frz", "K3.ref.full", "B1", "B2", "B2.rope", "B11", "B11.rope"):
     _micro = {} if _base in ("K3.ref", "D3.ref", "K3.ref.full") else dict(p12_micro_batch=4)
     PRESETS.setdefault(f"{_base}.pn", dict(PRESETS[_base], **_PN, **_micro))
