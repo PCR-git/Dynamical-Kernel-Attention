@@ -1,6 +1,4 @@
 import math
-import os
-import sys
 
 import torch
 import torch.nn as nn
@@ -19,19 +17,6 @@ def softmax_plus_one(scores, null_logit=0.0):
     m = torch.maximum(scores.amax(dim=-1, keepdim=True), b)
     e = torch.exp(scores - m)
     return e / (e.sum(dim=-1, keepdim=True) + torch.exp(b - m))
-
-
-SB_REPO = os.environ.get("STICKBREAKING_REPO", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))), "ext", "stickbreaking-attention"))
-
-
-def official_stick_breaking():
-    """sb_attn of the official stick-breaking kernels (github.com/shawntan/stickbreaking-attention, imported from its
-    clone at SB_REPO, not installed): (q, k, v [B, H, L, D], inv_temp, attend_current) -> (out, remainder [B, H, L])."""
-    if SB_REPO not in sys.path:
-        sys.path.insert(0, SB_REPO)
-    from stickbreaking_attention.sb_attn import sb_attn
-    return sb_attn
 
 
 def stick_breaking(scores, i0=0, current=False):
@@ -207,13 +192,6 @@ class MultiHeadAttentionLayer(nn.Module):
     def _fused(self, Q, K, V, causal):
         """kernel='fused': the same attention without materializing the weights (Q, K, V: [B, H, L, D_head])."""
         c = self.config
-        if c.stick_breaking:                         # the official Triton kernel (Tan et al., 2025)
-            sb_attn = official_stick_breaking()
-            context, rem = sb_attn(Q.contiguous(), K.contiguous(), V.contiguous(),
-                                   inv_temp=1 / math.sqrt(self.head_dim), attend_current=c.sb_current)
-            if c.sb_remainder:                       # + (1 - sum_j A_ij) r_h
-                context = context + rem[..., None].to(context.dtype) * self.remainder_bias.to(context.dtype)
-            return context
         L = K.shape[2]
         scale = 1 / math.sqrt(self.head_dim)
         if c.yarn_original_length is not None and c.rope in ("rope", "sc_rope"):

@@ -112,10 +112,6 @@ class AttentionConfig:
             raise ValueError("length_temper tempers the static heads: it needs static_heads >= 1")
         if self.kernel not in ("explicit", "fused"):
             raise ValueError(f"kernel must be 'explicit' or 'fused', got {self.kernel!r}")
-        if self.kernel == "fused" and self.stick_breaking and (self.output != "estimate" or self.sb_group_norm
-                                                               or self.alibi or self.rope is not None):
-            raise ValueError("kernel='fused' with stick_breaking runs the official Triton kernel (Tan et al.): "
-                             "output 'estimate', no group norm, no positional encoding")
         if self.kernel == "fused" and (self.decay_damping is not None or self.kerple_log):
             raise ValueError("kernel='fused' does not support decay_damping or kerple_log")
         if self.output not in ("estimate", "innovation", "update"):

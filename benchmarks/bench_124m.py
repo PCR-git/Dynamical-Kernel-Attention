@@ -1,9 +1,7 @@
 """
 Training-step cost of the 124M models (the paper's Cost paragraph): a compiled training step (forward, backward,
 AdamW) of the full model at 1024, 4096 and 8192 tokens with 8192 tokens per micro-batch, bf16 autocast, and the peak
-memory, for RoPE (PyTorch's fused attention: cuDNN / flash), RoPE + ALiBi (FlexAttention), stick-breaking (the
-official Triton kernel of Tan et al., github.com/shawntan/stickbreaking-attention, imported from its clone; see
-dka/model/baselines/attention.py SB_REPO), DKA-C and DKA, each in the lean form (flat precision,
+memory, for RoPE (PyTorch's fused attention: cuDNN / flash), RoPE + ALiBi (FlexAttention), DKA-C and DKA, each in the lean form (flat precision,
 exponential weight) and in the reference form (the rare relevance with the background and the lag-dependent variance,
 learned value-rotation rate), all on their fused kernels. The size is the 124M presets' (12 layers x 768, 12 heads of
 64 channels, no lift, RMSNorm and SwiGLU). Each configuration runs in its own process; the time is the median of 8
@@ -24,7 +22,6 @@ _REF = dict(dka_flat_precision=False, dka_lean_params=False, dka_weight="rare_re
 MODELS = {                                                   # name: (preset, overrides)
     "rope": ("B1.pp1024.nl", {}),
     "rope_alibi": ("B2.rope.pp1024.nl", {}),                # RoPE + ALiBi on FlexAttention
-    "sb": ("B1.pp1024.nl", dict(use_rope=False, use_stick_breaking=True)),   # stick-breaking, official Triton kernel
     "dkac_lean": ("D3.b1.pp1024.nl", {}),
     "dkac_ref": ("D3.b1.pp1024.nl", _REF),
     "dka_lean": ("D3.b1.pp1024.nl", dict(attention_type="dka", dka_lean_params=False)),
