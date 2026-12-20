@@ -1,1 +1,3 @@
 gpt2_tokenizer/** -text
+handoff/*.sh text eol=lf
+handoff/lists/*.txt text eol=lf
