@@ -682,6 +682,20 @@ for _base in _SYN_MODELS:
         for _s, _obs in _SEPARATION.items():
             PRESETS.setdefault(f"{_base}.thr.k{_k}.{_s}", dict(PRESETS[_base], **dict(
                 _TRK, track_kind="threads", track_task=dict(n_threads=_k, obs_var=_obs))))
+# State tracking with discrete answers (dka/training/state_tasks.py; run with train_lm --dataset state), width 128,
+# 8 heads, as the synthetic tasks. <model>.a5.d<k>: the A5 word problem with k blocks, trained at 64 tokens, tested at
+# 64 and 256 (the minimum depth that solves a length, as in KLA's Figure 1). <model>.pi: proactive interference (PI-LLM)
+# with 16 keys and 64 values, one block, trained at 1-32 updates per key (up to 528 tokens), tested at 1-128 (2064)
+_STATE_MODELS = ("K3.ref", "K3.ref.frz", "D3.ref", "B11", "B11.rope", "B2.rope", "B1")
+_STATE = dict(_TRK, task="state", train_lr=1e-3, state_seeds=(2025, 2026, 2027))
+for _base in _STATE_MODELS:
+    for _depth in (1, 2, 3, 4):
+        PRESETS.setdefault(f"{_base}.a5.d{_depth}", dict(PRESETS[_base], **dict(
+            _STATE, state_kind="a5", num_blocks=_depth, seq_len=64, train_batch_size=64, state_steps=15000,
+            state_eval_lengths=(64, 256), state_eval_seqs=(1024, 256), state_eval_batch=64)))
+    PRESETS.setdefault(f"{_base}.pi", dict(PRESETS[_base], **dict(
+        _STATE, state_kind="pi", train_batch_size=32, state_steps=8000,
+        state_eval_updates=(1, 2, 4, 8, 16, 32, 64, 128), state_eval_seqs=256, state_eval_batch=8)))
 # The small-scale language models of the paper (Appendix "Small Models"): 17.6M, 6 x 256, 8 heads of 32 channels (no
 # lift), RMSNorm and SwiGLU (672), PG-19 (1.76B tokens of a fixed random subset, one pass in 15 parts), 16 x 512, bf16,
 # Adam (0.9, 0.999) without weight decay, peak lr 1e-3. <model>.sm: B1 RoPE, B2 ALiBi, B3 RoPE + ALiBi (B2.rope),
