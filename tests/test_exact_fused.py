@@ -415,6 +415,47 @@ def test_triton_training():
           f"triton {b[0]:.4f} {b[29]:.4f} {b[-1]:.4f}")
     assert ((a - b).abs() / a).max() < 1e-3, (a - b).abs().max()
 
+def test_triton_rel_gains_at_one():
+    """The rare relevance with a huge prior (zeta = 40: R = eta^2 e^-40, so K rounds to 1) through every forward tile
+    configuration, in bf16 with gradients (the setting of K3.ref.sm's NaN at 128-row tiles, 2026-12-20): output and
+    gradients finite, and the output close to the explicit layer's in float32 (1 - K floored at 2^-60: the key resets
+    the row, the exact filter's limit)."""
+    if not torch.cuda.is_available():
+        print("  (no GPU, skipped)")
+        return
+    import dka.fused_dka as fd
+    from dka.training.presets import make_args, build_backbone
+    small = dict(d_e=64, d_k_total=64, d_v_total=64, n_heads=4, num_blocks=1)
+    torch.manual_seed(0)
+    ref = build_backbone(make_args("K3.ref", device="cuda", dka_kernel="explicit", **small)).cuda()
+    fused = build_backbone(make_args("K3.ref", device="cuda", **small)).cuda()
+    for m in (ref, fused):
+        for n, p in m.named_parameters():
+            if n.endswith("attn.zeta"):
+                p.data.fill_(40.0)
+    fused.load_state_dict(ref.state_dict())
+    x = torch.randn(2, 300, 64, device="cuda")
+    want, _ = ref(x)
+    configs = list(fd._CONFIGS)
+    try:
+        for cfg in configs:
+            fd._CONFIGS[:] = [cfg]
+            fd._TUNED.clear()
+            fd._BWD_TUNED.clear()
+            fused.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                out, _ = fused(x)
+            out.float().square().sum().backward()
+            assert torch.isfinite(out).all(), cfg
+            assert all(torch.isfinite(p.grad).all() for p in fused.parameters() if p.grad is not None), cfg
+            err = ((out.float() - want).abs().max() / want.abs().max()).item()
+            assert err < 3e-2, (cfg, err)
+    finally:
+        fd._CONFIGS[:] = configs
+        fd._TUNED.clear()
+        fd._BWD_TUNED.clear()
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

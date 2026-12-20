@@ -23,6 +23,10 @@ import torch.nn.functional as F
 from .kernels import rotate
 
 LOG_R_MAX = 60.0     # measurement variances above e^60 (gain < e^-60 v_inf) are treated as e^60
+# Log-weights above LOG_W_MAX are treated as LOG_W_MAX (R >= eta^2 e^-10). Only the rare relevance's unbounded weight
+# e^{zeta + l} reaches it: a key 2e4 times more likely relevant than not is as good as certain, and beyond about e^20
+# the fused kernel's variance scan breaks down in float32 (2026-12-20); both kernels apply the same cap
+LOG_W_MAX = 10.0
 
 
 def log_reliability(R_sq, Sigma_n, nu, d, tau=None, robust=True):
@@ -41,8 +45,8 @@ def log_reliability(R_sq, Sigma_n, nu, d, tau=None, robust=True):
 
 
 def log_measurement_variance(log_w, eta_sq):
-    """log R = log eta^2 - log w, clamped above at LOG_R_MAX. log_w [B, N, N, H], eta_sq [H]."""
-    return (torch.log(eta_sq) - log_w).clamp(max=LOG_R_MAX)
+    """log R = log eta^2 - min(log w, LOG_W_MAX), clamped above at LOG_R_MAX. log_w [B, N, N, H], eta_sq [H]."""
+    return (torch.log(eta_sq) - log_w.clamp(max=LOG_W_MAX)).clamp(max=LOG_R_MAX)
 
 
 def step_noise(mu, v_inf, t):

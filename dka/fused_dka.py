@@ -25,6 +25,12 @@ from triton.runtime.errors import OutOfResources
 
 LOG_R_MAX = tl.constexpr(60.0)   # as dka/dka_kernels.py and dka/fused_dka_reference.py
 LOG2E = tl.constexpr(1.4426950408889634)
+# Floor of 1 - K. With weights <= 1, 1 - K >= eta^2 / (v_inf + eta^2); the rare relevance's weight e^{zeta + l} is
+# unbounded, so a strongly relevant key drives R -> 0 and K -> 1, where 1 - K = 1 - sigma / R cancels to 0 or below
+# in float32 (log2 -> -inf or NaN; 2026-12-20, K3.ref.sm at 128-row tiles). The floor makes such a key reset the row
+# (earlier weights times 2^-60), the limit of the exact filter, and the backward takes the floored value's derivative
+OMK_MIN = tl.constexpr(8.673617379884035e-19)   # 2^-60
+LOG_W_MAX = tl.constexpr(10.0)   # as dka/dka_kernels.py: the rare relevance's log-weight capped, R >= eta_j^2 e^-10
 
 
 @triton.jit
@@ -101,7 +107,8 @@ def _fwd_tile(acc, sig, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
                             LOG_R_MAX * LOG2E)
     elif REL:                                    # log R = lb_j - zeta_i + c R^2 / s + beta log s
         sv = v_inf * (1.0 - e * e) + cs[None, :]
-        log2_r = tl.minimum((lb[None, :] - zr[:, None]) * LOG2E + (kappa * LOG2E) * (r2 / sv) + log_eta * tl.log2(sv),
+        log2_r = tl.minimum(tl.maximum((lb[None, :] - zr[:, None]) * LOG2E + (kappa * LOG2E) * (r2 / sv)
+                                       + log_eta * tl.log2(sv), tl.log2(cs)[None, :] - LOG_W_MAX * LOG2E),
                             LOG_R_MAX * LOG2E)
     elif COLK:                                   # log R = log eta_j^2 + kappa (eta^2 / eta_j^2) R^2
         log2_r = tl.minimum((log_eta * LOG2E + lb[None, :] * LOG2E) + (kappa * LOG2E) * (r2 * cs[None, :]),
@@ -124,10 +131,9 @@ def _fwd_tile(acc, sig, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
     sigma = libdevice.fast_dividef(a * sig[:, None] + b, c * sig[:, None] + 1.0)
 
     # gains, and the weights of the values: K_c times e^{D_e - D_c}, D the in-tile cumulative sums of
-    # ell = log(1 - K) - mu dt, here in base 2 (lg2 and ex2 are single instructions); 1 - K >= eta^2 /
-    # (v_inf + eta^2), so the log loses nothing
+    # ell = log(1 - K) - mu dt, here in base 2 (lg2 and ex2 are single instructions); 1 - K floored at OMK_MIN
     kg = sigma * inv_r
-    ell = tl.log2(1.0 - kg) - mu2 * dt[None, :]
+    ell = tl.log2(tl.maximum(1.0 - kg, OMK_MIN)) - mu2 * dt[None, :]
     if MASK:
         ell = tl.where(valid, ell, 0.0)
     if ABLATE < 2:
@@ -370,7 +376,11 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
     else:
         log2_r_raw = log_eta * LOG2E + (kappa * LOG2E) * r2
     valid = col_ok[None, :] & (offs_n[None, :] <= offs_m[:, None]) & row_ok[:, None]
-    log2_r = tl.where(valid, tl.minimum(log2_r_raw, LOG_R_MAX * LOG2E), LOG_R_MAX * LOG2E)
+    if REL and not SIG:                          # the log-weight cap (LOG_W_MAX): R >= eta_j^2 e^-10
+        log2_r_lo = tl.log2(cs)[None, :] - LOG_W_MAX * LOG2E
+    else:
+        log2_r_lo = -3.0e38
+    log2_r = tl.where(valid, tl.minimum(tl.maximum(log2_r_raw, log2_r_lo), LOG_R_MAX * LOG2E), LOG_R_MAX * LOG2E)
     inv_r = tl.exp2(-log2_r)
     rho = libdevice.fast_dividef(inv_r, v1[None, :] * inv_r + 1.0)
     one_m = 1.0 - v1[None, :] * rho
@@ -381,7 +391,8 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
         a, b, c = tl.associative_scan((a, b, c), 1, _moebius_combine)
     sigma = libdevice.fast_dividef(a * sig_in[:, None] + b, c * sig_in[:, None] + 1.0)
     kg = sigma * inv_r
-    omk = 1.0 - kg
+    omk_raw = 1.0 - kg
+    omk = tl.maximum(omk_raw, OMK_MIN)                                          # as the forward (OMK_MIN)
     ell = tl.where(valid, tl.log2(omk) - mu2 * dt[None, :], 0.0)
     d = tl.cumsum(ell, 1)
     d_e = tl.sum(ell, 1)
@@ -406,7 +417,7 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
     # --- the adjoint of the variance recursion ---
     own = (offs_n[None, :] == offs_m[:, None]) & valid
     inv_sigma = libdevice.fast_dividef(1.0, sigma)
-    k_omk = libdevice.fast_dividef(kg, omk)                                      # K / (1 - K)
+    k_omk = tl.where(omk_raw > OMK_MIN, libdevice.fast_dividef(kg, omk), 0.0)  # K / (1 - K); 0 where floored
     direct = (G - g_ell * k_omk + tl.where(own, dls[:, None], 0.0)) * inv_sigma
     fp = mb[None, :] * omk * omk
     sa = tl.where(valid, fp, 0.0)
@@ -422,7 +433,8 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
     g_vinf += tl.sum(dsm * (1.0 - mb[None, :]), 1)
 
     # --- through log R = log eta^2 + kappa R^2 (unclamped), R^2 = |k|^2 + E^2 |q|^2 - 2 E s (positive) ---
-    dlogr = tl.where(valid & (log2_r_raw < LOG_R_MAX * LOG2E), -G + g_ell * k_omk + lam * kg * sigma, 0.0)
+    dlogr = tl.where(valid & (log2_r_raw < LOG_R_MAX * LOG2E) & (log2_r_raw > log2_r_lo),
+                     -G + g_ell * k_omk + lam * kg * sigma, 0.0)
     if REL:      # through x (G_x = dL/dx): g_eta, g_kap carry dbeta, dc; per key dlb_j and deta_j (in DCS)
         if SIG:                                  # dlogR / dx = -sigmoid(-x) = -1 / (1 + 2^x2)
             g_x = -dlogr / (1.0 + tl.exp2(x2))
