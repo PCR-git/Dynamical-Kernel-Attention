@@ -570,7 +570,7 @@ class DKACConfig:
         if getattr(args, "scale_decay_by_time_interval", False):
             decay_scale = args.max_fixed_decay / (args.seq_len - 1)
         else:
-            decay_scale = 1.0
+            decay_scale = getattr(args, "dka_decay_scale", 1.0)   # < 1: every horizon longer, rotations unchanged
         use_sc = args.use_SC_RoPE
         return cls(
             d_model=d_model, n_heads=n_heads, head_dim=head_dim,

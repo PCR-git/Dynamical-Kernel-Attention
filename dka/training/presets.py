@@ -683,7 +683,7 @@ _SBL_MODELS = tuple(f"K3.ref.sbl{_k}" for _k in range(1, len(_SB_LADDER) + 1))
 # continuous time: Poisson arrivals, the times given to every model); .thr.k<K>.s<sep> (unlabeled threads: K = 4 or 16
 # threads in R^8, separation v_inf / eta^2 = 4, 1 or 0.5) was the first S2, dropped from the paper 2026-12-19
 _SYN_MODELS = ("K3.ref", "K3.ref.nobg", "K3.ref.frz", "K3.ref.full", "D3.ref", "D3.ref.nobg", "D3.ref.full",
-               "B11", "B11.rbgn", "B11.rope", "B11.upd", "B2.rope", "B1")
+               "B11", "B11.rbgn", "B11.rope", "B11.upd", "B2.rope", "B1", "B2")
 # Since 2026-12-19 every paper task uses the small language models' layout (_ARCH: no lift, RMSNorm, SwiGLU, no
 # input / output projections; no weight decay, as the task trainers' Adam); the S1 / S3 runs before that (lifted,
 # LayerNorm, ReLU) are in C:/dka_runs/archive_lifted_synthetic_2026-12-19. These presets are assigned, not
@@ -703,7 +703,7 @@ for _base in _SYN_MODELS + _SBL_MODELS:
 # 8 heads, as the synthetic tasks. <model>.a5.d<k>: the A5 word problem with k blocks, trained at 64 tokens, tested at
 # 64 and 256 (the minimum depth that solves a length, as in KLA's Figure 1). <model>.pi: proactive interference (PI-LLM)
 # with 16 keys and 64 values, one block, trained at 1-32 updates per key (up to 528 tokens), tested at 1-128 (2064)
-_STATE_MODELS = ("K3.ref", "K3.ref.frz", "D3.ref", "B11", "B11.rope", "B2.rope", "B1")
+_STATE_MODELS = ("K3.ref", "K3.ref.frz", "D3.ref", "B11", "B11.rope", "B2.rope", "B1", "B2")
 _STATE = dict(_TRK, **_ARCH, task="state", train_lr=1e-3, state_seeds=(2025, 2026, 2027))
 for _base in _STATE_MODELS + _SBL_MODELS:
     for _depth in (1, 2, 3, 4):
@@ -758,16 +758,24 @@ PRESETS.setdefault("B2.rope.sm.A21", dict(PRESETS["B2.rope.sm"], baseline_output
                                           baseline_null=True))                 # RoPE + ALiBi, innovation, null slot
 # Horizon under weight decay (added 2026-12-19): <ref>.sm.wd adds AdamW decay 0.1 (betas unchanged) at the RoPE ladder
 # (slowest horizon 3162 = 6.2 L), where DKA-C's lean predecessor failed beyond L (D3.b1.lean.p512.h6.wd); .wd.h1.5
-# keeps the RoPE base and floors every head's decay at 1 / (1.5 L) (only the slowest head changes, 3162 -> 768).
+# keeps the RoPE base and floors every head's decay at 1 / (1.5 L) (the two slowest heads change: 3162 and 1000 -> 768).
 # Exact DKA does not overcount correlated far keys, so it may extrapolate at 6.2 L where DKA-C does not
 for _key in ("D3.ref.sm", "K3.ref.sm"):
+    # Horizon sweep (no weight decay; 2026-12-20): D3.ref.sm (slowest horizons 3162 = 6.2 L and 1000 = 2 L) went from
+    # 27.6 at 512 to 52 at 8192: composite pooling counts every key within a horizon, so heads slower than L see far
+    # more keys at test than in training. .h1.5 caps every horizon at 1.5 L (heads 0 and 1 -> 768), .h3 at 3 L (head 0
+    # -> 1536), and .h12 doubles every horizon (decay x 1/2, rotations unchanged; slowest 6324 = 12.4 L); the plain
+    # preset is 6.2 L. Exact DKA does not overcount correlated keys, so it may extrapolate where DKA-C needs the cap
+    PRESETS.setdefault(f"{_key}.h1.5", dict(PRESETS[_key], dka_decay_floor=1 / (1.5 * 512)))
+    PRESETS.setdefault(f"{_key}.h3", dict(PRESETS[_key], dka_decay_floor=1 / (3 * 512)))
+    PRESETS.setdefault(f"{_key}.h12", dict(PRESETS[_key], dka_decay_scale=0.5))
     PRESETS.setdefault(f"{_key}.wd", dict(PRESETS[_key], train_weight_decay=0.1))
     PRESETS.setdefault(f"{_key}.wd.h1.5", dict(PRESETS[f"{_key}.wd"], dka_decay_floor=1 / (1.5 * 512)))
 # K3.ref.sm's loss turned non-finite near step 3200 of 214k (2026-12-19, after a healthy start): replay it with the
 # diagnosis on (the state before the first non-finite loss or gradient and its batch go to diagnose_dump.pt)
 PRESETS.setdefault("K3.ref.sm.diag", dict(PRESETS["K3.ref.sm"], train_diagnose=True, train_stop_after=3700))
 # The seeds of Table "extrapolation": <model>.sm.s2026 and .s2027 (the .sm runs are seed 2025)
-for _key in ("B1.sm", "B2.sm", "B2.rope.sm", "D3.ref.sm", "K3.ref.sm"):
+for _key in ("B1.sm", "B2.sm", "B2.rope.sm", "B11.sm", "D3.ref.sm", "K3.ref.sm"):
     for _seed in (2026, 2027):
         PRESETS.setdefault(f"{_key}.s{_seed}", dict(PRESETS[_key], train_seed=_seed))
 # PhysioNet (Table "physionet") for the reference models, DKA's frozen-variance and full variants, and ALiBi
