@@ -715,16 +715,23 @@ for _base in _STATE_MODELS + _SBL_MODELS:
         state_eval_updates=(1, 2, 4, 8, 16, 32, 64, 128), state_eval_seqs=256, state_eval_batch=8)))
 # The small-scale language models of the paper (Appendix "Small Models"): 17.6M, 6 x 256, 8 heads of 32 channels (no
 # lift), RMSNorm and SwiGLU (672), PG-19 (1.76B tokens of a fixed random subset, one pass in 15 parts), 16 x 512, bf16,
-# Adam (0.9, 0.999) without weight decay, peak lr 1e-3. <model>.sm: B1 RoPE, B2 ALiBi, B3 RoPE + ALiBi (B2.rope),
-# D3.ref.sm (reference DKA-C) and K3.ref.sm (reference DKA); <ref>.A<n>: the ablations A1-A22 of Table "ablation"
-# (A2, A3, A5, A13, A14, A18 and A22 on the explicit kernel, the rest fused). Run with train_lm --dataset pg19.
+# AdamW (0.9, 0.999) with weight decay 0.1 on matrices and embeddings (not biases, norms or per-head scalars), peak
+# lr 1e-3 (since 2026-12-20, the user: one recipe at both scales; decay also removes the large key norms that once
+# kept far keys out by accident). Every DKA and DKA-C horizon is capped at 1.5 L (_CAP: a decay floor 1 / (1.5 L);
+# heads 0 and 1, 3162 and 1000 tokens, become 768; the rotations keep RoPE's base): composite pooling counts every
+# key within a horizon, so a head slower than L sees far more keys at test than in training (the uncapped D3.ref.sm
+# without decay: 27.6 at 512, 52 at 8192). <model>.sm: B1 RoPE, B2 ALiBi, B3 RoPE + ALiBi (B2.rope), B11
+# stick-breaking, D3.ref.sm (reference DKA-C) and K3.ref.sm (reference DKA); <ref>.A<n>: the ablations A1-A22 of
+# Table "ablation" (A2, A3, A5, A13, A14, A18 and A22 on the explicit kernel, the rest fused). train_lm --dataset pg19.
 _SM = dict(_PGS, seq_len=512, train_batch_size=16, norm_type="rms", ffn_type="swiglu", io_projections=False,
-           train_embed_init_std=0.02, no_lift=True, train_weight_decay=0.0)
+           train_embed_init_std=0.02, no_lift=True, train_weight_decay=0.1, train_betas=(0.9, 0.999))
+_CAP = dict(dka_decay_floor=1 / (1.5 * 512))
 for _key, _base in (("B1", "B1"), ("B2", "B2"), ("B2.rope", "B2.rope")):
     PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_base], **_SM, dka_kernel="flex"))
 PRESETS.setdefault("B11.sm", dict(PRESETS["B11"], **_SM))    # stick-breaking as published (explicit): the ladder's end
-for _key in ("D3.ref", "K3.ref") + _SBL_MODELS:
-    PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_key], **_SM))
+for _key in ("D3.ref", "K3.ref") + _SBL_MODELS:              # the ladder's rungs without decay (5, 6) take no cap
+    _cap = {} if PRESETS[_key].get("dka_zero_decay") else _CAP
+    PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_key], **_SM, **_cap))
 _EXPL = dict(dka_kernel="explicit")
 _ABL = {
     "A1": dict(dka_weight="relevance"),                                         # sigmoid relevance
@@ -745,7 +752,7 @@ _ABL = {
     "A15": dict(dka_learn_value_rotation=False),                                # full value rotation (rate 1)
     "A16": dict(dka_learn_value_rotation=False, rotate_values=False),           # no value rotation
     "A17": dict(zero_rotations=True),                                           # no rotations
-    "A18": dict(dka_weight="robust", dka_zero_decay=True, **_EXPL),   # zero decay (no stationary law: Welsch weight)
+    "A18": dict(dka_weight="robust", dka_zero_decay=True, dka_decay_floor=None, **_EXPL),   # zero decay (Welsch weight)
     "A19": dict(use_SC_RoPE=False, dka_decay_init="alibi"),                     # ALiBi's decays, RoPE's full spectrum
     "A20": dict(dka_learn_decay=True),                                          # learned decay
 }
@@ -756,24 +763,19 @@ for _name in ("A2", "A5", "A8", "A10", "A11"):                                # 
 PRESETS.setdefault("K3.ref.sm.A22", dict(PRESETS["K3.ref.sm"], dka_variance="frozen", **_EXPL))   # frozen variance
 PRESETS.setdefault("B2.rope.sm.A21", dict(PRESETS["B2.rope.sm"], baseline_output="innovation",
                                           baseline_null=True))                 # RoPE + ALiBi, innovation, null slot
-# Horizon under weight decay (added 2026-12-19): <ref>.sm.wd adds AdamW decay 0.1 (betas unchanged) at the RoPE ladder
-# (slowest horizon 3162 = 6.2 L), where DKA-C's lean predecessor failed beyond L (D3.b1.lean.p512.h6.wd); .wd.h1.5
-# keeps the RoPE base and floors every head's decay at 1 / (1.5 L) (the two slowest heads change: 3162 and 1000 -> 768).
-# Exact DKA does not overcount correlated far keys, so it may extrapolate at 6.2 L where DKA-C does not
+# Horizon sweep (2026-12-20; under the recipe above): the cap is the reference's; .nocap restores RoPE's ladder at b = 1
+# (slowest 3162 = 6.2 L), .h3 caps at 3 L (head 0 -> 1536), .b05 lowers the damping b to 1/2 with no cap (every horizon
+# doubled, 6325 = 12.4 L; the rotations unchanged). Exact DKA does not overcount correlated keys, so it may extrapolate
+# without the cap where DKA-C cannot
 for _key in ("D3.ref.sm", "K3.ref.sm"):
-    # Horizon sweep (no weight decay; 2026-12-20): D3.ref.sm (slowest horizons 3162 = 6.2 L and 1000 = 2 L) went from
-    # 27.6 at 512 to 52 at 8192: composite pooling counts every key within a horizon, so heads slower than L see far
-    # more keys at test than in training. .h1.5 caps every horizon at 1.5 L (heads 0 and 1 -> 768), .h3 at 3 L (head 0
-    # -> 1536), and .h12 doubles every horizon (decay x 1/2, rotations unchanged; slowest 6324 = 12.4 L); the plain
-    # preset is 6.2 L. Exact DKA does not overcount correlated keys, so it may extrapolate where DKA-C needs the cap
-    PRESETS.setdefault(f"{_key}.h1.5", dict(PRESETS[_key], dka_decay_floor=1 / (1.5 * 512)))
+    PRESETS.setdefault(f"{_key}.nocap", dict(PRESETS[_key], dka_decay_floor=None))
     PRESETS.setdefault(f"{_key}.h3", dict(PRESETS[_key], dka_decay_floor=1 / (3 * 512)))
-    PRESETS.setdefault(f"{_key}.h12", dict(PRESETS[_key], dka_decay_scale=0.5))
-    PRESETS.setdefault(f"{_key}.wd", dict(PRESETS[_key], train_weight_decay=0.1))
-    PRESETS.setdefault(f"{_key}.wd.h1.5", dict(PRESETS[f"{_key}.wd"], dka_decay_floor=1 / (1.5 * 512)))
-# K3.ref.sm's loss turned non-finite near step 3200 of 214k (2026-12-19, after a healthy start): replay it with the
-# diagnosis on (the state before the first non-finite loss or gradient and its batch go to diagnose_dump.pt)
-PRESETS.setdefault("K3.ref.sm.diag", dict(PRESETS["K3.ref.sm"], train_diagnose=True, train_stop_after=3700))
+    PRESETS.setdefault(f"{_key}.b05", dict(PRESETS[_key], dka_decay_floor=None, damping=0.5))
+# K3.ref.sm's loss turned non-finite near step 3200 of 214k (2026-12-19, after a healthy start; then without weight decay
+# or cap): replay that setup with the diagnosis on (the state before the first non-finite loss or gradient and its batch
+# go to diagnose_dump.pt)
+PRESETS.setdefault("K3.ref.sm.diag", dict(PRESETS["K3.ref.sm"], train_weight_decay=0.0, dka_decay_floor=None,
+                                          train_diagnose=True, train_stop_after=3700))
 # The seeds of Table "extrapolation": <model>.sm.s2026 and .s2027 (the .sm runs are seed 2025)
 for _key in ("B1.sm", "B2.sm", "B2.rope.sm", "B11.sm", "D3.ref.sm", "K3.ref.sm"):
     for _seed in (2026, 2027):
