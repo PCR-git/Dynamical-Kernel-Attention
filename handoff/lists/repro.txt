@@ -1,0 +1,4 @@
+# Reproduction check (RUNBOOK.md, step 4): S2 with the reference DKA and DKA-C, three seeds each; compare with
+# handoff/check_reproduction.py
+K3.ref.ovw tracking
+D3.ref.ovw tracking

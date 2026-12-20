@@ -1,0 +1,98 @@
+{
+ "preset": "K3.ref.ovw",
+ "kind": "OverwriteTask",
+ "task": {
+  "n_vars": 8,
+  "corr_time": 512.0,
+  "obs_var": 0.5,
+  "n_max": 32,
+  "burst_prob": 0.03,
+  "report_prob": 0.15,
+  "big_burst": 8
+ },
+ "steps": 8000,
+ "batch": 32,
+ "seeds": {
+  "2025": {
+   "512": {
+    "all": 1.0022146970003976,
+    "conflict": 1.0032251942603925,
+    "superseded_n1-7": 1.001934439480363,
+    "superseded_n8-15": 1.0026933368309365,
+    "superseded_n16+": 1.0037225369482814,
+    "oracle_mse": 0.3019696105605921,
+    "share_conflict": 0.16590117246088393,
+    "share_superseded_n1-7": 0.6378152192309263,
+    "share_superseded_n8-15": 0.07878657009962124,
+    "share_superseded_n16+": 0.08711460236126269
+   },
+   "2048": {
+    "all": 1.0017688110204153,
+    "conflict": 1.0017638176724453,
+    "superseded_n1-7": 1.001681454707942,
+    "superseded_n8-15": 1.0003450324127936,
+    "superseded_n16+": 1.003121957663165,
+    "oracle_mse": 0.3071475416149993,
+    "share_conflict": 0.28720328232322656,
+    "share_superseded_n1-7": 0.5439090732465514,
+    "share_superseded_n8-15": 0.13865301317729345,
+    "share_superseded_n16+": 0.14855026914593308
+   },
+   "train_time_s": 601.2418050765991
+  },
+  "2026": {
+   "512": {
+    "all": 1.0026098014444056,
+    "conflict": 1.0018463104857744,
+    "superseded_n1-7": 1.0027074864114203,
+    "superseded_n8-15": 1.0023087958009496,
+    "superseded_n16+": 1.0014138380278943,
+    "oracle_mse": 0.3019696105605921,
+    "share_conflict": 0.16590117246088393,
+    "share_superseded_n1-7": 0.6378152192309263,
+    "share_superseded_n8-15": 0.07878657009962124,
+    "share_superseded_n16+": 0.08711460236126269
+   },
+   "2048": {
+    "all": 1.0015594341382534,
+    "conflict": 1.0012441488124213,
+    "superseded_n1-7": 1.0016955408888726,
+    "superseded_n8-15": 1.0009053765544738,
+    "superseded_n16+": 1.001568440419016,
+    "oracle_mse": 0.3071475416149993,
+    "share_conflict": 0.28720328232322656,
+    "share_superseded_n1-7": 0.5439090732465514,
+    "share_superseded_n8-15": 0.13865301317729345,
+    "share_superseded_n16+": 0.14855026914593308
+   },
+   "train_time_s": 528.2828962802887
+  },
+  "2027": {
+   "512": {
+    "all": 1.0020897678011977,
+    "conflict": 1.0022230905663152,
+    "superseded_n1-7": 1.0017072872130686,
+    "superseded_n8-15": 1.0010258060572634,
+    "superseded_n16+": 1.003342677626533,
+    "oracle_mse": 0.3019696105605921,
+    "share_conflict": 0.16590117246088393,
+    "share_superseded_n1-7": 0.6378152192309263,
+    "share_superseded_n8-15": 0.07878657009962124,
+    "share_superseded_n16+": 0.08711460236126269
+   },
+   "2048": {
+    "all": 1.0009671805489662,
+    "conflict": 1.0016969968574327,
+    "superseded_n1-7": 1.000994212335175,
+    "superseded_n8-15": 1.0015138034348559,
+    "superseded_n16+": 1.0018723597684487,
+    "oracle_mse": 0.3071475416149993,
+    "share_conflict": 0.28720328232322656,
+    "share_superseded_n1-7": 0.5439090732465514,
+    "share_superseded_n8-15": 0.13865301317729345,
+    "share_superseded_n16+": 0.14855026914593308
+   },
+   "train_time_s": 520.8617312908173
+  }
+ }
+}

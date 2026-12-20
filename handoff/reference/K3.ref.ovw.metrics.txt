@@ -1,0 +1,12 @@
+# K3.ref.ovw: tracking, relative MSE (model / oracle Kalman filter), 3 seed(s)
+@512 conflict         1.002 +- 0.000
+@512 superseded_n1-7  1.002 +- 0.000
+@512 superseded_n8-15 1.002 +- 0.001
+@512 superseded_n16+  1.003 +- 0.001
+@512 all              1.002 +- 0.000
+@2048 conflict         1.002 +- 0.000
+@2048 superseded_n1-7  1.001 +- 0.000
+@2048 superseded_n8-15 1.001 +- 0.000
+@2048 superseded_n16+  1.002 +- 0.000
+@2048 all              1.001 +- 0.000
+train time per seed 550s
