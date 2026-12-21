@@ -771,6 +771,12 @@ for _key in ("D3.ref.sm", "K3.ref.sm"):
     PRESETS.setdefault(f"{_key}.nocap", dict(PRESETS[_key], dka_decay_floor=None))
     PRESETS.setdefault(f"{_key}.h3", dict(PRESETS[_key], dka_decay_floor=1 / (3 * 512)))
     PRESETS.setdefault(f"{_key}.b05", dict(PRESETS[_key], dka_decay_floor=None, damping=0.5))
+    PRESETS.setdefault(f"{_key}.h1", dict(PRESETS[_key], dka_decay_floor=1 / 512))         # cap at 1 L (2026-12-20)
+# Length tempering for DKA-C (2026-12-20): the capped reference drifts up beyond 2048 (25.8 -> 27.2 at 8192) while its
+# flat-variance ablation (A5) does not; composite pooling still counts about twice as many keys per capped head at
+# test. .ta tempers every head, beta_h(i) = beta_h + softplus(s_h) log m_eff,i with m_eff,i = sum_j E_ij (the
+# composite-likelihood adjustment of the count; explicit kernel)
+PRESETS.setdefault("D3.ref.sm.ta", dict(PRESETS["D3.ref.sm"], dka_length_temper="all", dka_kernel="explicit"))
 # K3.ref.sm's loss turned non-finite near step 3200 of 214k (2026-12-19, after a healthy start; then without weight decay
 # or cap): replay that setup with the diagnosis on (the state before the first non-finite loss or gradient and its batch
 # go to diagnose_dump.pt)
@@ -790,7 +796,15 @@ for _base in ("K3.ref", "D3.ref", "K3.ref.frz", "K3.ref.full", "B2"):
 # baselines, which take the times on their explicit kernel, and DKA's frozen variance) accumulate the batch of 32
 # stays over micro-batches of 4 (the same gradient)
 _PN = dict(_P12, **_ARCH, p12_task="next")
-for _base in ("K3.ref", "D3.ref", "K3.ref.frz", "K3.ref.full", "B1", "B2", "B2.rope", "B11", "B11.rope"):
+# Does modelling the variance's growth with lag help where the task needs it? <ref>.flat: the test variance eta^2 at
+# every lag (A5's change; explicit kernel), on S1-S3 and PhysioNet (2026-12-20)
+for _key in ("D3.ref", "K3.ref"):
+    PRESETS.setdefault(f"{_key}.flat", dict(PRESETS[_key], dka_flat_precision=True, dka_kernel="explicit"))
+    for _t, _task in (("trk2", dict(_TRK, **_ARCH, track_task=_TRK_PILOT["burst"])), ("trk3", _TRK3),
+                      ("ovw", dict(_TRK, **_ARCH, track_kind="overwrite", track_task={}))):
+        PRESETS.setdefault(f"{_key}.flat.{_t}", dict(PRESETS[f"{_key}.flat"], **_task))
+for _base in ("K3.ref", "D3.ref", "K3.ref.frz", "K3.ref.full", "B1", "B2", "B2.rope", "B11", "B11.rope", "D3.ref.flat",
+              "K3.ref.flat"):
     _micro = {} if _base in ("K3.ref", "D3.ref", "K3.ref.full") else dict(p12_micro_batch=4)
     PRESETS.setdefault(f"{_base}.pn", dict(PRESETS[_base], **_PN, **_micro))
     PRESETS.setdefault(f"{_base}.pnp", dict(PRESETS[_base], **dict(_PN, p12_seeds=(1,)), **_micro))
