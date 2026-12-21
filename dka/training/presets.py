@@ -772,6 +772,9 @@ for _key in ("D3.ref.sm", "K3.ref.sm"):
     PRESETS.setdefault(f"{_key}.h3", dict(PRESETS[_key], dka_decay_floor=1 / (3 * 512)))
     PRESETS.setdefault(f"{_key}.b05", dict(PRESETS[_key], dka_decay_floor=None, damping=0.5))
     PRESETS.setdefault(f"{_key}.h1", dict(PRESETS[_key], dka_decay_floor=1 / 512))         # cap at 1 L (2026-12-20)
+# Windowed exact DKA (2026-12-21): keys older than 5 horizons unobserved (the fused kernel skips them); K3.ref.sm.win
+# against K3.ref.sm decides whether the small runs switch to it (windows 3840, 3840, 1580, 500, 160, 50, 15, 5 tokens)
+PRESETS.setdefault("K3.ref.sm.win", dict(PRESETS["K3.ref.sm"], dka_window=True))
 # Length tempering for DKA-C (2026-12-20): the capped reference drifts up beyond 2048 (25.8 -> 27.2 at 8192) while its
 # flat-variance ablation (A5) does not; composite pooling still counts about twice as many keys per capped head at
 # test. .ta tempers every head, beta_h(i) = beta_h + softplus(s_h) log m_eff,i with m_eff,i = sum_j E_ij (the
