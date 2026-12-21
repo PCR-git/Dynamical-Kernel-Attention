@@ -15,6 +15,8 @@ median gap between readings, the fitted noise-to-drift ratio eta^2 / (v (1 - e^{
 the share of its queries in each bucket, and both MSEs. All errors in the normalized units of the task.
 
     python evals/physionet_reference.py --out C:/dka_runs/physionet_reference
+    python evals/physionet_reference.py --dataset ushcn --out C:/dka_runs/ushcn_reference   (times in days; buckets
+        and variables of dka/training/ushcn.py)
 """
 import argparse
 import json
@@ -26,7 +28,20 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from dka.training.physionet import (PARAMS, N_VARS, BUCKETS, load_records_next, query_buckets)  # noqa: E402
+from dka.training import physionet as P  # noqa: E402
+from dka.training.physionet import BUCKETS, query_buckets  # noqa: E402
+
+PARAMS, N_VARS, load_records_next = P.PARAMS, P.N_VARS, P.load_records_next
+WINDOWS = (P.DENSE_H, P.GAP_H)                 # the bucket windows (the dataset's time units)
+INIT_DECAY = 1 / 24                            # the filter's initial decay rate: a day, in the dataset's time units
+
+
+def use_ushcn():
+    """Switch the module to USHCN (dka/training/ushcn.py): its variables, loader, bucket windows, times in days."""
+    global PARAMS, N_VARS, load_records_next, WINDOWS, INIT_DECAY
+    from dka.training import ushcn as U
+    PARAMS, N_VARS, load_records_next, WINDOWS, INIT_DECAY = (list(U.VARIABLES), U.N_VARS, U.load_records_next,
+                                                              (U.DENSE_D, U.GAP_D), 1 / 30)
 
 
 def normalized(records, idx, lo, hi):
@@ -75,7 +90,7 @@ def fit_variable(T, X, M, x_mean):
     evenly between state and noise, and a decay time of a day."""
     T, X, M = (torch.as_tensor(a) for a in (T, X, M))
     var = float(X[M].var()) if M.sum() > 1 else 0.01
-    init = torch.tensor([x_mean, math.log(max(var, 1e-6) / 2), math.log(1 / 24), math.log(max(var, 1e-6) / 2)],
+    init = torch.tensor([x_mean, math.log(max(var, 1e-6) / 2), math.log(INIT_DECAY), math.log(max(var, 1e-6) / 2)],
                         dtype=torch.float64)
     mean_nll = lambda th: ou_filter(th, T, X, M)[0] / max(int(M.sum()), 1)
     theta = init.clone().requires_grad_(True)
@@ -107,7 +122,7 @@ def predict(stays, params, x_mean):
     out = []
     for t, k, x in stays:
         last, filt = np.empty(len(t)), np.empty(len(t))
-        b = query_buckets(t, k)
+        b = query_buckets(t, k, *WINDOWS)
         for var in np.unique(k):
             sel = np.flatnonzero(k == var)
             tv, xv = t[sel], x[sel]
@@ -123,10 +138,14 @@ def predict(stays, params, x_mean):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--root", default="datasets/physionet2012")
+    p.add_argument("--dataset", choices=("physionet", "ushcn"), default="physionet")
+    p.add_argument("--root", default=None, help="default: datasets/physionet2012 or datasets/ushcn")
     p.add_argument("--split", choices=("val", "test"), default="val")
     p.add_argument("--out", default="C:/dka_runs/physionet_reference")
     cli = p.parse_args()
+    if cli.dataset == "ushcn":
+        use_ushcn()
+    cli.root = cli.root or ("datasets/ushcn" if cli.dataset == "ushcn" else "datasets/physionet2012")
     os.makedirs(cli.out, exist_ok=True)
     torch.set_num_threads(max(1, os.cpu_count() // 2))
     records, (tr, va, te), (lo, hi) = load_records_next(cli.root)
@@ -177,7 +196,8 @@ def main():
     with open(os.path.join(cli.out, f"reference_{cli.split}.json"), "w") as f:
         json.dump(res, f, indent=1)
 
-    lines = [f"# PhysioNet 2012 next measurement, reference predictors on the {cli.split} stays "
+    title = "USHCN (times in days)" if cli.dataset == "ushcn" else "PhysioNet 2012 (times in hours)"
+    lines = [f"# {title} next measurement, reference predictors on the {cli.split} stays "
              f"({res['queries']:,} queries; MSE x1e-2, normalized units)",
              "bucket     share   last    filter  filter gain"]
     for b in ("all",) + BUCKETS:
@@ -185,7 +205,7 @@ def main():
             sh = 1.0 if b == "all" else res["share"][b]
             lines.append(f"{b:9s} {sh:6.3f}  {res['last'][b] * 1e2:6.3f}  {res['filter'][b] * 1e2:6.3f}  "
                          f"{res['filter_gain'][b] * 100:+6.1f}%")
-    lines += ["", "variable     queries  rdg/stay  gap(h)  noise/drift  dense  sparse  gap    last    filter  gain"]
+    lines += ["", "variable     queries  rdg/stay  gap     noise/drift  dense  sparse  gap    last    filter  gain"]
     for name, d in sorted(per_var.items(), key=lambda kv: -kv[1]["queries"]):
         gain = 1 - d["mse_filter"] / d["mse_last"] if d["mse_last"] and d["mse_last"] > 0 else float("nan")
         lines.append(f"{name:12s} {d['queries']:7d}  {d['readings_per_stay']:8.1f}  {d['median_gap_h']:6.2f}  "

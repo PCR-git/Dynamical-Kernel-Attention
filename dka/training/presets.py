@@ -835,6 +835,12 @@ for _base in ("K3.ref", "D3.ref", "K3.ref.frz", "K3.ref.full", "B1", "B2", "B2.r
     _micro = {} if _base in ("K3.ref", "D3.ref", "K3.ref.full") else dict(p12_micro_batch=4)
     PRESETS.setdefault(f"{_base}.pn", dict(PRESETS[_base], **_PN, **_micro))
     PRESETS.setdefault(f"{_base}.pnp", dict(PRESETS[_base], **dict(_PN, p12_seeds=(1,)), **_micro))
+# USHCN next measurement (2026-12-21; dka/training/ushcn.py; paper Appendix "USHCN"): the PhysioNet task and models on
+# the GRU-ODE-Bayes release, times in days. <model>.us (five seeds), .usp (one)
+_US = dict(_PN, p12_dataset="ushcn")
+for _base in ("K3.ref", "D3.ref", "B1", "B2", "B2.rope", "B11"):
+    PRESETS.setdefault(f"{_base}.us", dict(PRESETS[_base], **_US))
+    PRESETS.setdefault(f"{_base}.usp", dict(PRESETS[_base], **dict(_US, p12_seeds=(1,))))
 
 # Pilots of S2 and S3 (one seed, 3000 steps, as the .trkp pilots of S1): <base>.trk3p, <base>.thrp.k<K>.<sep>
 for _name in [n for n in PRESETS if n.endswith(".trk3") or ".thr.k" in n]:

@@ -188,10 +188,10 @@ def split_indices_next(n, seed=0):
     return np.sort(perm[:a]), np.sort(perm[a:b]), np.sort(perm[b:])
 
 
-def query_buckets(t, k):
+def query_buckets(t, k, dense=DENSE_H, gap=GAP_H):
     """Each measurement's bucket as a query (index into BUCKETS), from its variable's earlier readings in the stay:
-    dense (>= 3 in the preceding DENSE_H hours), sparse (exactly 1), gap (none in the preceding GAP_H hours, some
-    before), first (none before), other. t [n] hours in time order, k [n] variables."""
+    dense (>= 3 in the preceding `dense` time), sparse (exactly 1), gap (none in the preceding `gap` time, some
+    before), first (none before), other. t [n] in time order (PhysioNet: hours), k [n] variables."""
     out = np.zeros(len(t), np.int64)
     seen = {}
     for i, (ti, ki) in enumerate(zip(t, k)):
@@ -200,26 +200,29 @@ def query_buckets(t, k):
         if j == 0:
             out[i] = 4
         else:
-            n6 = j - bisect.bisect_left(prev, ti - DENSE_H, 0, j)
-            n12 = j - bisect.bisect_left(prev, ti - GAP_H, 0, j)
+            n6 = j - bisect.bisect_left(prev, ti - dense, 0, j)
+            n12 = j - bisect.bisect_left(prev, ti - gap, 0, j)
             out[i] = 1 if n6 >= 3 else 2 if n6 == 1 else 3 if n12 == 0 else 0
         prev.insert(j, ti)
     return out
 
 
-def build_split_next(records, idx, lo, hi):
-    """Token sequences of the stays idx: per measurement a query token (N_VARS + k, value 0, its target and bucket)
-    then an observation token (k, its normalized value)."""
+def build_split_next(records, idx, lo, hi, n_vars=N_VARS, time_unit=TIME_UNIT_H, dense=DENSE_H, gap=GAP_H,
+                     clean=True):
+    """Token sequences of the stays idx: per measurement a query token (n_vars + k, value 0, its target and bucket)
+    then an observation token (k, its normalized value). The defaults are PhysioNet's; USHCN (dka/training/ushcn.py)
+    passes its own variables, time unit and bucket windows, and clean=False (no static descriptors)."""
     scale = hi - lo
     scale = scale + (scale == 0) * 1e-8
     seqs = []
     for i in idx:
         _, t, k, x = records[i]
-        t, k, x = clean_record(t, k, x)
+        if clean:
+            t, k, x = clean_record(t, k, x)
         xn = (x - lo[k]) / scale[k]
         n = len(t)
         var = np.empty(2 * n, np.int64)
-        var[0::2], var[1::2] = N_VARS + k, k
+        var[0::2], var[1::2] = n_vars + k, k
         val = np.zeros(2 * n)
         val[1::2] = xn
         q = np.zeros(2 * n, bool)
@@ -227,8 +230,8 @@ def build_split_next(records, idx, lo, hi):
         tgt = np.zeros(2 * n)
         tgt[0::2] = xn
         bkt = np.full(2 * n, -1, np.int64)
-        bkt[0::2] = query_buckets(t, k)
-        seqs.append((var, val, np.repeat(t, 2) / TIME_UNIT_H, q, tgt, bkt))
+        bkt[0::2] = query_buckets(t, k, dense, gap)
+        seqs.append((var, val, np.repeat(t, 2) / time_unit, q, tgt, bkt))
     L = max(len(s[0]) for s in seqs)
     n = len(seqs)
     out = Split(np.full((n, L), -1, np.int64), np.zeros((n, L)), np.zeros((n, L)), np.zeros((n, L), bool),
@@ -321,16 +324,17 @@ class PhysioNetModel(nn.Module):
     a zero vector), plus the observed value through a linear map; the measurement times go to the backbone as
     t_measure; a linear readout of the forecast at every position."""
 
-    def __init__(self, backbone, d_model, use_time=True):
+    def __init__(self, backbone, d_model, use_time=True, n_vars=N_VARS):
         super().__init__()
         self.backbone = backbone
-        self.embedding = nn.Embedding(2 * N_VARS + 1, d_model, padding_idx=2 * N_VARS)
+        self.n_vars = n_vars
+        self.embedding = nn.Embedding(2 * n_vars + 1, d_model, padding_idx=2 * n_vars)
         self.value_in = nn.Linear(1, d_model)
         self.readout = nn.Linear(d_model, 1)
         self.use_time = use_time
 
     def forward(self, var, value, time):
-        tok = torch.where(var < 0, 2 * N_VARS, var)
+        tok = torch.where(var < 0, 2 * self.n_vars, var)
         h = self.embedding(tok) + self.value_in(value[..., None].to(self.value_in.weight.dtype))
         out, _ = self.backbone(h, t_measure=time.float() if self.use_time else None)
         return self.readout(out)[..., 0]
@@ -364,18 +368,31 @@ def train_physionet(args, cli, device, build_backbone):
     import datetime
     from dka.utils import seed_everything, count_parameters
     nxt = getattr(args, "p12_task", "forecast") == "next"
-    root = os.path.join(cli.data_dir, "physionet2012")
-    (train, val, test), _ = load_splits_next(root) if nxt else load_splits(root)
+    dataset = getattr(args, "p12_dataset", "physionet")        # "ushcn": the same next-measurement task on USHCN
+    n_vars = N_VARS
+    if dataset == "ushcn":
+        from dka.training import ushcn as U
+        if not nxt:
+            raise ValueError("USHCN runs the next-measurement task (p12_task='next')")
+        records, idx, (lo, hi) = U.load_records_next(os.path.join(cli.data_dir, "ushcn"))
+        train, val, test = (build_split_next(records, i, lo, hi, n_vars=U.N_VARS, time_unit=U.TIME_UNIT,
+                                             dense=U.DENSE_D, gap=U.GAP_D, clean=False) for i in idx)
+        n_vars, folder = U.N_VARS, "ushcn"
+    else:
+        root = os.path.join(cli.data_dir, "physionet2012")
+        (train, val, test), _ = load_splits_next(root) if nxt else load_splits(root)
+        folder = "physionet2012"
     name = cli.name or cli.preset
-    run_dir = os.path.join(cli.out_dir, "physionet2012", f"{name}__{datetime.date.today()}")
+    run_dir = os.path.join(cli.out_dir, folder, f"{name}__{datetime.date.today()}")
     os.makedirs(run_dir, exist_ok=True)
-    results = {"preset": cli.preset, "task": "next" if nxt else "forecast", "seeds": {},
+    results = {"preset": cli.preset, "task": "next" if nxt else "forecast", "dataset": dataset, "seeds": {},
                "sizes": [len(train), len(val), len(test)]}
     bs, ebs = args.batch_size, getattr(args, "p12_eval_batch", 32)
     micro = getattr(args, "p12_micro_batch", None) or bs   # next measurement: micro-batches of the batch (same gradient)
     for seed in args.p12_seeds:
         seed_everything(seed)
-        model = PhysioNetModel(build_backbone(args), args.d_e, use_time=getattr(args, "p12_use_time", True)).to(device)
+        model = PhysioNetModel(build_backbone(args), args.d_e, use_time=getattr(args, "p12_use_time", True),
+                               n_vars=n_vars).to(device)
         if seed == args.p12_seeds[0]:
             print(f"{cli.preset}: {count_parameters(model):,} parameters; {len(train)} / {len(val)} / {len(test)} "
                   f"stays, up to {train.var.shape[1]} tokens", flush=True)
@@ -446,7 +463,8 @@ def write_summary(results, path):
         def stat(key, scale):
             v = np.array([s["test"][key] for s in seeds]) * scale
             return f"{np.nanmean(v):.3f} +- {np.nanstd(v, ddof=1) if len(v) > 1 else 0:.3f}"
-        lines = [f"# {results['preset']}: PhysioNet 2012 next measurement, {len(seeds)} seed(s)",
+        title = "USHCN" if results.get("dataset") == "ushcn" else "PhysioNet 2012"
+        lines = [f"# {results['preset']}: {title} next measurement, {len(seeds)} seed(s)",
                  f"test MSE x1e-2  all {stat('mse', 1e2)} | dense {stat('mse_dense', 1e2)} | sparse "
                  f"{stat('mse_sparse', 1e2)} | after gap {stat('mse_gap', 1e2)}",
                  f"test MAE x1e-1  {stat('mae', 1e1)}", f"best epochs {[s['best_epoch'] for s in seeds]}",
