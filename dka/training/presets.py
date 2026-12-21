@@ -659,7 +659,7 @@ for _base in ("K3.lean.tr", "K3.lean.F", "K3.lean.etaj", "D3.b1.r1e4.lean", "B11
 # DKA's frozen variance; explicit kernel)
 for _key, _base in (("K3.ref", "K3"), ("D3.ref", "D3.b1.r1e4")):
     _ref = dict(PRESETS[_base], use_robust_weight=False, dka_weight="rare_relevance", dka_learn_value_rotation=True,
-                dka_kernel="triton")
+                dka_kernel="triton", dka_step_gain=True)   # a learned step alpha_h per head (since 2026-12-21)
     PRESETS.setdefault(_key, _ref)
     PRESETS.setdefault(f"{_key}.nobg", dict(_ref, dka_weight="robust", dka_kernel="explicit"))
     PRESETS.setdefault(f"{_key}.full", dict(_ref, dka_weight="relevance", dka_relevance_prior="query",
@@ -668,9 +668,9 @@ PRESETS.setdefault("K3.ref.frz", dict(PRESETS["K3.ref"], dka_variance="frozen", 
 # The stick-breaking ladder (paper, Appendix "Stick-Breaking Ladder"; added 2026-12-19): K3.ref.sbl<k> takes the first k
 # steps from the reference DKA to stick-breaking attention, cumulatively, on the explicit kernel: 1 constant filter
 # variance (K = sigmoid(zeta + l)), 2 dot-product logit (no background, norm terms or lag-dependent test), 3 the filter's
-# mean as the output (no null slot or proximal step; stick-breaking with DKA's decay and rotation), 4 no rotation,
+# mean as the output (no null slot, proximal step or step alpha_h; stick-breaking with DKA's decay and rotation), 4 no rotation,
 # 5 no decay, 6 the query's own key excluded (stick-breaking attention, with DKA's per-head zeta_h and beta_h)
-_SB_LADDER = (dict(dka_variance="constant"), dict(dka_weight="dot"), dict(dka_output="filter_mean"),
+_SB_LADDER = (dict(dka_variance="constant"), dict(dka_weight="dot"), dict(dka_output="filter_mean", dka_step_gain=False),
               dict(zero_rotations=True), dict(dka_zero_decay=True), dict(dka_exclude_current=True))
 _step = dict(PRESETS["K3.ref"], dka_kernel="explicit")
 for _k, _change in enumerate(_SB_LADDER, 1):
@@ -783,7 +783,7 @@ for _key in ("D3.ref.sm", "K3.ref.sm"):
 # The content-dependent step (2026-12-21): alpha_i = softplus(w_h . z_i + b_h) per query on the update, in place of a
 # per-head constant (A23)
 for _key in ("D3.ref.sm", "K3.ref.sm"):
-    PRESETS.setdefault(f"{_key}.A23", dict(PRESETS[_key], dka_token_step=True))
+    PRESETS.setdefault(f"{_key}.A23", dict(PRESETS[_key], dka_token_step=True, dka_step_gain=False))
 # RoPE + ALiBi with DKA's components, one at a time (2026-12-21; as the old WikiText table did for RoPE): .I the
 # innovation output with a learned step alpha_h per head, .I.null plus a null slot of learned weight per head (the
 # current value V_i), .I.nullq the null slot's weight per query instead, .I.null.gate a content-dependent step alpha_i
