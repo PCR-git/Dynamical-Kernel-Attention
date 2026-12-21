@@ -415,6 +415,62 @@ def test_triton_training():
           f"triton {b[0]:.4f} {b[29]:.4f} {b[-1]:.4f}")
     assert ((a - b).abs() / a).max() < 1e-3, (a - b).abs().max()
 
+def test_triton_window():
+    """Per-head windows (config.window): the reference DKA (rare relevance) through the fused kernel equals the explicit
+    layer with the same windows in float32, output and every gradient, with regular and irregular times, for windows
+    shorter than the sequence (window_horizons 2: every head skips and masks tiles), and with the forward's and the
+    backward's row blocks of different sizes (the backward then visits tiles the forward skipped for some rows)."""
+    if not torch.cuda.is_available():
+        print("  (no GPU, skipped)")
+        return
+    import dataclasses
+    import dka.fused_dka as fd
+    from dka.training.presets import make_args, build_backbone
+    small = dict(d_e=64, d_k_total=64, d_v_total=64, n_heads=4, num_blocks=1)
+    torch.manual_seed(0)
+    bb = build_backbone(make_args("K3.ref", device="cuda", dka_kernel="explicit", **small)).float().cuda()
+    lay = next(m for m in bb.modules() if isinstance(m, MultiheadIsotropicDKA))
+    ref = MultiheadIsotropicDKA(dataclasses.replace(lay.config, window=True, window_horizons=2.0)).float().cuda()
+    ref.load_state_dict(lay.state_dict())
+    fused = MultiheadIsotropicDKA(dataclasses.replace(ref.config, kernel="triton")).float().cuda()
+    fused.load_state_dict(ref.state_dict())
+    g = torch.Generator().manual_seed(21)
+    x = torch.randn(2, 300, 64, generator=g).cuda()
+    w = torch.randn(2, 300, 64, generator=g).cuda()
+    fwd_cfgs, bwd_cfgs = list(fd._CONFIGS), list(fd._BWD_CONFIGS)
+    try:
+        for irregular in (False, True):
+            t = torch.cumsum(0.4 + torch.rand(2, 300, generator=g), 1).cuda() if irregular else None
+            outs, grads = [], []
+            for layer in (ref, fused):
+                layer.zero_grad()
+                out, _ = layer(x, t_measure=t)
+                (out * w).sum().backward()
+                outs.append(out.detach())
+                grads.append({n: p.grad.clone() for n, p in layer.named_parameters() if p.grad is not None})
+            close(outs[1], outs[0], 2e-4)
+            for n in grads[0]:
+                close(grads[1][n], grads[0][n], 2e-3)
+            for fcfg, bcfg in (((32, 32, 4, 2), (128, 8, 2)), ((128, 32, 8, 2), (32, 4, 2))):
+                fd._CONFIGS[:], fd._BWD_CONFIGS[:] = [fcfg], [bcfg]
+                fd._TUNED.clear()
+                fd._BWD_TUNED.clear()
+                fused.zero_grad()
+                out, _ = fused(x, t_measure=t)
+                (out * w).sum().backward()
+                close(out.detach(), outs[0], 2e-4)
+                for n, p in fused.named_parameters():
+                    if p.grad is not None:
+                        close(p.grad, grads[0][n], 2e-3)
+                fd._CONFIGS[:], fd._BWD_CONFIGS[:] = fwd_cfgs, bwd_cfgs
+                fd._TUNED.clear()
+                fd._BWD_TUNED.clear()
+    finally:
+        fd._CONFIGS[:], fd._BWD_CONFIGS[:] = fwd_cfgs, bwd_cfgs
+        fd._TUNED.clear()
+        fd._BWD_TUNED.clear()
+
+
 def test_triton_rel_gains_at_one():
     """The rare relevance with a huge prior (zeta = 40: R = eta^2 e^-40, so K rounds to 1) through every forward tile
     configuration, in bf16 with gradients (the setting of K3.ref.sm's NaN at 128-row tiles, 2026-12-20): output and

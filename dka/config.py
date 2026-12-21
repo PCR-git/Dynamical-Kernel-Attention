@@ -688,6 +688,10 @@ class DKAConfig(DKACConfig):
     anchor: Literal["proximal", "observation"] = "proximal"
     # The stick-breaking ladder's last step: the query's own key is not scored (K_ii = 0, keys j < i only)
     exclude_current: bool = False
+    # Per-head windows (2026-12-21): a row's filter does not observe keys older than W_h = window_horizons / mu_h
+    # (time units); a key k horizons back weighs at most e^-k, whatever its content, so the window costs at most
+    # e^-window_horizons of a head's weight, and the fused kernel skips the key tiles before it (O(N W) work)
+    window: bool = False
 
     def __post_init__(self):
         super().__post_init__()
@@ -714,6 +718,8 @@ class DKAConfig(DKACConfig):
                   or self.exclude_current or self.zero_decay)
         if ladder and (self.kernel != "explicit" or self.anchor != "proximal"):
             raise ValueError("the stick-breaking ladder's options run on kernel='explicit' with anchor='proximal'")
+        if self.window and (self.zero_decay or self.anchor != "proximal" or not self.window_horizons > 0):
+            raise ValueError("window needs mu > 0 in every head, anchor='proximal' and window_horizons > 0")
         if self.zero_decay and not (self.variance == "constant" and self.weight == "dot"):
             raise ValueError("zero_decay (mu = 0: no stationary law) needs variance='constant' and weight='dot'")
         if self.chunk < 1:
@@ -729,7 +735,8 @@ class DKAConfig(DKACConfig):
         dka_variance, dka_chunk and dka_anchor."""
         return super().from_args(args, d_model, n_heads, head_dim, variance=getattr(args, "dka_variance", "chunked"),
                                  chunk=getattr(args, "dka_chunk", 16), anchor=getattr(args, "dka_anchor", "proximal"),
-                                 exclude_current=getattr(args, "dka_exclude_current", False))
+                                 exclude_current=getattr(args, "dka_exclude_current", False),
+                                 window=getattr(args, "dka_window", False))
 
 
 # RFA ablation flags (args name -> RFA default) that have no DKA-C counterpart

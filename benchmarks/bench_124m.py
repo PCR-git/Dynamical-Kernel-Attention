@@ -26,6 +26,7 @@ MODELS = {                                                   # name: (preset, ov
     "dkac_ref": ("D3.b1.pp1024.nl", _REF),
     "dka_lean": ("D3.b1.pp1024.nl", dict(attention_type="dka", dka_lean_params=False)),
     "dka_ref": ("D3.b1.pp1024.nl", dict(_REF, attention_type="dka")),
+    "dka_ref_win": ("D3.b1.pp1024.nl", dict(_REF, attention_type="dka", dka_window=True)),   # windows of 5 horizons
 }
 LENGTHS = (1024, 4096, 8192)
 TOKENS = 8192

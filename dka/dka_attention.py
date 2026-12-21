@@ -172,6 +172,8 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         if c.exclude_current:           # the query's own key is not scored: K_ii = 0
             own = torch.arange(i1, device=Q.device)[None, :] == torch.arange(i0, i1, device=Q.device)[:, None]
             log_w = log_w.masked_fill(own[None, :, :, None], float("-inf"))
+        if c.window:                    # keys older than W_h = window_horizons / mu_h: not observed (as the kernel)
+            log_w = log_w.masked_fill(lags > c.window_horizons / mu, float("-inf"))
         log_R = log_measurement_variance(log_w, eta_sq)
         if c.anchor == "observation":                                         # own token: noise gamma^2, unscored
             own = torch.arange(i1, device=Q.device)[None, :] == torch.arange(i0, i1, device=Q.device)[:, None]
