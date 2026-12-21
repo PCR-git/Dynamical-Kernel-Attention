@@ -115,6 +115,8 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
 
         if self.step_gain is not None:
             dV = dV * self.step_gain[:, None, None].to(dV.dtype)                # dV [B, N, H, D, 2]
+        if self.step_proj is not None:                                          # alpha_i per query [B, N, H]
+            dV = dV * F.softplus(self.step_proj(Z_q)).to(dV.dtype)[..., None, None]
         X = dV + V if c.output in ("estimate", "filter_mean") else dV           # new estimate, or innovation
         if gains is not None:                                                   # times the query's gain gamma_i
             X = X * gains[0].to(X.dtype)[..., None, None]
@@ -173,7 +175,7 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             own = torch.arange(i1, device=Q.device)[None, :] == torch.arange(i0, i1, device=Q.device)[:, None]
             log_w = log_w.masked_fill(own[None, :, :, None], float("-inf"))
         if c.window:                    # keys older than W_h = window_horizons / mu_h: not observed (as the kernel)
-            log_w = log_w.masked_fill(lags > c.window_horizons / mu, float("-inf"))
+            log_w = log_w.masked_fill(lags > c.windows(mu), float("-inf"))
         log_R = log_measurement_variance(log_w, eta_sq)
         if c.anchor == "observation":                                         # own token: noise gamma^2, unscored
             own = torch.arange(i1, device=Q.device)[None, :] == torch.arange(i0, i1, device=Q.device)[:, None]

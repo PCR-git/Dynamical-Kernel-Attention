@@ -108,6 +108,7 @@ class MultiHeadAttentionLayer(nn.Module):
         # Token-dependent scalars per head (zero weights): gate alpha_i (from 1), null weight n_i (from 1), key bias
         # (from 0)
         self.gate_proj = self._scalar_proj(math.log(math.e - 1)) if c.gate else None
+        self.step_gain = nn.Parameter(torch.ones(c.n_heads)) if c.step_gain else None   # alpha_h, from 1
         self.null_proj = self._scalar_proj(math.log(math.expm1(1 - 1e-3))) if c.query_null else None
         self.key_bias_proj = self._scalar_proj(0.0) if c.key_bias else None
 
@@ -170,7 +171,10 @@ class MultiHeadAttentionLayer(nn.Module):
             s = F.softplus(self.temper_slope) * self.static_mask
             Q = Q * (1 + s[:, None] * log_m[None, :]).to(Q.dtype)[None, :, :, None]
         if c.kernel == "fused":
-            context = self._fused(Q, K, V, causal).transpose(1, 2).reshape(B, L, c.width)
+            context = self._fused(Q, K, V, causal)
+            if self.step_gain is not None:                                            # alpha_h per head
+                context = context * self.step_gain.view(1, -1, 1, 1).to(context.dtype)
+            context = context.transpose(1, 2).reshape(B, L, c.width)
             return self.output_projection(context), {"attn_mat": None}
         token = lambda proj: proj(x).transpose(1, 2)[..., None]                    # [B, H, L, 1]
         log_null = (torch.log(1e-3 + F.softplus(token(self.null_proj))).to(Q.dtype)
@@ -183,6 +187,8 @@ class MultiHeadAttentionLayer(nn.Module):
         context = torch.cat([r[0] for r in rows], dim=2)                          # [B, H, L, D_head]
         if self.gate_proj is not None:                                            # alpha_i per query and head
             context = context * F.softplus(token(self.gate_proj)).to(context.dtype)
+        if self.step_gain is not None:                                            # alpha_h per head
+            context = context * self.step_gain.view(1, -1, 1, 1).to(context.dtype)
         context = context.transpose(1, 2).reshape(B, L, c.width)
         if self.group_norm is not None:                                           # each head's output normalized
             context = self.group_norm(context.reshape(B * L, c.width)).view(B, L, c.width)

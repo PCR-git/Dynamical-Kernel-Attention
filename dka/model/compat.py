@@ -50,6 +50,7 @@ def attention_config_from_args(args, d_model, n_heads, width):
                            sb_current=getattr(args, "sb_current", False),
                            sb_remainder=getattr(args, "sb_remainder", False),
                            sb_group_norm=getattr(args, "sb_group_norm", False),
+                           step_gain=getattr(args, "baseline_step_gain", False),
                            yarn_original_length=getattr(args, "yarn_original_length", None),
                            rope_base=getattr(args, "rope_base", 10000.0),
                            bias_slope_scale=getattr(args, "bias_slope_scale", 1.0),

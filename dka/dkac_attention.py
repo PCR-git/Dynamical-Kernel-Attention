@@ -631,6 +631,8 @@ class MultiheadIsotropicDKAC(nn.Module):
         if causal:
             mask = torch.arange(N, device=K.device)[None, :] <= torch.arange(i0, i1, device=K.device)[:, None]
             logits = logits.masked_fill(~mask[None, :, :, None], float("-inf"))
+        if c.window:                         # keys older than W_h = window_horizons / mu_h: not observed
+            logits = logits.masked_fill(lags > c.windows(p["mu"]), float("-inf"))
 
         # --- Stabilized weights: subtract the max over the keys and the null slot (logit -log gamma^2) ---
         null_logit = p["log_prior_precision"]                                  # [H]

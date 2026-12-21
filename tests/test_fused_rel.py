@@ -164,6 +164,58 @@ def test_dka_layer_triton_matches_explicit_gpu():
     _layer_check(MultiheadIsotropicDKA, DKAConfig, ("relevance", "rare_relevance"))
 
 
+def test_windowed_dkac_triton_matches_explicit_gpu():
+    """Per-head windows in DKA-C (config.window): the reference DKA-C (rare relevance) through the relevance kernel
+    equals the explicit layer with the same windows in float32, output and every gradient, with regular and irregular
+    times, windows of 2 horizons over 300 tokens (horizons 1000, 100, 10, 1: three heads skip key blocks), and with
+    the forward's, the dK/dV kernel's and the dQ kernel's blocks of different sizes."""
+    if not _gpu():
+        print("        (skipped: no GPU)")
+        return
+    import dataclasses
+    import dka.fused as fu
+    import dka.fused_rel as fr
+    from dka import MultiheadIsotropicDKAC
+    from dka.training.presets import make_args, build_backbone
+    small = dict(d_e=64, d_k_total=64, d_v_total=64, n_heads=4, num_blocks=1)
+    torch.manual_seed(0)
+    bb = build_backbone(make_args("D3.ref", device="cuda", dka_kernel="explicit", **small)).float().cuda()
+    lay = next(m for m in bb.modules() if type(m) is MultiheadIsotropicDKAC)
+    ex = MultiheadIsotropicDKAC(dataclasses.replace(lay.config, window=True, window_horizons=2.0)).float().cuda()
+    ex.load_state_dict(lay.state_dict())
+    tr = MultiheadIsotropicDKAC(dataclasses.replace(ex.config, kernel="triton")).float().cuda()
+    tr.load_state_dict(ex.state_dict())
+    g = torch.Generator().manual_seed(23)
+    x = torch.randn(2, 300, 64, generator=g).cuda()
+    w = torch.randn(2, 300, 64, generator=g).cuda()
+    fwd, bwd = list(fu._CONFIGS), list(fu._BWD_CONFIGS)
+    try:
+        for irregular in (False, True):
+            t = torch.cumsum(0.4 + torch.rand(2, 300, generator=g), 1).cuda() if irregular else None
+            ex.zero_grad()
+            out_e, _ = ex(x, t_measure=t)
+            (out_e * w).sum().backward()
+            grads = {n: p.grad.clone() for n, p in ex.named_parameters() if p.grad is not None}
+            for cfgs in ((None, None), ([(32, 32, 4, 2)], [(64, 32, 4, 2), (32, 64, 4, 2)]),
+                         ([(64, 16, 4, 2)], [(16, 64, 4, 2), (64, 16, 4, 2)])):
+                if cfgs[0] is not None:
+                    fu._CONFIGS[:], fu._BWD_CONFIGS[:] = cfgs
+                fr._TUNED.clear()
+                fr._TUNED_BWD.clear()
+                tr.zero_grad()
+                out_t, _ = tr(x, t_measure=t)
+                (out_t * w).sum().backward()
+                close(out_t, out_e, 2e-4, f"output irregular={irregular} {cfgs}")
+                for n, p in tr.named_parameters():
+                    if p.grad is not None:
+                        close(p.grad, grads[n], 2e-3, f"grad {n} irregular={irregular} {cfgs}")
+                fu._CONFIGS[:], fu._BWD_CONFIGS[:] = fwd, bwd
+    finally:
+        fu._CONFIGS[:], fu._BWD_CONFIGS[:] = fwd, bwd
+        fr._TUNED.clear()
+        fr._TUNED_BWD.clear()
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

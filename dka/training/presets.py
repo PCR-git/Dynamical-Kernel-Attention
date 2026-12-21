@@ -775,6 +775,27 @@ for _key in ("D3.ref.sm", "K3.ref.sm"):
 # Windowed exact DKA (2026-12-21): keys older than 5 horizons unobserved (the fused kernel skips them); K3.ref.sm.win
 # against K3.ref.sm decides whether the small runs switch to it (windows 3840, 3840, 1580, 500, 160, 50, 15, 5 tokens)
 PRESETS.setdefault("K3.ref.sm.win", dict(PRESETS["K3.ref.sm"], dka_window=True))
+# Windows capped at the training length (2026-12-21; to run if the 1 L horizon cap does not stop the drift beyond L):
+# W_h = min(5 / mu_h, L) with L the preset's training length ("L"), a sliding window for the slow heads, so no row sees
+# more keys at test than in training
+for _key in ("D3.ref.sm", "K3.ref.sm"):
+    PRESETS.setdefault(f"{_key}.wcap", dict(PRESETS[_key], dka_window=True, dka_window_cap="L"))
+# The content-dependent step (2026-12-21): alpha_i = softplus(w_h . z_i + b_h) per query on the update, in place of a
+# per-head constant (A23)
+for _key in ("D3.ref.sm", "K3.ref.sm"):
+    PRESETS.setdefault(f"{_key}.A23", dict(PRESETS[_key], dka_token_step=True))
+# RoPE + ALiBi with DKA's components, one at a time (2026-12-21; as the old WikiText table did for RoPE): .I the
+# innovation output with a learned step alpha_h per head, .I.null plus a null slot of learned weight per head (the
+# current value V_i), .I.nullq the null slot's weight per query instead, .I.null.gate a content-dependent step alpha_i
+# per query in place of alpha_h, .kbias a learned bias per key (the standard output). Explicit kernel for the per-token
+# terms (nullq, gate, kbias)
+_R = PRESETS["B2.rope.sm"]
+PRESETS.setdefault("B2.rope.sm.I", dict(_R, baseline_output="innovation", baseline_step_gain=True))
+PRESETS.setdefault("B2.rope.sm.I.null", dict(PRESETS["B2.rope.sm.I"], baseline_null=True))
+PRESETS.setdefault("B2.rope.sm.I.nullq", dict(PRESETS["B2.rope.sm.I"], baseline_null_query=True, dka_kernel="explicit"))
+PRESETS.setdefault("B2.rope.sm.I.null.gate", dict(PRESETS["B2.rope.sm.I.null"], baseline_step_gain=False,
+                                                  baseline_gate=True, dka_kernel="explicit"))
+PRESETS.setdefault("B2.rope.sm.kbias", dict(_R, baseline_key_bias=True, dka_kernel="explicit"))
 # Length tempering for DKA-C (2026-12-20): the capped reference drifts up beyond 2048 (25.8 -> 27.2 at 8192) while its
 # flat-variance ablation (A5) does not; composite pooling still counts about twice as many keys per capped head at
 # test. .ta tempers every head, beta_h(i) = beta_h + softplus(s_h) log m_eff,i with m_eff,i = sum_j E_ij (the

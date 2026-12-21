@@ -35,9 +35,9 @@ def _pair_logit(e, log2_e, sv, r2, zr, bb, beta, c, SIG: tl.constexpr):
 
 @triton.jit
 def _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base,
-                  kn_base, t_base, skn, svn, N, mu2, v_inf, beta, c,
+                  kn_base, t_base, skn, svn, N, mu2, v_inf, beta, c, win,
                   D2: tl.constexpr, DV: tl.constexpr, BLOCK_N: tl.constexpr, CAUSAL: tl.constexpr,
-                  MASK: tl.constexpr, IEEE: tl.constexpr, SIG: tl.constexpr):
+                  MASK: tl.constexpr, IEEE: tl.constexpr, SIG: tl.constexpr, WINDOW: tl.constexpr = False):
     """One key block: the pair logits and the update of the running maximum and sums."""
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, D2)
@@ -73,10 +73,16 @@ def _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ
         keep = col_ok[None, :]
         if CAUSAL:
             keep = keep & (offs_m[:, None] >= offs_n[None, :])
+        if WINDOW:                               # keys older than the row's window
+            keep = keep & (t_q[:, None] - t_k[None, :] <= win)
         w = tl.where(keep, w, float("-inf"))
     m_new = tl.maximum(m_i, tl.max(w, 1))
-    alpha = tl.exp2(m_i - m_new)
-    p = tl.exp2(w - m_new[:, None])
+    if WINDOW:      # a row with no key yet (a tile wholly before its window): keep its sums at 0, not NaN
+        m_ref = tl.where(m_new == float("-inf"), 0.0, m_new)
+    else:
+        m_ref = m_new
+    alpha = tl.exp2(m_i - m_ref)
+    p = tl.exp2(w - m_ref[:, None])
     l1 = l1 * alpha + tl.sum(p, 1)
     l2 = l2 * alpha + tl.sum(p * e, 1)
     if IEEE:
@@ -87,10 +93,10 @@ def _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ
 
 
 @triton.jit
-def _rel_fwd_kernel(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, MU, VINF, BETA, C, O, LSE1, LSE2,
+def _rel_fwd_kernel(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, MU, VINF, BETA, C, O, LSE1, LSE2, WIN,
                     sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sob, soh, son, stb, H, N,
                     D2: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                    CAUSAL: tl.constexpr, IEEE: tl.constexpr, SIG: tl.constexpr):
+                    CAUSAL: tl.constexpr, IEEE: tl.constexpr, SIG: tl.constexpr, WINDOW: tl.constexpr = False):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -115,19 +121,39 @@ def _rel_fwd_kernel(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, MU, VINF, BETA, C, O, LSE1
     acc = tl.zeros([BLOCK_M, DV], dtype=tl.float32)
     if CAUSAL:
         diag = pid_m * BLOCK_M                       # key blocks before the diagonal: every pair visible, no masks
-        for start_n in range(0, diag, BLOCK_N):
-            acc, l1, l2, m_i = _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ, ETA,
-                                             BB, T, k_base, v_base, kn_base, t_base, skn, svn, N, mu2, v_inf, beta,
-                                             c, D2, DV, BLOCK_N, CAUSAL, False, IEEE, SIG)
+        if WINDOW:   # keys older than W_h = WIN[h] (time): blocks before every row's window skipped, blocks across
+            win = tl.load(WIN + h)                   # a window's edge masked
+            t_row0 = tl.load(T + b * stb + tl.minimum(diag, N - 1))
+            t_row1 = tl.load(T + b * stb + tl.minimum(diag + BLOCK_M - 1, N - 1))
+            first = diag * 0
+            for s0 in range(0, diag, BLOCK_N):
+                first = tl.where(t_row0 - tl.load(T + b * stb + s0 + BLOCK_N - 1) > win, s0 + BLOCK_N, first)
+            for start_n in range(first, diag, BLOCK_N):
+                if t_row1 - tl.load(T + b * stb + start_n) > win:
+                    acc, l1, l2, m_i = _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ,
+                                                     ETA, BB, T, k_base, v_base, kn_base, t_base, skn, svn, N, mu2,
+                                                     v_inf, beta, c, win, D2, DV, BLOCK_N, CAUSAL, True, IEEE, SIG,
+                                                     True)
+                else:
+                    acc, l1, l2, m_i = _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ,
+                                                     ETA, BB, T, k_base, v_base, kn_base, t_base, skn, svn, N, mu2,
+                                                     v_inf, beta, c, win, D2, DV, BLOCK_N, CAUSAL, False, IEEE, SIG,
+                                                     False)
+        else:
+            win = 0.0
+            for start_n in range(0, diag, BLOCK_N):
+                acc, l1, l2, m_i = _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ, ETA,
+                                                 BB, T, k_base, v_base, kn_base, t_base, skn, svn, N, mu2, v_inf,
+                                                 beta, c, win, D2, DV, BLOCK_N, CAUSAL, False, IEEE, SIG)
         for start_n in range(diag, tl.minimum(diag + BLOCK_M, N), BLOCK_N):
             acc, l1, l2, m_i = _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ, ETA,
                                              BB, T, k_base, v_base, kn_base, t_base, skn, svn, N, mu2, v_inf, beta,
-                                             c, D2, DV, BLOCK_N, CAUSAL, True, IEEE, SIG)
+                                             c, win, D2, DV, BLOCK_N, CAUSAL, True, IEEE, SIG, WINDOW)
     else:
         for start_n in range(0, N, BLOCK_N):
             acc, l1, l2, m_i = _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ, ETA,
                                              BB, T, k_base, v_base, kn_base, t_base, skn, svn, N, mu2, v_inf, beta,
-                                             c, D2, DV, BLOCK_N, CAUSAL, True, IEEE, SIG)
+                                             c, 0.0, D2, DV, BLOCK_N, CAUSAL, True, IEEE, SIG)
     acc = acc / l1[:, None]
     tl.store(O + b * sob + h * soh + offs_m[:, None] * son + offs_v[None, :], acc.to(O.dtype.element_ty),
              mask=row_ok[:, None])
@@ -146,11 +172,15 @@ def _prep(q, k, v, t, eta, b, z):
     return q, k, v, t, eta, b, z
 
 
-def rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal=True, sigmoid=False, config=None):
+def rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal=True, sigmoid=False, config=None,
+                       win=None):
     """(o1, lse1, lse2) of the fused forward pass (fused_rel_reference.rel_forward). q, k: [B, H, N, 2D]; v:
     [B, H, N, Dv] (one dtype); t: [B|1, N]; mu, v_inf, beta, c: [H]; eta, b, z: [B|1, H, N]. sigmoid: the relevance
-    (else its rare limit). config: (BLOCK_M, BLOCK_N, num_warps, num_stages), else tuned per shape on first use."""
+    (else its rare limit). config: (BLOCK_M, BLOCK_N, num_warps, num_stages), else tuned per shape on first use.
+    win [H] (time units) or None: each head's window (causal only); a row does not observe keys older than it."""
     B, H, N, D2 = q.shape
+    if win is not None and not causal:
+        raise ValueError("windows are causal")
     DV = v.shape[-1]
     q, k, v, t, eta, b, z = _prep(q, k, v, t, eta, b, z)
     q_sq, k_sq = row_dot(q, q), row_dot(k, k)
@@ -158,10 +188,11 @@ def rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal=True, s
     o = torch.empty(B, H, N, DV, device=q.device, dtype=v.dtype)
     lse1 = torch.empty(B, H, N, device=q.device, dtype=torch.float32)
     lse2 = torch.empty_like(lse1)
-    args = (q, k, v, t, q_sq, k_sq, eta, b, z, *heads, o, lse1, lse2,
+    wn = win.to(torch.float32).contiguous() if win is not None else heads[0]     # (a dummy pointer when off)
+    args = (q, k, v, t, q_sq, k_sq, eta, b, z, *heads, o, lse1, lse2, wn,
             q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
             v.stride(0), v.stride(1), v.stride(2), o.stride(0), o.stride(1), o.stride(2), t.stride(0), H, N)
-    meta = dict(D2=D2, DV=DV, CAUSAL=causal, IEEE=q.dtype == torch.float32, SIG=sigmoid)
+    meta = dict(D2=D2, DV=DV, CAUSAL=causal, IEEE=q.dtype == torch.float32, SIG=sigmoid, WINDOW=win is not None)
 
     def launch(cfg):
         bm, bn, nw, ns = cfg
@@ -169,7 +200,7 @@ def rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal=True, s
                                                      **meta)
 
     if config is None:
-        key = (N, D2, DV, q.dtype, causal, B * H, torch.cuda.get_device_name(q.device), sigmoid)
+        key = (N, D2, DV, q.dtype, causal, B * H, torch.cuda.get_device_name(q.device), sigmoid, win is not None)
         if key not in _TUNED:
             timed = []
             for cfg in _CONFIGS:
@@ -191,8 +222,8 @@ def rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal=True, s
 
 @triton.jit
 def _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr, t_k, lse1, r12, dlse1, dlse2, dd, offs_m, offs_n, N,
-                  mu2, v_inf, beta, c, CAUSAL: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
-                  SIG: tl.constexpr):
+                  mu2, v_inf, beta, c, win, CAUSAL: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
+                  SIG: tl.constexpr, WINDOW: tl.constexpr = False):
     """One tile: recomputes the pair terms and returns p, G_w, G_x, G_R2, G_qk, G_s, E, R^2, s, q.k and the lag
     (lse1 in units of log2)."""
     if IEEE:
@@ -216,6 +247,8 @@ def _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr, t_k, lse1, r12, dls
         keep = (offs_n[None, :] < N) & (offs_m[:, None] < N)
         if CAUSAL:
             keep = keep & (offs_m[:, None] >= offs_n[None, :])
+        if WINDOW:
+            keep = keep & (t_q[:, None] - t_k[None, :] <= win)
         w = tl.where(keep, w, float("-inf"))
     p = tl.exp2(w - lse1[:, None])
     g_w = p * (dp - dd[:, None] + dlse1[:, None] + (dlse2 * r12)[:, None] * e)
@@ -232,9 +265,9 @@ def _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr, t_k, lse1, r12, dls
 @triton.jit
 def _rel_bwd_dkdv_block(dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c, start_m, Q, DO, QSQ, T, Z, LSE1,
                         LSE2, DLSE1, DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k,
-                        offs_n, N, mu2, v_inf, beta, c, D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr,
-                        CAUSAL: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr, NEED_MU: tl.constexpr,
-                        SIG: tl.constexpr):
+                        offs_n, N, mu2, v_inf, beta, c, win, D2: tl.constexpr, DVD: tl.constexpr,
+                        BLOCK_M: tl.constexpr, CAUSAL: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
+                        NEED_MU: tl.constexpr, SIG: tl.constexpr, WINDOW: tl.constexpr = False):
     offs_m = start_m + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, D2)
     offs_v = tl.arange(0, DVD)
@@ -252,7 +285,8 @@ def _rel_bwd_dkdv_block(dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c, st
     r12 = tl.exp2(lse1 - lse2)
     p, g_w, g_x, g_r2, g_qk, g_s, e, r2, sv, s, lag = _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr, t_k,
                                                                     lse1, r12, dlse1, dlse2, dd, offs_m, offs_n, N,
-                                                                    mu2, v_inf, beta, c, CAUSAL, MASK, IEEE, SIG)
+                                                                    mu2, v_inf, beta, c, win, CAUSAL, MASK, IEEE, SIG,
+                                                                    WINDOW)
     if IEEE:
         dv += tl.dot(tl.trans(p), do, input_precision="ieee")
         dk += tl.dot(tl.trans(g_qk), q, input_precision="ieee")
@@ -274,10 +308,11 @@ def _rel_bwd_dkdv_block(dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c, st
 
 @triton.jit
 def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, VINF, BETA, C,
-                  DK, DV, DKSQ, DETA, DB, PMU, PVINF, PBETA, PC,
+                  DK, DV, DKSQ, DETA, DB, PMU, PVINF, PBETA, PC, WIN,
                   sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdb, sdh, sdn, stb, H, N, NKB,
                   D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                  CAUSAL: tl.constexpr, IEEE: tl.constexpr, NEED_MU: tl.constexpr, SIG: tl.constexpr):
+                  CAUSAL: tl.constexpr, IEEE: tl.constexpr, NEED_MU: tl.constexpr, SIG: tl.constexpr,
+                  WINDOW: tl.constexpr = False):
     pid_n = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -309,27 +344,49 @@ def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2
     p_c = tl.zeros([BLOCK_N], dtype=tl.float32)
 
     n0 = pid_n * BLOCK_N
+    end = N + 0 * n0                                 # query blocks from `end` on are past every key's window
+    if WINDOW:
+        win = tl.load(WIN + h)
+        t_k0 = tl.load(T + b * stb + tl.minimum(n0, N - 1))
+        t_k1 = tl.load(T + b * stb + tl.minimum(n0 + BLOCK_N - 1, N - 1))
+        for s0 in range((n0 // BLOCK_M) * BLOCK_M, N, BLOCK_M):
+            end = tl.where((tl.load(T + b * stb + s0) - t_k1 > win) & (s0 < end), s0, end)
+    else:
+        win = 0.0
+        t_k0 = 0.0
     if CAUSAL and n0 + BLOCK_N <= N:
         # query blocks overlapping the key block need the causal mask; those after it see every key of the block
         lo = (n0 // BLOCK_M) * BLOCK_M
         diag_end = tl.minimum(((n0 + BLOCK_N + BLOCK_M - 1) // BLOCK_M) * BLOCK_M, N)
-        for start_m in range(lo, diag_end, BLOCK_M):
+        for start_m in range(lo, tl.minimum(diag_end, end), BLOCK_M):
             dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c = _rel_bwd_dkdv_block(
                 dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c, start_m, Q, DO, QSQ, T, Z, LSE1, LSE2, DLSE1,
                 DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k, offs_n, N, mu2, v_inf,
-                beta, c, D2, DVD, BLOCK_M, CAUSAL, True, IEEE, NEED_MU, SIG)
-        for start_m in range(diag_end, N, BLOCK_M):
-            dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c = _rel_bwd_dkdv_block(
-                dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c, start_m, Q, DO, QSQ, T, Z, LSE1, LSE2, DLSE1,
-                DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k, offs_n, N, mu2, v_inf,
-                beta, c, D2, DVD, BLOCK_M, CAUSAL, False, IEEE, NEED_MU, SIG)
+                beta, c, win, D2, DVD, BLOCK_M, CAUSAL, True, IEEE, NEED_MU, SIG, WINDOW)
+        for start_m in range(diag_end, end, BLOCK_M):
+            if WINDOW:               # a query block with some pair beyond its window: masked
+                if tl.load(T + b * stb + tl.minimum(start_m + BLOCK_M - 1, N - 1)) - t_k0 > win:
+                    dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c = _rel_bwd_dkdv_block(
+                        dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c, start_m, Q, DO, QSQ, T, Z, LSE1, LSE2,
+                        DLSE1, DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k, offs_n,
+                        N, mu2, v_inf, beta, c, win, D2, DVD, BLOCK_M, CAUSAL, True, IEEE, NEED_MU, SIG, True)
+                else:
+                    dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c = _rel_bwd_dkdv_block(
+                        dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c, start_m, Q, DO, QSQ, T, Z, LSE1, LSE2,
+                        DLSE1, DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k, offs_n,
+                        N, mu2, v_inf, beta, c, win, D2, DVD, BLOCK_M, CAUSAL, False, IEEE, NEED_MU, SIG, False)
+            else:
+                dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c = _rel_bwd_dkdv_block(
+                    dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c, start_m, Q, DO, QSQ, T, Z, LSE1, LSE2,
+                    DLSE1, DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k, offs_n, N,
+                    mu2, v_inf, beta, c, win, D2, DVD, BLOCK_M, CAUSAL, False, IEEE, NEED_MU, SIG)
     else:                            # non-causal, or the last (partial) key block: masks throughout
         lo = (n0 // BLOCK_M) * BLOCK_M if CAUSAL else 0
-        for start_m in range(lo, N, BLOCK_M):
+        for start_m in range(lo, end, BLOCK_M):
             dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c = _rel_bwd_dkdv_block(
                 dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_beta, p_c, start_m, Q, DO, QSQ, T, Z, LSE1, LSE2, DLSE1,
                 DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k, offs_n, N, mu2, v_inf,
-                beta, c, D2, DVD, BLOCK_M, CAUSAL, True, IEEE, NEED_MU, SIG)
+                beta, c, win, D2, DVD, BLOCK_M, CAUSAL, True, IEEE, NEED_MU, SIG, WINDOW)
 
     dk += 2.0 * k.to(tl.float32) * dk_sq[:, None]           # the |k|^2 term of the pair gradients, fused
     tl.store(DK + b * skb + h * skh + offs_n[:, None] * skn + offs_d[None, :], dk.to(DK.dtype.element_ty),
@@ -347,9 +404,9 @@ def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2
 
 @triton.jit
 def _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base, n_base, t_base, skn, svn, q,
-                      do, q_sq, t_q, zr, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, v_inf, beta, c,
+                      do, q_sq, t_q, zr, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, v_inf, beta, c, win,
                       D2: tl.constexpr, DVD: tl.constexpr, BLOCK_N: tl.constexpr, CAUSAL: tl.constexpr,
-                      MASK: tl.constexpr, IEEE: tl.constexpr, SIG: tl.constexpr):
+                      MASK: tl.constexpr, IEEE: tl.constexpr, SIG: tl.constexpr, WINDOW: tl.constexpr = False):
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, D2)
     offs_v = tl.arange(0, DVD)
@@ -362,7 +419,8 @@ def _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_b
     t_k = tl.load(T + t_base + offs_n, mask=col_ok, other=0.0)
     p, g_w, g_x, g_r2, g_qk, g_s, e, r2, sv, s, lag = _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr, t_k,
                                                                     lse1, r12, dlse1, dlse2, dd, offs_m, offs_n, N,
-                                                                    mu2, v_inf, beta, c, CAUSAL, MASK, IEEE, SIG)
+                                                                    mu2, v_inf, beta, c, win, CAUSAL, MASK, IEEE, SIG,
+                                                                    WINDOW)
     if IEEE:
         dq += tl.dot(g_qk, k, input_precision="ieee")
     else:
@@ -373,10 +431,10 @@ def _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_b
 
 
 @triton.jit
-def _rel_bwd_dq(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, VINF, BETA, C, DQ, DZ,
+def _rel_bwd_dq(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, VINF, BETA, C, DQ, DZ, WIN,
                 sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdb, sdh, sdn, stb, H, N,
                 D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                CAUSAL: tl.constexpr, IEEE: tl.constexpr, SIG: tl.constexpr):
+                CAUSAL: tl.constexpr, IEEE: tl.constexpr, SIG: tl.constexpr, WINDOW: tl.constexpr = False):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -407,22 +465,42 @@ def _rel_bwd_dq(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2, 
     dz = tl.zeros([BLOCK_M], dtype=tl.float32)
     if CAUSAL:
         diag = pid_m * BLOCK_M                   # key blocks before the diagonal: every pair visible (BLOCK_M % BLOCK_N == 0)
-        for start_n in range(0, diag, BLOCK_N):
-            dq, dq_sq, dz = _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base, n_base,
-                                              t_base, skn, svn, q, do, q_sq, t_q, zr, lse1, r12, dlse1, dlse2, dd,
-                                              offs_m, N, mu2, v_inf, beta, c, D2, DVD, BLOCK_N, CAUSAL, False, IEEE,
-                                              SIG)
+        if WINDOW:                               # as the forward
+            win = tl.load(WIN + h)
+            t_row0 = tl.load(T + b * stb + tl.minimum(diag, N - 1))
+            t_row1 = tl.load(T + b * stb + tl.minimum(diag + BLOCK_M - 1, N - 1))
+            first = diag * 0
+            for s0 in range(0, diag, BLOCK_N):
+                first = tl.where(t_row0 - tl.load(T + b * stb + s0 + BLOCK_N - 1) > win, s0 + BLOCK_N, first)
+            for start_n in range(first, diag, BLOCK_N):
+                if t_row1 - tl.load(T + b * stb + start_n) > win:
+                    dq, dq_sq, dz = _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base,
+                                                      n_base, t_base, skn, svn, q, do, q_sq, t_q, zr, lse1, r12, dlse1,
+                                                      dlse2, dd, offs_m, N, mu2, v_inf, beta, c, win, D2, DVD, BLOCK_N,
+                                                      CAUSAL, True, IEEE, SIG, True)
+                else:
+                    dq, dq_sq, dz = _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base,
+                                                      n_base, t_base, skn, svn, q, do, q_sq, t_q, zr, lse1, r12, dlse1,
+                                                      dlse2, dd, offs_m, N, mu2, v_inf, beta, c, win, D2, DVD, BLOCK_N,
+                                                      CAUSAL, False, IEEE, SIG, False)
+        else:
+            win = 0.0
+            for start_n in range(0, diag, BLOCK_N):
+                dq, dq_sq, dz = _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base,
+                                                  n_base, t_base, skn, svn, q, do, q_sq, t_q, zr, lse1, r12, dlse1,
+                                                  dlse2, dd, offs_m, N, mu2, v_inf, beta, c, win, D2, DVD, BLOCK_N,
+                                                  CAUSAL, False, IEEE, SIG)
         for start_n in range(diag, tl.minimum(diag + BLOCK_M, N), BLOCK_N):
             dq, dq_sq, dz = _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base, n_base,
                                               t_base, skn, svn, q, do, q_sq, t_q, zr, lse1, r12, dlse1, dlse2, dd,
-                                              offs_m, N, mu2, v_inf, beta, c, D2, DVD, BLOCK_N, CAUSAL, True, IEEE,
-                                              SIG)
+                                              offs_m, N, mu2, v_inf, beta, c, win, D2, DVD, BLOCK_N, CAUSAL, True,
+                                              IEEE, SIG, WINDOW)
     else:
         for start_n in range(0, N, BLOCK_N):
             dq, dq_sq, dz = _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base, n_base,
                                               t_base, skn, svn, q, do, q_sq, t_q, zr, lse1, r12, dlse1, dlse2, dd,
-                                              offs_m, N, mu2, v_inf, beta, c, D2, DVD, BLOCK_N, CAUSAL, True, IEEE,
-                                              SIG)
+                                              offs_m, N, mu2, v_inf, beta, c, 0.0, D2, DVD, BLOCK_N, CAUSAL, True,
+                                              IEEE, SIG)
     dq += 2.0 * q.to(tl.float32) * dq_sq[:, None]           # the |q|^2 term, fused
     tl.store(DQ + b * sqb + h * sqh + offs_m[:, None] * sqn + offs_d[None, :], dq.to(DQ.dtype.element_ty),
              mask=row_ok[:, None])
@@ -433,7 +511,7 @@ _TUNED_BWD = {}
 
 
 def rel_backward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2, do, dlse1, dlse2, causal=True,
-                        sigmoid=False, config=None, need_mu=True):
+                        sigmoid=False, config=None, need_mu=True, win=None):
     """Gradients (dq, dk, dv, dmu, dv_inf, deta, dbeta, dc, db, dz) of rel_forward_triton
     (fused_rel_reference.rel_backward); deta, db, dz are [B, H, N] (sum them over the batch for inputs broadcast from
     [1, H, N]). config: ((BLOCK_M, BLOCK_N, num_warps, num_stages) of the dK/dV kernel, the same of the dQ kernel),
@@ -450,7 +528,8 @@ def rel_backward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2
     strides = (q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
                v.stride(0), v.stride(1), v.stride(2), do.stride(0), do.stride(1), do.stride(2), t.stride(0), H, N)
     common = (q, k, v, t, q_sq, k_sq, eta, b, z, do, lse1, lse2, dlse1, dlse2, dd, *heads)
-    meta = dict(D2=D2, DVD=DV, CAUSAL=causal, IEEE=q.dtype == torch.float32, SIG=sigmoid)
+    meta = dict(D2=D2, DVD=DV, CAUSAL=causal, IEEE=q.dtype == torch.float32, SIG=sigmoid, WINDOW=win is not None)
+    wn = win.to(torch.float32).contiguous() if win is not None else heads[0]         # (a dummy pointer when off)
     partials = {}
     need_mu = bool(need_mu)
 
@@ -458,17 +537,18 @@ def rel_backward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2
         bm, bn, nw, ns = cfg
         nkb = triton.cdiv(N, bn)
         parts = [torch.empty(B * H, nkb, device=q.device, dtype=torch.float32) for _ in range(4)]
-        _rel_bwd_dkdv[(nkb, B * H)](*common, dk, dv, dk_sq, deta, db, *parts, *strides, nkb, BLOCK_M=bm, BLOCK_N=bn,
-                                    num_warps=nw, num_stages=ns, NEED_MU=need_mu, **meta)
+        _rel_bwd_dkdv[(nkb, B * H)](*common, dk, dv, dk_sq, deta, db, *parts, wn, *strides, nkb, BLOCK_M=bm,
+                                    BLOCK_N=bn, num_warps=nw, num_stages=ns, NEED_MU=need_mu, **meta)
         partials["parts"] = parts
 
     def run_dq(cfg):
         bm, bn, nw, ns = cfg
-        _rel_bwd_dq[(triton.cdiv(N, bm), B * H)](*common, dq, dz, *strides, BLOCK_M=bm, BLOCK_N=bn, num_warps=nw,
-                                                 num_stages=ns, **meta)
+        _rel_bwd_dq[(triton.cdiv(N, bm), B * H)](*common, dq, dz, wn, *strides, BLOCK_M=bm, BLOCK_N=bn,
+                                                 num_warps=nw, num_stages=ns, **meta)
 
     if config is None:
-        key = (N, D2, DV, q.dtype, causal, B * H, torch.cuda.get_device_name(q.device), need_mu, sigmoid)
+        key = (N, D2, DV, q.dtype, causal, B * H, torch.cuda.get_device_name(q.device), need_mu, sigmoid,
+               win is not None)
         if key not in _TUNED_BWD:
             best = []
             for run in (run_dkdv, run_dq):
@@ -496,8 +576,9 @@ class FusedRel(torch.autograd.Function):
     the relevance (else its rare limit)."""
 
     @staticmethod
-    def forward(ctx, q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid):
-        o, lse1, lse2 = rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid)
+    def forward(ctx, q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win=None):
+        o, lse1, lse2 = rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win=win)
+        ctx.win = win
         ctx.save_for_backward(q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2)
         ctx.causal, ctx.sigmoid = causal, sigmoid
         return o, lse1, lse2
@@ -511,15 +592,15 @@ class FusedRel(torch.autograd.Function):
         need_mu = ctx.needs_input_grad[4]
         dq, dk, dv, dmu, dv_inf, deta, dbeta, dc, db, dz = rel_backward_triton(
             q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2, do.to(o.dtype), dlse1, dlse2, ctx.causal,
-            ctx.sigmoid, need_mu=need_mu)
+            ctx.sigmoid, need_mu=need_mu, win=ctx.win)
         fit = lambda g, x: (g.sum(dim=0, keepdim=True) if g.shape != x.shape else g).to(x.dtype)   # [1, H, N] inputs
         return (dq, dk, dv, None, dmu.to(mu.dtype) if need_mu else None, dv_inf.to(v_inf.dtype), fit(deta, eta),
-                dbeta.to(beta.dtype), dc.to(c.dtype), fit(db, b), fit(dz, z), None, None)
+                dbeta.to(beta.dtype), dc.to(c.dtype), fit(db, b), fit(dz, z), None, None, None)
 
 
 @torch.compiler.disable      # the Triton launches and the tuner stay outside an enclosing torch.compile
-def _rel_call(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid):
-    return FusedRel.apply(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid)
+def _rel_call(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win=None):
+    return FusedRel.apply(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win)
 
 
 def rel_triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True, eta_k=None, zeta=None):
@@ -547,9 +628,10 @@ def rel_triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True, 
     K_sq = K.to(f32).pow(2).sum(dim=(-1, -2))                                        # [B, N, H]
     b = beta * (K_sq / (config.head_dim * s_inf) + torch.log(s_inf))
     z = (zeta.to(f32) if zeta is not None else torch.zeros_like(mu)).expand(B, N, H)
+    win = config.windows(mu.detach()) if config.window else None          # W_h, time units
     o1, lse1, lse2 = _rel_call(q, k, v, t.to(torch.float32), mu, v_inf, eta.transpose(1, 2), beta,
                                beta / config.head_dim, b.transpose(1, 2), z.transpose(1, 2), causal,
-                               config.weight == "relevance")
+                               config.weight == "relevance", win)
     o1 = o1.to(f32).transpose(1, 2).reshape(B, N, H, D, 2)
     lse1, lse2 = lse1.transpose(1, 2), lse2.transpose(1, 2)                          # [B, N, H]
     rot = (cos, sin) if config.rotate_values else (None, None)

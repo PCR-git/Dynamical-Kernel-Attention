@@ -783,7 +783,7 @@ def triton_dka_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, eta_k=None):
     if eta_k is not None:                                                            # [B, N, H] -> [B, H, N]
         lb = (torch.log(eta_k.to(f32)) - torch.log(eta_sq)).transpose(1, 2).contiguous()
         cs = torch.exp(-lb)
-    win = config.window_horizons / mu.detach() if config.window else None          # W_h, time units
+    win = config.windows(mu.detach()) if config.window else None          # W_h, time units
     acc, log_sig = _fused_dka_call(q, k, v, t.to(torch.float32), mu, v_inf, torch.log(eta_sq), kappa, cs, lb, win)
     acc = acc.transpose(1, 2).reshape(B, N, H, D, 2)
     log_sig = log_sig.transpose(1, 2)                                                  # [B, N, H]
@@ -862,7 +862,7 @@ def triton_dka_rel_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, eta_k=Non
     sigmoid = config.weight == "relevance"
     lb = b if sigmoid else torch.log(eta) - b
     zr = (zeta.to(f32) if zeta is not None else torch.zeros_like(mu)).expand(B, N, H)
-    win = config.window_horizons / mu.detach() if config.window else None          # W_h, time units
+    win = config.windows(mu.detach()) if config.window else None          # W_h, time units
     acc, log_sig = _fused_dka_rel_call(q, k, v, t.to(torch.float32), mu, v_inf, beta, beta / config.head_dim,
                                        eta.transpose(1, 2), lb.transpose(1, 2), zr.transpose(1, 2), sigmoid, win)
     acc = acc.transpose(1, 2).reshape(B, N, H, D, 2)

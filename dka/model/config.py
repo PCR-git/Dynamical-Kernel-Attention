@@ -91,6 +91,7 @@ class AttentionConfig:
     output: Literal["estimate", "innovation", "update"] = "estimate"
     learned_null: bool = False
     gate: bool = False
+    step_gain: bool = False          # a learned step alpha_h per head on the attention output (from 1), any kernel
     query_null: bool = False
     key_bias: bool = False
     qk_norm: bool = False
@@ -125,6 +126,8 @@ class AttentionConfig:
             raise ValueError("learned_null needs output='innovation' and no softmax_plus_one")
         if self.query_null and (self.output != "innovation" or self.softmax_plus_one or self.learned_null):
             raise ValueError("query_null needs output='innovation', no softmax_plus_one and no learned_null")
+        if self.step_gain and self.gate:
+            raise ValueError("gate (a step per query) replaces step_gain (one per head); set one")
         if (self.gate or self.query_null or self.key_bias) and self.kernel != "explicit":
             raise ValueError("gate, query_null and key_bias need kernel='explicit'")
         if self.stick_breaking and (self.softmax_plus_one or self.learned_null or self.query_null

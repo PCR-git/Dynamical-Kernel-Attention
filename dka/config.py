@@ -417,6 +417,13 @@ class DKACConfig:
     # horizons (a dropped key weighs at most e^{-window_horizons} times an agreeing key at lag 0, for any input),
     # capped at window_cap keys (e.g. the training length; None: no cap)
     window_horizons: float = 5.0
+    # Per-head windows (2026-12-21; DKA and DKA-C): a row does not observe keys older than W_h = window_horizons /
+    # mu_h (time units); a key k horizons back weighs at most e^-k, whatever its content, so the window costs at most
+    # e^-window_horizons of a head's weight, and the fused kernels skip the key tiles before it (O(N W) work).
+    # Kernels 'explicit' and 'triton' (DKA-C: the relevance kernel), causal. window_cap (time units, e.g. the training
+    # length) also caps every window: W_h = min(window_horizons / mu_h, window_cap), a sliding window for the slow
+    # heads, so no row sees more keys at test than in training (DKACConfig.windows)
+    window: bool = False
     window_cap: Optional[int] = None
 
     # --- Numerics ---
@@ -431,6 +438,14 @@ class DKACConfig:
             raise ValueError(f"head_dim must be even (conjugate frequency pairs), got {self.head_dim}")
         if self.weight == "mixture" and (self.inflation is not None or self.zero_decay_frac > 0):
             raise ValueError("weight='mixture' needs the stationary prior (no inflation) and mu > 0 in every head")
+        if self.window and (self.zero_decay or self.zero_decay_frac > 0 or self.static_heads or self.clock is not None
+                            or self.kernel not in ("explicit", "triton") or not self.window_horizons > 0
+                            or (type(self) is DKACConfig and self.kernel == "triton"
+                                and self.weight not in ("relevance", "rare_relevance"))):
+            raise ValueError("window needs mu > 0 in every head (no static or zero-decay heads, no clock), "
+                             "window_horizons > 0 and kernel 'explicit' or 'triton' (DKA-C: the relevance kernel)")
+        if self.window and self.window_cap is not None and not self.window_cap > 0:
+            raise ValueError(f"window_cap must be positive, got {self.window_cap}")
         if type(self) is DKACConfig and (self.weight == "dot" or self.output == "filter_mean"):
             raise ValueError("weight='dot' and output='filter_mean' are DKA's (the stick-breaking ladder), not DKA-C's")
         relevance = self.weight in ("relevance", "rare_relevance")
@@ -556,6 +571,11 @@ class DKACConfig:
                                     or self.weight not in ("robust", "relevance", "rare_relevance")):
             raise ValueError("flat_precision needs no inflation and weight 'robust', 'relevance' or 'rare_relevance'")
 
+    def windows(self, mu):
+        """The per-head windows of config.window (time units): W_h = window_horizons / mu_h, capped at window_cap."""
+        w = self.window_horizons / mu
+        return w if self.window_cap is None else w.clamp(max=float(self.window_cap))
+
     @classmethod
     def from_args(cls, args, d_model, n_heads, head_dim, **extra):
         """
@@ -623,6 +643,7 @@ class DKACConfig:
             prope_length=getattr(args, "prope_length", None),
             decay_cap=getattr(args, "dka_decay_cap", None),
             decay_floor=getattr(args, "dka_decay_floor", None),
+            window=getattr(args, "dka_window", False),
             residual=getattr(args, "dka_residual", "euclidean"),
             polar_forcing=getattr(args, "dka_polar_forcing", "constant"),
             polar_magnitude=getattr(args, "dka_polar_magnitude", "token"),
@@ -643,7 +664,8 @@ class DKACConfig:
             learn_decay_init=getattr(args, "dka_learn_decay_init", None),
             kernel=getattr(args, "dka_kernel", "explicit"),
             window_horizons=getattr(args, "dka_window_horizons", 5.0),
-            window_cap=getattr(args, "dka_window_cap", None),
+            window_cap=(args.seq_len if getattr(args, "dka_window_cap", None) == "L"       # "L": the training length
+                        else getattr(args, "dka_window_cap", None)),
             epsilon=args.epsilon,
             **extra,                                 # a subclass's own fields (DKAConfig), validated together
         )
@@ -653,7 +675,7 @@ class DKACConfig:
 _DKA_UNSUPPORTED = ("inflation", "saturation", "far_evidence", "static_heads", "brownian_static",
                     "length_prior", "transition_dt", "clock", "residual", "polar_forcing", "polar_magnitude",
                     "polar_test", "test_scale", "pure_rotation", "plain_values", "key_evidence",
-                    "key_gain_cap", "query_prior", "token_step", "lean_params", "zero_decay_frac")
+                    "key_gain_cap", "query_prior", "lean_params", "zero_decay_frac")
 
 
 @dataclass(frozen=True)
@@ -688,10 +710,6 @@ class DKAConfig(DKACConfig):
     anchor: Literal["proximal", "observation"] = "proximal"
     # The stick-breaking ladder's last step: the query's own key is not scored (K_ii = 0, keys j < i only)
     exclude_current: bool = False
-    # Per-head windows (2026-12-21): a row's filter does not observe keys older than W_h = window_horizons / mu_h
-    # (time units); a key k horizons back weighs at most e^-k, whatever its content, so the window costs at most
-    # e^-window_horizons of a head's weight, and the fused kernel skips the key tiles before it (O(N W) work)
-    window: bool = False
 
     def __post_init__(self):
         super().__post_init__()
@@ -735,8 +753,7 @@ class DKAConfig(DKACConfig):
         dka_variance, dka_chunk and dka_anchor."""
         return super().from_args(args, d_model, n_heads, head_dim, variance=getattr(args, "dka_variance", "chunked"),
                                  chunk=getattr(args, "dka_chunk", 16), anchor=getattr(args, "dka_anchor", "proximal"),
-                                 exclude_current=getattr(args, "dka_exclude_current", False),
-                                 window=getattr(args, "dka_window", False))
+                                 exclude_current=getattr(args, "dka_exclude_current", False))
 
 
 # RFA ablation flags (args name -> RFA default) that have no DKA-C counterpart
