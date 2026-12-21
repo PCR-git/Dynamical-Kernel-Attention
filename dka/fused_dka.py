@@ -308,7 +308,8 @@ def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, conf
 #   mu, v_inf through mu_bar, v1:  dmu += -2 dt dSigma^- (Sigma^- - v_inf), dv_inf += dSigma^- (1 - mu_bar), with
 #               Sigma^- = Sigma / (1 - K) (no previous column needed); the initial variance v_inf takes the final carry
 # then through log R = log eta^2 + kappa R^2 and R^2 = |k|^2 + E^2 |q|^2 - 2 E s as in DKA-C's backward. dq is kept
-# in registers; dk, dv, d|k|^2 and the per-(batch, head) scalars are added atomically (float32).
+# in registers; dk, dv, d|k|^2 and the per-(batch, head) scalars are added atomically (float32, relaxed: a sum needs
+# no ordering, and acquire-release atomics fence memory at every add).
 # =====================================================================================================================
 
 @triton.jit
@@ -407,7 +408,7 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
         gv = tl.dot(g_acc, tl.trans(vf))
         dv_t = tl.dot(tl.trans(ae), g_acc)
     if ABLATE & 4 == 0:
-        tl.atomic_add(DVV + dv_base + offs_n[:, None] * sdvn + offs_v[None, :], dv_t, mask=col_ok[:, None])
+        tl.atomic_add(DVV + dv_base + offs_n[:, None] * sdvn + offs_v[None, :], dv_t, mask=col_ok[:, None], sem="relaxed")
     G = gv * ae
     tot = tl.sum(G, 1)
     g_ell = tl.where(valid, (gtot - suf - tot)[:, None] + (tl.cumsum(G, 1) - G), 0.0)
@@ -449,17 +450,17 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
             g_mu += tl.sum(gs * (2.0 * v_inf) * e * e * lag, 1)
         if ABLATE & 4 == 0:
             if SIG:                              # LB = b_j; eta_j^2 also enters log R directly, as log eta_j^2
-                tl.atomic_add(DLB + kn_base + offs_n, tl.sum(g_x, 0), mask=col_ok)
-                tl.atomic_add(DCS + kn_base + offs_n, tl.sum(gs, 0) + tl.sum(dlogr, 0) / cs, mask=col_ok)
+                tl.atomic_add(DLB + kn_base + offs_n, tl.sum(g_x, 0), mask=col_ok, sem="relaxed")
+                tl.atomic_add(DCS + kn_base + offs_n, tl.sum(gs, 0) + tl.sum(dlogr, 0) / cs, mask=col_ok, sem="relaxed")
             else:                                # LB = log eta_j^2 - b_j
-                tl.atomic_add(DLB + kn_base + offs_n, tl.sum(dlogr, 0), mask=col_ok)
-                tl.atomic_add(DCS + kn_base + offs_n, tl.sum(gs, 0), mask=col_ok)
+                tl.atomic_add(DLB + kn_base + offs_n, tl.sum(dlogr, 0), mask=col_ok, sem="relaxed")
+                tl.atomic_add(DCS + kn_base + offs_n, tl.sum(gs, 0), mask=col_ok, sem="relaxed")
         dr2 = tl.where(r2_raw > 0.0, (-kappa * g_x) * inv_s, 0.0)
     elif COLK:
         g_eta += tl.sum(dlogr, 1)                     # per key: dlb_j = sum_i dlogR, dcs_j = sum_i dlogR kappa R^2 (atomic over row blocks)
         if ABLATE & 4 == 0:
-            tl.atomic_add(DLB + kn_base + offs_n, tl.sum(dlogr, 0), mask=col_ok)
-            tl.atomic_add(DCS + kn_base + offs_n, tl.sum(dlogr * (kappa * r2), 0), mask=col_ok)
+            tl.atomic_add(DLB + kn_base + offs_n, tl.sum(dlogr, 0), mask=col_ok, sem="relaxed")
+            tl.atomic_add(DCS + kn_base + offs_n, tl.sum(dlogr * (kappa * r2), 0), mask=col_ok, sem="relaxed")
         g_kap += tl.sum(dlogr * (r2 * cs[None, :]), 1)
         dr2 = tl.where(r2_raw > 0.0, (kappa * dlogr) * cs[None, :], 0.0)
     else:
@@ -467,7 +468,7 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
         g_kap += tl.sum(dlogr * r2, 1)
         dr2 = tl.where(r2_raw > 0.0, kappa * dlogr, 0.0)
     if ABLATE & 4 == 0:
-        tl.atomic_add(DKSQ + kn_base + offs_n, tl.sum(dr2, 0), mask=col_ok)
+        tl.atomic_add(DKSQ + kn_base + offs_n, tl.sum(dr2, 0), mask=col_ok, sem="relaxed")
     dq_sq += tl.sum(dr2 * e * e, 1)
     ds = -2.0 * e * dr2
     if NEED_MU:
@@ -481,7 +482,7 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
         dq += tl.dot(ds, kf)
         dk_t = tl.dot(tl.trans(ds), qf)
     if ABLATE & 4 == 0:
-        tl.atomic_add(DK + dk_base + offs_n[:, None] * sdkn + offs_d[None, :], dk_t, mask=col_ok[:, None])
+        tl.atomic_add(DK + dk_base + offs_n[:, None] * sdkn + offs_d[None, :], dk_t, mask=col_ok[:, None], sem="relaxed")
 
     active = offs_m >= start_n
     r = r + d_e
@@ -559,10 +560,10 @@ def _dka_bwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, DACC, DL
     tl.store(DQSQ + bh * N + offs_m, dq_sq, mask=row_ok)
     if REL:
         tl.store(DZR + bh * N + offs_m, g_z, mask=row_ok)
-    tl.atomic_add(GPAR + bh * 4 + 0, tl.sum(g_mu, 0))
-    tl.atomic_add(GPAR + bh * 4 + 1, tl.sum(g_vinf, 0))
-    tl.atomic_add(GPAR + bh * 4 + 2, tl.sum(g_eta, 0))
-    tl.atomic_add(GPAR + bh * 4 + 3, tl.sum(g_kap, 0))
+    tl.atomic_add(GPAR + bh * 4 + 0, tl.sum(g_mu, 0), sem="relaxed")
+    tl.atomic_add(GPAR + bh * 4 + 1, tl.sum(g_vinf, 0), sem="relaxed")
+    tl.atomic_add(GPAR + bh * 4 + 2, tl.sum(g_eta, 0), sem="relaxed")
+    tl.atomic_add(GPAR + bh * 4 + 3, tl.sum(g_kap, 0), sem="relaxed")
 
 
 # (BLOCK_M, num_warps, num_stages); BLOCK_N is the forward's (the checkpoints' layout)
