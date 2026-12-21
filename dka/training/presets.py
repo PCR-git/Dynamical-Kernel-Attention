@@ -796,6 +796,9 @@ PRESETS.setdefault("B2.rope.sm.I.nullq", dict(PRESETS["B2.rope.sm.I"], baseline_
 PRESETS.setdefault("B2.rope.sm.I.null.gate", dict(PRESETS["B2.rope.sm.I.null"], baseline_step_gain=False,
                                                   baseline_gate=True, dka_kernel="explicit"))
 PRESETS.setdefault("B2.rope.sm.kbias", dict(_R, baseline_key_bias=True, dka_kernel="explicit"))
+# The standard output with a learned step alpha_h per head (no weight decay, as DKA's): weight decay otherwise prices
+# a head's gain through W_v and W_o; the control for DKA's alpha_h (2026-12-21)
+PRESETS.setdefault("B2.rope.sm.a", dict(_R, baseline_step_gain=True))
 # Length tempering for DKA-C (2026-12-20): the capped reference drifts up beyond 2048 (25.8 -> 27.2 at 8192) while its
 # flat-variance ablation (A5) does not; composite pooling still counts about twice as many keys per capped head at
 # test. .ta tempers every head, beta_h(i) = beta_h + softplus(s_h) log m_eff,i with m_eff,i = sum_j E_ij (the
