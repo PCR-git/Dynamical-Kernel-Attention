@@ -100,6 +100,60 @@ def test_dka_c_rejects_the_ladder_options():
         raise AssertionError(f"DKA-C accepted {bad}")
 
 
+def test_triton_sb_matches_explicit_gpu():
+    """The fused stick-breaking kernel (kernel='triton', variance 'constant') equals the explicit layer in float32, output
+    and every gradient: rung 3 (own key, decay and rotation; regular and irregular times) and rung 6 (keys j < i, no
+    transport), with the forward's and the backward's row blocks of different sizes."""
+    if not torch.cuda.is_available():
+        print("  (no GPU, skipped)")
+        return
+    import dataclasses
+    import dka.fused_dka as fd
+    small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4)
+
+    def close(a, b, tol):
+        err, scale = (a - b).abs().max().item(), b.abs().max().item()
+        assert err <= tol * max(scale, 1.0), f"max abs error {err:.3e} > {tol:.1e} (scale {scale:.2e})"
+
+    fwd_cfgs, bwd_cfgs = list(fd._CONFIGS), list(fd._BWD_CONFIGS)
+    try:
+        for preset in ("K3.ref.sbl3", "K3.ref.sbl6"):
+            torch.manual_seed(0)
+            bb = build_backbone(make_args(preset, **small)).float().cuda()
+            ref = next(m for m in bb.modules() if isinstance(m, MultiheadIsotropicDKA))
+            with torch.no_grad():
+                ref.zeta.copy_(torch.tensor([-0.7, 0.4, 1.1, -2.0]))
+                if ref.log_tau is not None:
+                    ref.log_tau.copy_(torch.tensor([0.3, -0.2, 0.5, 0.0]))
+            fused = MultiheadIsotropicDKA(dataclasses.replace(ref.config, kernel="triton")).float().cuda()
+            fused.load_state_dict(ref.state_dict())
+            g = torch.Generator().manual_seed(21)
+            x = torch.randn(2, 300, 64, generator=g).cuda()
+            w = torch.randn(2, 300, 64, generator=g).cuda()
+            for irregular in ((False, True) if preset == "K3.ref.sbl3" else (False,)):
+                t = torch.cumsum(0.4 + torch.rand(2, 300, generator=g), 1).cuda() if irregular else None
+                for cfgs in (None, (((32, 32, 4, 2),), ((128, 8, 2),)), (((128, 32, 8, 2),), ((32, 4, 2),))):
+                    if cfgs is not None:
+                        fd._CONFIGS[:], fd._BWD_CONFIGS[:] = cfgs[0], cfgs[1]
+                        fd._TUNED.clear()
+                        fd._BWD_TUNED.clear()
+                    outs, grads = [], []
+                    for layer in (ref, fused):
+                        layer.zero_grad()
+                        out, _ = layer(x, t_measure=t)
+                        (out * w).sum().backward()
+                        outs.append(out.detach())
+                        grads.append({n: p.grad.clone() for n, p in layer.named_parameters() if p.grad is not None})
+                    close(outs[1], outs[0], 2e-4)
+                    assert grads[0].keys() == grads[1].keys(), (grads[0].keys(), grads[1].keys())
+                    for n in grads[0]:
+                        close(grads[1][n], grads[0][n], 2e-3)
+    finally:
+        fd._CONFIGS[:], fd._BWD_CONFIGS[:] = fwd_cfgs, bwd_cfgs
+        fd._TUNED.clear()
+        fd._BWD_TUNED.clear()
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_")]:

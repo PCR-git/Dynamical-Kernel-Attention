@@ -477,7 +477,9 @@ class DKACConfig:
         # the REL mode of dka/fused_dka.py)
         rare_fused = (self.kernel == "triton" and self.weight in ("relevance", "rare_relevance")
                       and not self.flat_precision and not self.robust_weight)
-        if self.kernel in ("triton", "triton_window") and not rare_fused and (
+        sb_fused = (self.kernel == "triton" and getattr(self, "variance", None) == "constant"   # the SB mode of
+                    and self.weight == "dot" and self.output == "filter_mean")                  # dka/fused_dka.py
+        if self.kernel in ("triton", "triton_window") and not rare_fused and not sb_fused and (
                 not self.flat_precision or self.robust_weight or self.weight != "robust"):
             raise ValueError(f"kernel={self.kernel!r} supports the lean variant (flat_precision=True, "
                              "robust_weight=False) and, for 'triton', weight 'relevance' or 'rare_relevance' with "
@@ -492,7 +494,7 @@ class DKACConfig:
                 and (self.zero_decay or self.zero_decay_frac > 0)):
             raise ValueError(f"kernel={self.kernel!r} needs mu > 0 in every head (it uses Sigma_n = v_inf (1 - E^2) "
                              "+ eta^2)")
-        if self.kernel != "explicit" and (self.weight not in ("robust",) + ((self.weight,) if rare_fused else ())
+        if self.kernel != "explicit" and not sb_fused and (self.weight not in ("robust",) + ((self.weight,) if rare_fused else ())
                                           or self.residual != "euclidean"
                                           or self.inflation is not None or self.saturation is not None
                                           or (self.flat_precision
@@ -734,8 +736,10 @@ class DKAConfig(DKACConfig):
             raise ValueError(f"unknown variance {self.variance!r} or anchor {self.anchor!r}")
         ladder = (self.variance == "constant" or self.weight == "dot" or self.output == "filter_mean"
                   or self.exclude_current or self.zero_decay)
-        if ladder and (self.kernel != "explicit" or self.anchor != "proximal"):
-            raise ValueError("the stick-breaking ladder's options run on kernel='explicit' with anchor='proximal'")
+        sb_fused = self.variance == "constant" and self.weight == "dot" and self.output == "filter_mean"
+        if ladder and (self.kernel not in ("explicit",) + (("triton",) if sb_fused else ()) or self.anchor != "proximal"):
+            raise ValueError("the stick-breaking ladder's options run on kernel='explicit' with anchor='proximal' "
+                             "(kernel='triton' from the filter-mean rung on: constant variance, dot logit, filter mean)")
         if self.window and (self.zero_decay or self.anchor != "proximal" or not self.window_horizons > 0):
             raise ValueError("window needs mu > 0 in every head, anchor='proximal' and window_horizons > 0")
         if self.zero_decay and not (self.variance == "constant" and self.weight == "dot"):

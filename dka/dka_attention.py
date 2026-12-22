@@ -91,7 +91,13 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             if return_metadata:
                 raise ValueError("return_metadata needs kernel='explicit'")
             tau = None if self.log_tau is None else torch.exp(self.log_tau)
-            if c.weight in ("relevance", "rare_relevance"):                  # lag-dependent variance, zeta per row
+            if c.variance == "constant":                                     # the stick-breaking ladder's rungs
+                if c.weight != "dot" or c.output != "filter_mean" or eta_k is not None or c.window:
+                    raise ValueError("kernel='triton' with variance='constant' is the stick-breaking kernel: weight "
+                                     "'dot', output 'filter_mean', no key noise or window")
+                from .fused_dka import triton_sb_update
+                dV, S = triton_sb_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, zeta)
+            elif c.weight in ("relevance", "rare_relevance"):                # lag-dependent variance, zeta per row
                 from .fused_dka import triton_dka_rel_update
                 dV, S = triton_dka_rel_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, eta_k=eta_k, zeta=zeta)
             else:
