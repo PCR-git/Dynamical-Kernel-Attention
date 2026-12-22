@@ -726,13 +726,21 @@ for _base in _STATE_MODELS + _SBL_MODELS:
 _SM = dict(_PGS, seq_len=512, train_batch_size=16, norm_type="rms", ffn_type="swiglu", io_projections=False,
            train_embed_init_std=0.02, no_lift=True, train_weight_decay=0.1, train_betas=(0.9, 0.999))
 _CAP = dict(dka_decay_floor=1 / (1.5 * 512))
+# Exact DKA caps at 1 L (2026-12-21, the user; K3.ref.sm.h1 flat to 32768 tokens, 26.02, where the 1.5 L cap drifts to
+# 28.76; DKA-C at 1 L drifts more, so it keeps 1.5 L). Runs of K3.ref.sm* and K3.ref.sbl<k>.sm dated before this used
+# 1.5 L (now K3.ref.sm.h15)
+_CAP_DKA = dict(dka_decay_floor=1 / 512)
 for _key, _base in (("B1", "B1"), ("B2", "B2"), ("B2.rope", "B2.rope")):
     PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_base], **_SM, dka_kernel="flex"))
 PRESETS.setdefault("B11.sm", dict(PRESETS["B11"], **_SM))    # stick-breaking as published (explicit): the ladder's end
 for _key in ("D3.ref", "K3.ref") + _SBL_MODELS:              # the ladder's rungs without decay (5, 6) take no cap
-    _cap = {} if PRESETS[_key].get("dka_zero_decay") else _CAP
+    _cap = {} if PRESETS[_key].get("dka_zero_decay") else _CAP if _key == "D3.ref" else _CAP_DKA
     PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_key], **_SM, **_cap))
 _EXPL = dict(dka_kernel="explicit")
+# The paper numbers these ablations M1-M22 in table order (2026-12-21); the presets keep their A names.
+PAPER_M = {"A1": "M1", "A3": "M2", "A4": "M3", "A6": "M4", "A7": "M5", "A8": "M6", "A9": "M7", "A10": "M8",
+           "A23": "M9", "A15": "M10", "A17": "M11", "A18": "M12", "A20": "M13", "A22": "M14", "A2": "M15",
+           "A5": "M16", "A14": "M17", "A11": "M18", "A12": "M19", "A13": "M20", "A16": "M21", "A19": "M22"}
 _ABL = {
     "A1": dict(dka_weight="relevance"),                                         # sigmoid relevance
     "A2": dict(dka_weight="robust", **_EXPL),                                   # no background (Welsch)
@@ -772,6 +780,7 @@ for _key in ("D3.ref.sm", "K3.ref.sm"):
     PRESETS.setdefault(f"{_key}.h3", dict(PRESETS[_key], dka_decay_floor=1 / (3 * 512)))
     PRESETS.setdefault(f"{_key}.b05", dict(PRESETS[_key], dka_decay_floor=None, damping=0.5))
     PRESETS.setdefault(f"{_key}.h1", dict(PRESETS[_key], dka_decay_floor=1 / 512))         # cap at 1 L (2026-12-20)
+    PRESETS.setdefault(f"{_key}.h15", dict(PRESETS[_key], dka_decay_floor=1 / (1.5 * 512)))   # cap at 1.5 L
 # Windowed exact DKA (2026-12-21): keys older than 5 horizons unobserved (the fused kernel skips them); K3.ref.sm.win
 # against K3.ref.sm decides whether the small runs switch to it (windows 3840, 3840, 1580, 500, 160, 50, 15, 5 tokens)
 PRESETS.setdefault("K3.ref.sm.win", dict(PRESETS["K3.ref.sm"], dka_window=True))
