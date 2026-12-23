@@ -784,6 +784,15 @@ for _key in ("D3.ref.sm", "K3.ref.sm"):
     # cap at L / 2 (2026-12-23): can the decay alone keep DKA-C's far keys out? At L / 2 a key at lag L has E = e^-2,
     # so training sees most of the decayed regime that a 1.5 L cap (E >= 0.51 within L) never reaches
     PRESETS.setdefault(f"{_key}.h05", dict(PRESETS[_key], dka_decay_floor=1 / (0.5 * 512)))
+# Separate address and value dynamics (2026-12-22; paper, Appendix "Block-Diagonal Dynamics and Separate Projections";
+# config.split_dynamics): the weight tests the address block (its own spread v_inf,a and noise eta_a^2, background
+# N(0, v_inf,a + eta_a^2)), the pooling uses the value block (the reference's v_inf, eta^2); decay and rotations shared
+# and fixed, as the reference's. <ref>.kv: no address forcing (the persistent-address limit, a flat test s_a = eta_a^2,
+# so a far irrelevant key stays below the prior); <ref>.kvf: the address forcing learned from ~0. Candidates for the
+# new reference (the user, 2026-12-22): against <ref> and its flat-variance ablation A5
+for _key in ("D3.ref.sm", "K3.ref.sm"):
+    PRESETS.setdefault(f"{_key}.kv", dict(PRESETS[_key], dka_split_dynamics=True))
+    PRESETS.setdefault(f"{_key}.kvf", dict(PRESETS[_key], dka_split_dynamics=True, dka_address_forcing="learned"))
 # Windowed exact DKA (2026-12-21): keys older than 5 horizons unobserved (the fused kernel skips them); K3.ref.sm.win
 # against K3.ref.sm decides whether the small runs switch to it (windows 3840, 3840, 1580, 500, 160, 50, 15, 5 tokens)
 PRESETS.setdefault("K3.ref.sm.win", dict(PRESETS["K3.ref.sm"], dka_window=True))

@@ -175,7 +175,9 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         else:                           # the relevance (Algorithm DKA): against the background N(0, v_inf + eta_j^2)
             K_sq = K[:, :i1].pow(2).sum(dim=(-1, -2))[:, None]                 # [B, 1, i1, H]
             zeta_r = zeta if zeta.dim() == 1 else zeta[:, i0:i1, None, :].to(Sigma_n.dtype)
-            log_w = relevance_log_weight(R_sq, K_sq, Sigma_n, v_inf + eta_sq, c.head_dim, zeta_r, tau,
+            # split_dynamics: the address block's test and background; the filter keeps the value block's
+            s_test, s_inf = self._address_test(p, lags) if c.split_dynamics else (Sigma_n, v_inf + eta_sq)
+            log_w = relevance_log_weight(R_sq, K_sq, s_test, s_inf, c.head_dim, zeta_r, tau,
                                          p["nu"] if c.robust_weight else None, rare=c.weight == "rare_relevance")
         if c.exclude_current:           # the query's own key is not scored: K_ii = 0
             own = torch.arange(i1, device=Q.device)[None, :] == torch.arange(i0, i1, device=Q.device)[:, None]

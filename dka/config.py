@@ -425,6 +425,17 @@ class DKACConfig:
     # heads, so no row sees more keys at test than in training (DKACConfig.windows)
     window: bool = False
     window_cap: Optional[int] = None
+    # Separate address and value dynamics (paper, Appendix "Block-Diagonal Dynamics and Separate Projections";
+    # 2026-12-22): each trajectory carries an address block, which the relevance weight tests, and a value block, which
+    # the pooling uses; the decay and rotations stay shared (the values' rotation rate r_h as before). The value block
+    # keeps sigma_raw, eta_raw (its v_inf and eta_v^2, the null slot's units); the address block learns its own spread
+    # v_inf,a and noise eta_a^2 (initialized as the value block's), so the background is N(0, v_inf,a + eta_a^2), and
+    # its test variance is s_a = v_f,a (1 - E^2) + eta_a^2 with the address forcing v_f,a: address_forcing="none"
+    # clamps it at 0 (the persistent-address limit, a flat test against a wider background: a far irrelevant key
+    # keeps log-odds beta (log x - (x - 1)) < 0, x = (v_inf,a + eta_a^2) / eta_a^2, instead of returning to the prior),
+    # "learned" learns it from softplus(-10) ~ 0. With v_inf,a = v_f,a = v_inf and eta_a = eta it is the shared model
+    split_dynamics: bool = False
+    address_forcing: Literal["none", "learned"] = "none"
 
     # --- Numerics ---
     epsilon: float = 1e-5
@@ -573,6 +584,20 @@ class DKACConfig:
                                     or self.weight not in ("robust", "relevance", "rare_relevance")):
             raise ValueError("flat_precision needs no inflation and weight 'robust', 'relevance' or 'rare_relevance'")
 
+        if self.address_forcing not in ("none", "learned") or (self.address_forcing != "none"
+                                                                and not self.split_dynamics):
+            raise ValueError("address_forcing ('none' or 'learned') applies to split_dynamics")
+        if self.split_dynamics and (self.weight not in ("relevance", "rare_relevance") or self.robust_weight
+                                    or self.flat_precision or self.key_noise or self.obs_gain == "kla"
+                                    or self.residual != "euclidean" or self.process_noise != "variance"
+                                    or self.learn_decay or self.qk_norm
+                                    or (self.kernel == "triton" and self.weight != "rare_relevance")
+                                    or self.kernel not in ("explicit", "triton")):
+            raise ValueError("split_dynamics needs the relevance (rare limit on kernel 'triton') with the Gaussian f, "
+                             "the lag-dependent variance, the Euclidean residual, process_noise='variance', the head's "
+                             "eta (no key_noise or obs_gain='kla'), a fixed decay and no qk_norm, on kernel 'explicit' "
+                             "or 'triton'")
+
     def windows(self, mu):
         """The per-head windows of config.window (time units): W_h = window_horizons / mu_h, capped at window_cap."""
         w = self.window_horizons / mu
@@ -668,6 +693,8 @@ class DKACConfig:
             window_horizons=getattr(args, "dka_window_horizons", 5.0),
             window_cap=(args.seq_len if getattr(args, "dka_window_cap", None) == "L"       # "L": the training length
                         else getattr(args, "dka_window_cap", None)),
+            split_dynamics=getattr(args, "dka_split_dynamics", False),
+            address_forcing=getattr(args, "dka_address_forcing", "none"),
             epsilon=args.epsilon,
             **extra,                                 # a subclass's own fields (DKAConfig), validated together
         )

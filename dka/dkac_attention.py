@@ -133,6 +133,12 @@ class MultiheadIsotropicDKAC(nn.Module):
         self.sigma_test_raw = nn.Parameter(sigma_init.clone()) if c.test_scale == "split" else None
         self.eta_raw = nn.Parameter(inv_softplus(torch.full((H,), c.init_measurement_var)))
         self.nu_raw = nn.Parameter(torch.full((H,), c.init_nu_over_d))
+        # split_dynamics: the address block's spread v_inf,a and noise eta_a^2 (as the value block's at the start) and,
+        # with address_forcing='learned', its forcing v_f,a = softplus(raw) from softplus(-10) ~ 0 (else 0)
+        if c.split_dynamics:
+            self.v_inf_a_raw = nn.Parameter(inv_softplus(torch.full((H,), c.init_steady_state_var)))
+            self.eta_a_raw = nn.Parameter(inv_softplus(torch.full((H,), c.init_measurement_var)))
+            self.force_a_raw = (nn.Parameter(torch.full((H,), -10.0)) if c.address_forcing == "learned" else None)
         if c.lean_params:   # unused or absorbed into tau: fixed buffers under the same names (checkpoints still load)
             for name in ("eta_raw", "nu_raw") + (() if c.brownian_static else ("sigma_raw",)):
                 value = getattr(self, name).data
@@ -324,9 +330,21 @@ class MultiheadIsotropicDKAC(nn.Module):
             log_prior_precision = -torch.log(F.softplus(self.gamma_raw) + c.epsilon)
         log_saturation = None if self.log_n_sat is None else self.log_n_sat - torch.log(eta_sq)
         rho_sq = None if self.rho_raw is None else F.softplus(self.rho_raw)
-        return dict(mu=mu, omega=omega, sigma_sq=sigma_sq, eta_sq=eta_sq, nu=nu, theta=self.theta, rho_sq=rho_sq,
-                    log_prior_precision=log_prior_precision, log_saturation=log_saturation,
-                    sigma_sq_test=sigma_sq_test)
+        out = dict(mu=mu, omega=omega, sigma_sq=sigma_sq, eta_sq=eta_sq, nu=nu, theta=self.theta, rho_sq=rho_sq,
+                   log_prior_precision=log_prior_precision, log_saturation=log_saturation,
+                   sigma_sq_test=sigma_sq_test)
+        if c.split_dynamics:        # the address block (sigma_sq, eta_sq are then the value block's)
+            out["v_inf_a"] = F.softplus(self.v_inf_a_raw)
+            out["eta_sq_a"] = F.softplus(self.eta_a_raw) + c.epsilon
+            out["v_f_a"] = (torch.zeros_like(mu) if self.force_a_raw is None else F.softplus(self.force_a_raw))
+        return out
+
+    @staticmethod
+    def _address_test(p, lags):
+        """split_dynamics: the address block's test variance s_a = v_f,a (1 - E^2) + eta_a^2 [.., H] and background
+        variance Sigma_inf,a = v_inf,a + eta_a^2 [H]."""
+        s_a = -p["v_f_a"] * torch.expm1(-2 * p["mu"] * lags) + p["eta_sq_a"]
+        return s_a, p["v_inf_a"] + p["eta_sq_a"]
 
     def _project_in(self, W, Z):
         B, N, _ = Z.shape
@@ -587,13 +605,16 @@ class MultiheadIsotropicDKAC(nn.Module):
             K_sq = K.pow(2).sum(dim=(-1, -2))[:, None]
             logits = mixture_logits(R_sq, K_sq, Sigma, Sigma_inf, c.head_dim, self.beta, tau)
         elif c.weight in ("relevance", "rare_relevance"):   # thread model: L = -log Sigma_n + log w (Eq. logits_rel)
-            Sigma_inf = p["sigma_sq"] / (2 * p["mu"]) + p["eta_sq"]
+            if c.split_dynamics:            # w from the address block, -log Sigma_n from the value block's
+                Sigma_test, Sigma_inf = self._address_test(p, lags)
+            else:
+                Sigma_test, Sigma_inf = Sigma, p["sigma_sq"] / (2 * p["mu"]) + p["eta_sq"]
             if d_eta is not None:                                               # v_inf + eta_j^2 per key
                 Sigma_inf = Sigma_inf + d_eta
             K_sq = K.pow(2).sum(dim=(-1, -2))[:, None]
             zeta_r = zeta if zeta.dim() == 1 else zeta[:, i0:i1, None, :].to(Sigma.dtype)
             logits = -torch.log(Sigma) + relevance_log_weight(
-                R_sq, K_sq, Sigma, Sigma_inf, c.head_dim, zeta_r, tau, p["nu"] if c.robust_weight else None,
+                R_sq, K_sq, Sigma_test, Sigma_inf, c.head_dim, zeta_r, tau, p["nu"] if c.robust_weight else None,
                 rare=c.weight == "rare_relevance")
         elif c.test_scale != "sigma_n":      # match tested at its own scale, influence from 1/Sigma_n
             if c.test_scale == "measurement":                                   # Sigma_test = eta^2
@@ -697,6 +718,11 @@ class MultiheadIsotropicDKAC(nn.Module):
             summary["relevance_prior"] = torch.sigmoid(self.beta)
         if self.zeta is not None:                   # 1 - epsilon_h, the prior share of the query's thread
             summary["relevance_prior"] = torch.sigmoid(self.zeta)
+        if "v_inf_a" in p:                          # split_dynamics: the address block, logged for every block
+            summary["v_inf_a_all"] = p["v_inf_a"]
+            summary["eta_sq_a_all"] = p["eta_sq_a"]
+            if self.force_a_raw is not None:
+                summary["v_f_a_all"] = p["v_f_a"]
         if self.value_rot_rate is not None:         # learned value-rotation rate, logged for every block
             summary["value_rotation_all"] = self.value_rot_rate
         if self.log_tau is not None:                # per-head scalars learned at scale, logged for every block

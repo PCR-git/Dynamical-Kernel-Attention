@@ -42,10 +42,11 @@ def _moebius_combine(a1, b1, c1, a2, b2, c2):
 
 @triton.jit
 def _fwd_tile(acc, sig, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base, v_base, kn_base, t_base,
-              skn, svn, N, mu, v_inf, log_eta, kappa, CS, LB, zr, win,
+              skn, svn, N, mu, v_inf, vfa, ea, log_eta, kappa, CS, LB, zr, win,
               D2: tl.constexpr, DV: tl.constexpr, BLOCK_N: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
               CKPT: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False, REL: tl.constexpr = False,
-              SIG: tl.constexpr = False, WINDOW: tl.constexpr = False, SB: tl.constexpr = 0):
+              SIG: tl.constexpr = False, WINDOW: tl.constexpr = False, SB: tl.constexpr = 0,
+              SPLIT: tl.constexpr = False):
     """One key tile: the variances by a scan along the keys, then the update of sig and acc. SB (stick-breaking, the
     ladder's constant variance with the dot-product logit): no variance, K = sigmoid(x), x = zeta_h + kappa_h E s with
     log_eta holding zeta_h; SB = 2 also leaves the row's own key out (keys j < i), SB = 1 keeps it. MASK: the diagonal tiles
@@ -118,7 +119,10 @@ def _fwd_tile(acc, sig, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
             log2_r = tl.minimum(tl.log2(cs)[None, :] + tl.maximum(-x2, 0.0) + tl.log2(1.0 + tl.exp2(-tl.abs(x2))),
                                 LOG_R_MAX * LOG2E)
         elif REL:                                    # log R = lb_j - zeta_i + c R^2 / s + beta log s
-            sv = v_inf * (1.0 - e * e) + cs[None, :]
+            if SPLIT:                                # the test at the address block's s_a = v_f,a (1 - E^2) + eta_a^2
+                sv = vfa * (1.0 - e * e) + ea
+            else:
+                sv = v_inf * (1.0 - e * e) + cs[None, :]
             log2_r = tl.minimum(tl.maximum((lb[None, :] - zr[:, None]) * LOG2E + (kappa * LOG2E) * (r2 / sv)
                                            + log_eta * tl.log2(sv), tl.log2(cs)[None, :] - LOG_W_MAX * LOG2E),
                                 LOG_R_MAX * LOG2E)
@@ -174,12 +178,12 @@ def _fwd_tile(acc, sig, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_b
 
 
 @triton.jit
-def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, LOGSIG, CK, CS, LB, ZR, WIN,
+def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, LOGETA, KAPPA, ACC, LOGSIG, CK, CS, LB, ZR, WIN,
                     sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sab, sah, san, stb, H, N, NT,
                     D2: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                     IEEE: tl.constexpr, CKPT: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False,
                     REL: tl.constexpr = False, SIG: tl.constexpr = False, WINDOW: tl.constexpr = False,
-                    SB: tl.constexpr = 0):
+                    SB: tl.constexpr = 0, SPLIT: tl.constexpr = False):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -194,6 +198,8 @@ def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, LOGSIG, 
     t_q = tl.load(T + b * stb + tl.minimum(offs_m, N - 1))     # (padding rows: the last position, so E <= 1)
     mu = tl.load(MU + h)
     v_inf = tl.load(VINF + h)
+    vfa = tl.load(VFA + h)
+    ea = tl.load(EA + h)
     log_eta = tl.load(LOGETA + h)
     kappa = tl.load(KAPPA + h)
     if REL:                                      # the rows' prior log-odds zeta_i
@@ -216,22 +222,28 @@ def _dka_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, LOGSIG, 
         for start_n in range(first, diag, BLOCK_N):
             if t_row1 - tl.load(T + b * stb + start_n) > win:
                 acc, sig = _fwd_tile(acc, sig, ck_row + start_n // BLOCK_N, q, q_sq, t_q, offs_m, start_n, K, V, KSQ,
-                                     T, k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, log_eta, kappa, CS,
-                                     LB, zr, win, D2, DV, BLOCK_N, True, IEEE, CKPT, ABLATE, COLK, REL, SIG, True, SB=SB)
+                                     T, k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, vfa, ea, log_eta,
+                                     kappa, CS,
+                                     LB, zr, win, D2, DV, BLOCK_N, True, IEEE, CKPT, ABLATE, COLK, REL, SIG, True,
+                                     SB=SB, SPLIT=SPLIT)
             else:
                 acc, sig = _fwd_tile(acc, sig, ck_row + start_n // BLOCK_N, q, q_sq, t_q, offs_m, start_n, K, V, KSQ,
-                                     T, k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, log_eta, kappa, CS,
-                                     LB, zr, win, D2, DV, BLOCK_N, False, IEEE, CKPT, ABLATE, COLK, REL, SIG, False, SB=SB)
+                                     T, k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, vfa, ea, log_eta,
+                                     kappa, CS,
+                                     LB, zr, win, D2, DV, BLOCK_N, False, IEEE, CKPT, ABLATE, COLK, REL, SIG, False,
+                                     SB=SB, SPLIT=SPLIT)
     else:
         win = 0.0
         for start_n in range(0, diag, BLOCK_N):
             acc, sig = _fwd_tile(acc, sig, ck_row + start_n // BLOCK_N, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T,
-                                 k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, log_eta, kappa, CS, LB, zr,
-                                 win, D2, DV, BLOCK_N, False, IEEE, CKPT, ABLATE, COLK, REL, SIG, SB=SB)
+                                 k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, vfa, ea, log_eta, kappa, CS,
+                                 LB, zr,
+                                 win, D2, DV, BLOCK_N, False, IEEE, CKPT, ABLATE, COLK, REL, SIG, SB=SB, SPLIT=SPLIT)
     for start_n in range(diag, tl.minimum(diag + BLOCK_M, N), BLOCK_N):
         acc, sig = _fwd_tile(acc, sig, ck_row + start_n // BLOCK_N, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T,
-                             k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, log_eta, kappa, CS, LB, zr,
-                             win, D2, DV, BLOCK_N, True, IEEE, CKPT, ABLATE, COLK, REL, SIG, WINDOW, SB=SB)
+                             k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, vfa, ea, log_eta, kappa, CS, LB,
+                             zr,
+                             win, D2, DV, BLOCK_N, True, IEEE, CKPT, ABLATE, COLK, REL, SIG, WINDOW, SB=SB, SPLIT=SPLIT)
 
     tl.store(ACC + b * sab + h * sah + offs_m[:, None] * san + offs_v[None, :], acc, mask=row_ok[:, None])
     tl.store(LOGSIG + bh * N + offs_m, tl.log(sig), mask=row_ok)
@@ -276,7 +288,7 @@ def _tune(key, make_args, N, BH, meta):
 
 
 def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, config=None, checkpoints=False,
-                      ablate=0, col=None, rel=None, sigmoid=False, win=None, sb=0):
+                      ablate=0, col=None, rel=None, sigmoid=False, win=None, sb=0, split=None):
     """
     (acc, log_sig[, ckpt]) of the lean DKA forward pass (causal). q, k: [B, H, N, 2D]; v: [B, H, N, Dv] (same dtype);
     t: [B|1, N] increasing; q_sq, k_sq: [B, H, N]; mu, v_inf, log_eta_sq, kappa: [H]. acc [B, H, N, Dv] and log_sig
@@ -293,15 +305,21 @@ def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, conf
     sb (stick-breaking, the ladder's constant variance with the dot-product logit): 1 or 2 (2: keys j < i only);
     K_ij = sigmoid(zeta_h + kappa_h E_ij q_i . k_j) with log_eta_sq holding zeta_h (v_inf, q_sq, k_sq are not read;
     log_sig is then log v_inf).
+    split = (v_f,a, eta_a^2), each [H] (split_dynamics, with rel in the rare limit): the test's s = v_f,a (1 - E^2) +
+    eta_a^2 from the address block, while v_inf (the filter's) and rel's eta, lb (R = eta_v^2 / w) are the value
+    block's; None: s = v_inf (1 - E^2) + eta_j^2.
     """
     B, H, N, D2 = q.shape
     DV = v.shape[-1]
     if sb and (col is not None or rel is not None or win is not None or ablate):
         raise ValueError("sb takes no col, rel, win or ablate")
+    if split is not None and (rel is None or sigmoid):
+        raise ValueError("split takes rel in the rare limit (sigmoid=False)")
     q, k, v = (x if x.stride(-1) == 1 else x.contiguous() for x in (q, k, v))
     t = t.to(torch.float32).expand(B, N).contiguous()
     q_sq, k_sq = (x.to(torch.float32).contiguous() for x in (q_sq, k_sq))
-    consts = [x.to(torch.float32).contiguous() for x in (mu, v_inf, log_eta_sq, kappa)]
+    consts = [x.to(torch.float32).contiguous()
+              for x in (mu, v_inf, *(split if split is not None else (v_inf, v_inf)), log_eta_sq, kappa)]
     acc = torch.empty(B, H, N, DV, device=q.device, dtype=torch.float32)
     log_sig = torch.empty(B, H, N, device=q.device, dtype=torch.float32)
     colk, relk = col is not None, rel is not None
@@ -310,7 +328,7 @@ def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, conf
     cs, lb, zr = ((x.to(torch.float32).expand(B, H, N).contiguous() for x in (tuple(col) + (q_sq,) if colk else rel))
                   if colk or relk else (q_sq, q_sq, q_sq))               # dummy pointers when off
     meta = dict(D2=D2, DV=DV, IEEE=q.dtype == torch.float32, CKPT=checkpoints, ABLATE=ablate, COLK=colk, REL=relk,
-                SIG=relk and sigmoid, WINDOW=win is not None, SB=sb)
+                SIG=relk and sigmoid, WINDOW=win is not None, SB=sb, SPLIT=split is not None)
     wn = win.to(torch.float32).contiguous() if win is not None else consts[0]       # (a dummy pointer when off)
 
     def make_args(bn):
@@ -324,12 +342,12 @@ def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, conf
 
     if config is None:
         key = (N, D2, DV, q.dtype, B * H, torch.cuda.get_device_name(q.device), checkpoints, ablate, colk, relk,
-               sigmoid, win is not None, sb)
+               sigmoid, win is not None, sb, split is not None)
         config = _TUNED.get(key) or _tune(key, make_args, N, B * H, meta)
     args = make_args(config[1])
     _launch(config, args, N, B * H, meta)
     if checkpoints:
-        return acc, log_sig, args[12], config[1]
+        return acc, log_sig, args[14], config[1]
     return acc, log_sig
 
 
@@ -361,13 +379,14 @@ def _affine_combine(a1, b1, a2, b2):
 
 
 @triton.jit
-def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
+def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z,
               q, q_sq, t_q, g_acc, gtot, dls, offs_m, start_n, ck_row, K, V, KSQ, T, DK, DVV, DKSQ,
               k_base, v_base, kn_base, t_base, dk_base, dv_base, skn, svn, sdkn, sdvn, N,
-              mu, v_inf, log_eta, kappa, CS, LB, DCS, DLB, zr, win,
+              mu, v_inf, vfa, ea, log_eta, kappa, CS, LB, DCS, DLB, zr, win,
               D2: tl.constexpr, DV: tl.constexpr, BLOCK_N: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
               NEED_MU: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False, REL: tl.constexpr = False,
-              SIG: tl.constexpr = False, WINDOW: tl.constexpr = False, SB: tl.constexpr = 0):
+              SIG: tl.constexpr = False, WINDOW: tl.constexpr = False, SB: tl.constexpr = 0,
+              SPLIT: tl.constexpr = False):
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, D2)
     offs_v = tl.arange(0, DV)
@@ -419,7 +438,10 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
         r2_raw = k_sq[None, :] + e * e * q_sq[:, None] - 2.0 * e * s
         r2 = tl.maximum(r2_raw, 0.0)
         if REL:
-            sv = v_inf * (1.0 - e * e) + cs[None, :]
+            if SPLIT:
+                sv = vfa * (1.0 - e * e) + ea
+            else:
+                sv = v_inf * (1.0 - e * e) + cs[None, :]
             inv_s = 1.0 / sv
             if SIG:                                  # log R = log eta_j^2 + softplus(-x)
                 x2 = (zr[:, None] + lb[None, :]) * LOG2E - (kappa * LOG2E) * (r2 * inv_s) - log_eta * tl.log2(sv)
@@ -511,16 +533,23 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
             g_kap += tl.sum(-g_x * (r2 * inv_s), 1)
             g_z += tl.sum(g_x, 1)
             gs = g_x * (kappa * r2 * inv_s - log_eta) * inv_s                           # dL/ds
-            g_vinf += tl.sum(gs * (1.0 - e * e), 1)
-            if NEED_MU:                                                             # s through E = e^{-mu lag}
-                g_mu += tl.sum(gs * (2.0 * v_inf) * e * e * lag, 1)
+            if SPLIT:                                # s is the address block's: to v_f,a and eta_a^2
+                g_vfa += tl.sum(gs * (1.0 - e * e), 1)
+                g_ea += tl.sum(gs, 1)
+                if NEED_MU:
+                    g_mu += tl.sum(gs * (2.0 * vfa) * e * e * lag, 1)
+            else:
+                g_vinf += tl.sum(gs * (1.0 - e * e), 1)
+                if NEED_MU:                                                         # s through E = e^{-mu lag}
+                    g_mu += tl.sum(gs * (2.0 * v_inf) * e * e * lag, 1)
             if ABLATE & 4 == 0:
                 if SIG:                              # LB = b_j; eta_j^2 also enters log R directly, as log eta_j^2
                     tl.atomic_add(DLB + kn_base + offs_n, tl.sum(g_x, 0), mask=col_ok, sem="relaxed")
                     tl.atomic_add(DCS + kn_base + offs_n, tl.sum(gs, 0) + tl.sum(dlogr, 0) / cs, mask=col_ok, sem="relaxed")
                 else:                                # LB = log eta_j^2 - b_j
                     tl.atomic_add(DLB + kn_base + offs_n, tl.sum(dlogr, 0), mask=col_ok, sem="relaxed")
-                    tl.atomic_add(DCS + kn_base + offs_n, tl.sum(gs, 0), mask=col_ok, sem="relaxed")
+                    if not SPLIT:                        # (SPLIT: CS = eta_v^2 enters only the cap, no gradient)
+                        tl.atomic_add(DCS + kn_base + offs_n, tl.sum(gs, 0), mask=col_ok, sem="relaxed")
             dr2 = tl.where(r2_raw > 0.0, (-kappa * g_x) * inv_s, 0.0)
         elif COLK:
             g_eta += tl.sum(dlogr, 1)                     # per key: dlb_j = sum_i dlogR, dcs_j = sum_i dlogR kappa R^2 (atomic over row blocks)
@@ -555,18 +584,18 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z,
     suf = suf + tot
     if SB == 0:
         lam_in = tl.where(active, lam_out, lam_in)
-    return dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z
+    return dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z
 
 
 @triton.jit
-def _dka_bwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, DACC, DLOGSIG, CK,
+def _dka_bwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, LOGETA, KAPPA, ACC, DACC, DLOGSIG, CK,
                     DQ, DK, DVV, DQSQ, DKSQ, GPAR, CS, LB, DCS, DLB, ZR, DZR, WIN,
                     sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sab, sah, san, stb,
                     sdkb, sdkh, sdkn, sdvb, sdvh, sdvn, H, N, NT,
                     D2: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                     IEEE: tl.constexpr, NEED_MU: tl.constexpr, ABLATE: tl.constexpr = 0, COLK: tl.constexpr = False,
                     REL: tl.constexpr = False, SIG: tl.constexpr = False, WINDOW: tl.constexpr = False,
-                    SB: tl.constexpr = 0):
+                    SB: tl.constexpr = 0, SPLIT: tl.constexpr = False):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -585,6 +614,8 @@ def _dka_bwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, DACC, DL
     dls = tl.load(DLOGSIG + bh * N + offs_m, mask=row_ok, other=0.0)
     mu = tl.load(MU + h)
     v_inf = tl.load(VINF + h)
+    vfa = tl.load(VFA + h)
+    ea = tl.load(EA + h)
     log_eta = tl.load(LOGETA + h)
     kappa = tl.load(KAPPA + h)
     if REL:
@@ -602,6 +633,8 @@ def _dka_bwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, DACC, DL
     lam_in = tl.zeros([BLOCK_M], dtype=tl.float32)
     g_mu = tl.zeros([BLOCK_M], dtype=tl.float32)          # per-row sums of the per-head gradients
     g_vinf = tl.zeros([BLOCK_M], dtype=tl.float32)
+    g_vfa = tl.zeros([BLOCK_M], dtype=tl.float32)        # SPLIT: the address block's v_f,a and eta_a^2
+    g_ea = tl.zeros([BLOCK_M], dtype=tl.float32)
     g_eta = tl.zeros([BLOCK_M], dtype=tl.float32)
     g_kap = tl.zeros([BLOCK_M], dtype=tl.float32)
     g_z = tl.zeros([BLOCK_M], dtype=tl.float32)          # REL: dzeta_i
@@ -619,33 +652,41 @@ def _dka_bwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, DACC, DL
     n_diag = tl.cdiv(tl.minimum(diag + BLOCK_M, N) - diag, BLOCK_N)
     for idx in range(0, n_diag):                 # the diagonal tiles, last first
         start_n = diag + (n_diag - 1 - idx) * BLOCK_N
-        dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z = _bwd_tile(
-            dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc, gtot, dls, offs_m, start_n,
+        dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z = _bwd_tile(
+            dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc, gtot, dls,
+            offs_m, start_n,
             ck_row, K, V, KSQ, T, DK, DVV, DKSQ, k_base, v_base, kn_base, t_base, dk_base, dv_base, skn, svn, sdkn,
-            sdvn, N, mu, v_inf, log_eta, kappa, CS, LB, DCS, DLB, zr, win, D2, DV, BLOCK_N, True, IEEE, NEED_MU,
-            ABLATE, COLK, REL, SIG, WINDOW, SB=SB)
+            sdvn, N, mu, v_inf, vfa, ea, log_eta, kappa, CS, LB, DCS, DLB, zr, win, D2, DV, BLOCK_N, True, IEEE,
+            NEED_MU,
+            ABLATE, COLK, REL, SIG, WINDOW, SB=SB, SPLIT=SPLIT)
     n_below = (diag - first) // BLOCK_N
     for idx in range(0, n_below):                # the tiles below the diagonal (from the first in a window), last first
         start_n = first + (n_below - 1 - idx) * BLOCK_N
         if WINDOW:
             if t_row1 - tl.load(T + b * stb + start_n) > win:
-                dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z = _bwd_tile(
-                    dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc, gtot, dls, offs_m,
+                dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z = _bwd_tile(
+                    dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc,
+                    gtot, dls, offs_m,
                     start_n, ck_row, K, V, KSQ, T, DK, DVV, DKSQ, k_base, v_base, kn_base, t_base, dk_base, dv_base,
-                    skn, svn, sdkn, sdvn, N, mu, v_inf, log_eta, kappa, CS, LB, DCS, DLB, zr, win, D2, DV, BLOCK_N,
-                    True, IEEE, NEED_MU, ABLATE, COLK, REL, SIG, True, SB=SB)
+                    skn, svn, sdkn, sdvn, N, mu, v_inf, vfa, ea, log_eta, kappa, CS, LB, DCS, DLB, zr, win, D2, DV,
+                    BLOCK_N,
+                    True, IEEE, NEED_MU, ABLATE, COLK, REL, SIG, True, SB=SB, SPLIT=SPLIT)
             else:
-                dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z = _bwd_tile(
-                    dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc, gtot, dls, offs_m,
+                dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z = _bwd_tile(
+                    dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc,
+                    gtot, dls, offs_m,
                     start_n, ck_row, K, V, KSQ, T, DK, DVV, DKSQ, k_base, v_base, kn_base, t_base, dk_base, dv_base,
-                    skn, svn, sdkn, sdvn, N, mu, v_inf, log_eta, kappa, CS, LB, DCS, DLB, zr, win, D2, DV, BLOCK_N,
-                    False, IEEE, NEED_MU, ABLATE, COLK, REL, SIG, False, SB=SB)
+                    skn, svn, sdkn, sdvn, N, mu, v_inf, vfa, ea, log_eta, kappa, CS, LB, DCS, DLB, zr, win, D2, DV,
+                    BLOCK_N,
+                    False, IEEE, NEED_MU, ABLATE, COLK, REL, SIG, False, SB=SB, SPLIT=SPLIT)
         else:
-            dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z = _bwd_tile(
-                dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc, gtot, dls, offs_m,
+            dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z = _bwd_tile(
+                dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc, gtot,
+                dls, offs_m,
                 start_n, ck_row, K, V, KSQ, T, DK, DVV, DKSQ, k_base, v_base, kn_base, t_base, dk_base, dv_base, skn,
-                svn, sdkn, sdvn, N, mu, v_inf, log_eta, kappa, CS, LB, DCS, DLB, zr, win, D2, DV, BLOCK_N, False, IEEE,
-                NEED_MU, ABLATE, COLK, REL, SIG, SB=SB)
+                svn, sdkn, sdvn, N, mu, v_inf, vfa, ea, log_eta, kappa, CS, LB, DCS, DLB, zr, win, D2, DV, BLOCK_N,
+                False, IEEE,
+                NEED_MU, ABLATE, COLK, REL, SIG, SB=SB, SPLIT=SPLIT)
     if SB == 0:
         g_vinf += tl.where(row_ok, lam_in, 0.0)                                # the variance entering the first tile
 
@@ -653,10 +694,13 @@ def _dka_bwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, LOGETA, KAPPA, ACC, DACC, DL
     tl.store(DQSQ + bh * N + offs_m, dq_sq, mask=row_ok)
     if REL:
         tl.store(DZR + bh * N + offs_m, g_z, mask=row_ok)
-    tl.atomic_add(GPAR + bh * 4 + 0, tl.sum(g_mu, 0), sem="relaxed")
-    tl.atomic_add(GPAR + bh * 4 + 1, tl.sum(g_vinf, 0), sem="relaxed")
-    tl.atomic_add(GPAR + bh * 4 + 2, tl.sum(g_eta, 0), sem="relaxed")
-    tl.atomic_add(GPAR + bh * 4 + 3, tl.sum(g_kap, 0), sem="relaxed")
+    tl.atomic_add(GPAR + bh * 6 + 0, tl.sum(g_mu, 0), sem="relaxed")
+    tl.atomic_add(GPAR + bh * 6 + 1, tl.sum(g_vinf, 0), sem="relaxed")
+    tl.atomic_add(GPAR + bh * 6 + 2, tl.sum(g_eta, 0), sem="relaxed")
+    tl.atomic_add(GPAR + bh * 6 + 3, tl.sum(g_kap, 0), sem="relaxed")
+    if SPLIT:
+        tl.atomic_add(GPAR + bh * 6 + 4, tl.sum(g_vfa, 0), sem="relaxed")
+        tl.atomic_add(GPAR + bh * 6 + 5, tl.sum(g_ea, 0), sem="relaxed")
 
 
 # (BLOCK_M, num_warps, num_stages); BLOCK_N is the forward's (the checkpoints' layout)
@@ -665,7 +709,8 @@ _BWD_TUNED = {}
 
 
 def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc, ckpt, dacc, dlog_sig, block_n,
-                       config=None, need_mu=True, ablate=0, col=None, rel=None, sigmoid=False, win=None, sb=0):
+                       config=None, need_mu=True, ablate=0, col=None, rel=None, sigmoid=False, win=None, sb=0,
+                       split=None):
     """
     Gradients of dka_fused_forward(..., checkpoints=True) for upstream (dacc, dlog_sig), with the forward's tile width
     block_n (the checkpoints' layout). Returns dq, dk, dv [B, H, N, .] float32 (including the paths through |q|^2 and
@@ -675,14 +720,15 @@ def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc
     col = (cs, lb) as in dka_fused_forward: their gradients dcs, dlb [B, H, N] are then appended to the returns.
     rel = (eta, lb, zr) as in dka_fused_forward: their gradients deta, dlb, dzr [B, H, N] are appended instead, and
     dlog_eta_sq, dkappa are dbeta, dc. win [H] or None: the forward's windows. sb as dka_fused_forward: dlog_eta_sq
-    is then dzeta (dv_inf zero).
+    is then dzeta (dv_inf zero). split as dka_fused_forward: (dv_f,a, deta_a) [H] are then appended.
     """
     B, H, N, D2 = q.shape
     DV = v.shape[-1]
     q, k, v = (x if x.stride(-1) == 1 else x.contiguous() for x in (q, k, v))
     t = t.to(torch.float32).expand(B, N).contiguous()
     q_sq, k_sq = (x.to(torch.float32).contiguous() for x in (q_sq, k_sq))
-    consts = [x.to(torch.float32).contiguous() for x in (mu, v_inf, log_eta_sq, kappa)]
+    consts = [x.to(torch.float32).contiguous()
+              for x in (mu, v_inf, *(split if split is not None else (v_inf, v_inf)), log_eta_sq, kappa)]
     acc, dacc = acc.contiguous(), dacc.to(torch.float32).contiguous()
     dlog_sig = dlog_sig.to(torch.float32).contiguous()
     nt = ckpt.shape[-1]
@@ -699,7 +745,7 @@ def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc
         dv = torch.zeros(B, H, N, DV, device=q.device, dtype=torch.float32)
         dq_sq = torch.empty(B, H, N, device=q.device, dtype=torch.float32)
         dk_sq = torch.zeros(B, H, N, device=q.device, dtype=torch.float32)
-        gpar = torch.zeros(B * H, 4, device=q.device, dtype=torch.float32)
+        gpar = torch.zeros(B * H, 6, device=q.device, dtype=torch.float32)
         dcs, dlb = ((torch.zeros(B, H, N, device=q.device, dtype=torch.float32) for _ in range(2)) if colk or relk
                     else (gpar, gpar))                                 # dummy pointers when off
         dzr = torch.zeros(B, H, N, device=q.device, dtype=torch.float32) if relk else gpar
@@ -711,13 +757,13 @@ def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc
             v.stride(0), v.stride(1), v.stride(2), acc.stride(0), acc.stride(1), acc.stride(2), t.stride(0),
             dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2), H, N, nt,
             D2=D2, DV=DV, BLOCK_M=bm, BLOCK_N=block_n, IEEE=q.dtype == torch.float32, NEED_MU=need_mu,
-            ABLATE=ablate, COLK=colk, REL=relk, SIG=relk and sigmoid, WINDOW=win is not None, SB=sb, num_warps=nw,
-            num_stages=ns)
+            ABLATE=ablate, COLK=colk, REL=relk, SIG=relk and sigmoid, WINDOW=win is not None, SB=sb,
+            SPLIT=split is not None, num_warps=nw, num_stages=ns)
         return dq, dk, dv, dq_sq, dk_sq, gpar, dcs, dlb, dzr
 
     if config is None:
         key = (N, D2, DV, q.dtype, B * H, block_n, torch.cuda.get_device_name(q.device), need_mu, ablate, colk, relk,
-               sigmoid, win is not None, sb)
+               sigmoid, win is not None, sb, split is not None)
         config = _BWD_TUNED.get(key)
         if config is None:
             best, best_ms = None, float("inf")
@@ -744,11 +790,12 @@ def dka_fused_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, acc
     dq, dk, dv, dq_sq, dk_sq, gpar, dcs, dlb, dzr = run(config)
     dq = dq + 2 * q.float() * dq_sq[..., None]
     dk = dk + 2 * k.float() * dk_sq[..., None]
-    g = gpar.view(B, H, 4).sum(0)
+    g = gpar.view(B, H, 6).sum(0)
     if colk:
         return dq, dk, dv, g[:, 0], g[:, 1], g[:, 2], g[:, 3], dcs, dlb
     if relk:
-        return dq, dk, dv, g[:, 0], g[:, 1], g[:, 2], g[:, 3], dcs, dlb, dzr
+        return (dq, dk, dv, g[:, 0], g[:, 1], g[:, 2], g[:, 3], dcs, dlb, dzr) + \
+            ((g[:, 4], g[:, 5]) if split is not None else ())
     return dq, dk, dv, g[:, 0], g[:, 1], g[:, 2], g[:, 3]
 
 
@@ -842,37 +889,39 @@ class FusedDKARel(torch.autograd.Function):
     q, k, v [B, H, N, 2D | Dv] (one dtype), t [B|1, N] (no gradient), mu, v_inf, beta, c [H], eta, lb, zr
     [B|1, H, N]. sigmoid=False (the rare limit): log R = lb_j - zr_i + c R^2 / s + beta log s, lb_j = log eta_j^2 - b_j;
     sigmoid=True: log R = log eta_j^2 + softplus(-x), x = zr_i + lb_j - c R^2 / s - beta log s, lb_j = b_j. s =
-    v_inf (1 - E^2) + eta_j^2."""
+    v_inf (1 - E^2) + eta_j^2, or with vfa, ea [H] (split_dynamics) the address block's v_f,a (1 - E^2) + eta_a^2."""
 
     @staticmethod
-    def forward(ctx, q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, sigmoid=False, win=None):
+    def forward(ctx, q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, sigmoid=False, win=None, vfa=None, ea=None):
         q_sq, k_sq = q.float().pow(2).sum(-1), k.float().pow(2).sum(-1)
+        split = None if vfa is None else (vfa, ea)
         acc, log_sig, ckpt, block_n = dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, beta, c, checkpoints=True,
-                                                        rel=(eta, lb, zr), sigmoid=sigmoid, win=win)
-        ctx.win = win
-        ctx.save_for_backward(q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, acc, ckpt)
+                                                        rel=(eta, lb, zr), sigmoid=sigmoid, win=win, split=split)
+        ctx.win, ctx.split = win, split is not None
+        ctx.save_for_backward(q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, acc, ckpt, *(split or ()))
         ctx.block_n, ctx.sigmoid = block_n, sigmoid
         return acc, log_sig
 
     @staticmethod
     def backward(ctx, dacc, dlog_sig):
-        q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, acc, ckpt = ctx.saved_tensors
+        q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, acc, ckpt, *split = ctx.saved_tensors
         dacc = torch.zeros_like(acc) if dacc is None else dacc
         dlog_sig = torch.zeros_like(acc[..., 0]) if dlog_sig is None else dlog_sig
         q_sq, k_sq = q.float().pow(2).sum(-1), k.float().pow(2).sum(-1)
         need_mu = ctx.needs_input_grad[4]
-        dq, dk, dv, dmu, dv_inf, dbeta, dc, deta, dlb, dzr = dka_fused_backward(
+        dq, dk, dv, dmu, dv_inf, dbeta, dc, deta, dlb, dzr, *dsplit = dka_fused_backward(
             q, k, v, t, q_sq, k_sq, mu, v_inf, beta, c, acc, ckpt, dacc, dlog_sig, ctx.block_n, need_mu=need_mu,
-            rel=(eta, lb, zr), sigmoid=ctx.sigmoid, win=ctx.win)
+            rel=(eta, lb, zr), sigmoid=ctx.sigmoid, win=ctx.win, split=tuple(split) if ctx.split else None)
         fit = lambda g, x: (g.sum(dim=0, keepdim=True) if g.shape != x.shape else g).to(x.dtype)   # [1, H, N] inputs
+        dsplit = tuple(g.to(x.dtype) for g, x in zip(dsplit, split)) if ctx.split else (None, None)
         return (dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype), None, dmu.to(mu.dtype) if need_mu else None,
                 dv_inf.to(v_inf.dtype), dbeta.to(beta.dtype), dc.to(c.dtype), fit(deta, eta), fit(dlb, lb),
-                fit(dzr, zr), None, None)
+                fit(dzr, zr), None, None, *dsplit)
 
 
 @torch.compiler.disable      # the Triton launches and the tuner stay outside an enclosing torch.compile
-def _fused_dka_rel_call(q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, sigmoid=False, win=None):
-    return FusedDKARel.apply(q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, sigmoid, win)
+def _fused_dka_rel_call(q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, sigmoid=False, win=None, vfa=None, ea=None):
+    return FusedDKARel.apply(q, k, v, t, mu, v_inf, beta, c, eta, lb, zr, sigmoid, win, vfa, ea)
 
 
 def triton_dka_rel_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, eta_k=None, zeta=None):
@@ -899,6 +948,10 @@ def triton_dka_rel_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, eta_k=Non
     beta = tau.to(f32) if tau is not None else torch.ones_like(mu)
     eta = p["eta_sq"].to(f32).expand(B, N, H) if eta_k is None else eta_k.to(f32)  # [B, N, H]
     s_inf = v_inf + eta
+    split = {}
+    if config.split_dynamics:   # the test and background from the address block; R = eta_v^2 / w and the filter's
+        split = dict(vfa=p["v_f_a"].to(f32), ea=p["eta_sq_a"].to(f32))        # v_inf from the value block
+        s_inf = p["v_inf_a"].to(f32) + split["ea"]
     K_sq = K.to(f32).pow(2).sum(dim=(-1, -2))
     b = beta * (K_sq / (config.head_dim * s_inf) + torch.log(s_inf))
     sigmoid = config.weight == "relevance"
@@ -906,7 +959,8 @@ def triton_dka_rel_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, eta_k=Non
     zr = (zeta.to(f32) if zeta is not None else torch.zeros_like(mu)).expand(B, N, H)
     win = config.windows(mu.detach()) if config.window else None          # W_h, time units
     acc, log_sig = _fused_dka_rel_call(q, k, v, t.to(torch.float32), mu, v_inf, beta, beta / config.head_dim,
-                                       eta.transpose(1, 2), lb.transpose(1, 2), zr.transpose(1, 2), sigmoid, win)
+                                       eta.transpose(1, 2), lb.transpose(1, 2), zr.transpose(1, 2), sigmoid, win,
+                                       **split)
     acc = acc.transpose(1, 2).reshape(B, N, H, D, 2)
     log_sig = log_sig.transpose(1, 2)                                                  # [B, N, H]
     inv_sig = torch.exp(-log_sig)
