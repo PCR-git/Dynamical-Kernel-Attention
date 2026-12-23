@@ -781,6 +781,9 @@ for _key in ("D3.ref.sm", "K3.ref.sm"):
     PRESETS.setdefault(f"{_key}.b05", dict(PRESETS[_key], dka_decay_floor=None, damping=0.5))
     PRESETS.setdefault(f"{_key}.h1", dict(PRESETS[_key], dka_decay_floor=1 / 512))         # cap at 1 L (2026-12-20)
     PRESETS.setdefault(f"{_key}.h15", dict(PRESETS[_key], dka_decay_floor=1 / (1.5 * 512)))   # cap at 1.5 L
+    # cap at L / 2 (2026-12-23): can the decay alone keep DKA-C's far keys out? At L / 2 a key at lag L has E = e^-2,
+    # so training sees most of the decayed regime that a 1.5 L cap (E >= 0.51 within L) never reaches
+    PRESETS.setdefault(f"{_key}.h05", dict(PRESETS[_key], dka_decay_floor=1 / (0.5 * 512)))
 # Windowed exact DKA (2026-12-21): keys older than 5 horizons unobserved (the fused kernel skips them); K3.ref.sm.win
 # against K3.ref.sm decides whether the small runs switch to it (windows 3840, 3840, 1580, 500, 160, 50, 15, 5 tokens)
 PRESETS.setdefault("K3.ref.sm.win", dict(PRESETS["K3.ref.sm"], dka_window=True))

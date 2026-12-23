@@ -61,7 +61,8 @@ def head_stats(layer, Z, L, n_queries, chunk=128):
     acc = {k: 0.0 for k in ("far", "null", "eff", "far_key", "mid_key")}
     for i0 in range(N - n_queries, N, chunk):
         i1 = min(i0 + chunk, N)
-        _, A_hat, null, S, S_eff, m, denom = layer._rows(p, t, Q, K, V, V_rot, cos, sin, i0, i1, True)
+        zeta = layer._relevance_prior(Z) if hasattr(layer, "_relevance_prior") else None   # the relevance's prior
+        _, A_hat, null, S, S_eff, m, denom = layer._rows(p, t, Q, K, V, V_rot, cos, sin, i0, i1, True, zeta=zeta)
         w = A_hat / denom[:, :, None, :]                                            # [B, nq, N, H]
         lag = torch.arange(i0, i1, device=Z.device)[:, None] - j[None]              # [nq, N]
         far = (lag > L)[None, :, :, None]
