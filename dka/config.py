@@ -464,7 +464,8 @@ class DKACConfig:
             raise ValueError("weight='dot' and output='filter_mean' are DKA's (the stick-breaking ladder), not DKA-C's")
         relevance = self.weight in ("relevance", "rare_relevance")
         if relevance and (self.inflation is not None or self.zero_decay_frac > 0 or self.static_heads
-                          or self.zero_decay or self.residual not in ("euclidean", "dot") or self.key_evidence):
+                          or (self.zero_decay and not self.split_dynamics)     # (split: the address block's)
+                          or self.residual not in ("euclidean", "dot") or self.key_evidence):
             raise ValueError(f"weight={self.weight!r} needs the stationary background (no inflation, mu > 0 in every "
                              "head) and the Euclidean or cross-term residual, without key_evidence")
         if self.relevance_prior not in ("head", "query") or (self.relevance_prior == "query" and not relevance):
@@ -592,19 +593,26 @@ class DKACConfig:
             raise ValueError("address_decay, address_lag_variance and background apply to split_dynamics")
         # the address test is flat (s_a = eta_a^2) under persistent addressing or without the address lag variance
         flat_address = self.address_decay == "none" or not self.address_lag_variance
-        if self.split_dynamics and (self.weight not in ("relevance", "rare_relevance") or self.robust_weight
-                                    or self.key_noise or self.obs_gain == "kla"
-                                    or self.residual != "euclidean" or self.learn_decay or self.qk_norm
-                                    or self.zero_decay or self.static_heads
-                                    or (not self.background and (self.weight != "rare_relevance"
-                                                                 or self.relevance_prior != "head"))
-                                    or (self.kernel == "triton" and (self.weight != "rare_relevance"
-                                                                     or (not self.background and not flat_address)))
-                                    or self.kernel not in ("explicit", "triton")):
-            raise ValueError("split_dynamics needs the relevance (rare limit on kernel 'triton'; background=False: the "
-                             "rare limit with zeta per head, on 'triton' only with a flat address test) with the "
-                             "Gaussian f, the Euclidean residual, the head's eta (no key_noise or obs_gain='kla'), a "
-                             "fixed value decay mu_h > 0 and no qk_norm, on kernel 'explicit' or 'triton'")
+        # split_dynamics: the relevance (DKA's stick-breaking ladder: the dot weight), the Euclidean or cross-term
+        # (M17) residual; on kernel 'triton' the Gaussian f with the Euclidean residual, the rare limit (DKA-C also
+        # the sigmoid, M1), a value decay mu_h > 0 except on the ladder, and without the background (M15) a flat
+        # address test; a learned value decay (M13) only with persistent addressing (the address decay is fixed)
+        dkac = type(self) is DKACConfig
+        if self.split_dynamics and (
+                self.weight not in ("relevance", "rare_relevance", "dot") or (self.weight == "dot" and dkac)
+                or self.key_noise == "magnitude" or self.residual not in ("euclidean", "dot") or self.qk_norm
+                or self.static_heads or self.kernel not in ("explicit", "triton")
+                or (not self.background and (self.weight != "rare_relevance" or self.relevance_prior != "head"))
+                or (self.learn_decay and self.address_decay != "none")
+                or (self.kernel == "triton" and (self.robust_weight or self.residual != "euclidean"
+                                                 or (self.weight == "relevance" and not dkac)
+                                                 or (self.zero_decay and self.weight != "dot")
+                                                 or (not self.background and not flat_address)))):
+            raise ValueError("split_dynamics needs the relevance (DKA's ladder: the dot weight) with the Euclidean or "
+                             "cross-term residual, no magnitude key noise, static heads or qk_norm, background=False "
+                             "only in the rare limit with zeta per head, learn_decay only with address_decay='none'; on "
+                             "kernel 'triton' the Gaussian f, the Euclidean residual, the rare limit (DKA-C: also the "
+                             "sigmoid), mu_h > 0 off the ladder and, without the background, a flat address test")
 
     def windows(self, mu):
         """The per-head windows of config.window (time units): W_h = window_horizons / mu_h, capped at window_cap."""

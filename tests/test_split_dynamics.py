@@ -133,16 +133,23 @@ def _layer_nozeta(preset, dtype=torch.float64, **over):
 
 def _gpu_check(ref, window=False):
     """The fused kernel against the explicit layer, float32, output and every gradient, with the address block untied
-    from the value block, for the reference (mu_a = 0), the direct key model (M24) and a shared lag-dependent test,
-    regular and irregular times, and the windows of config.window."""
+    from the value block, for the reference (mu_a = 0), the direct key model (M13), a shared lag-dependent test, no
+    background (M15), the learned noise and gain shared by both blocks (M4, M5, M7) and, for DKA-C, the flat value variance
+    (M16), the sigmoid relevance (M1), the full model (M8) and the learned value decay (M12); regular and irregular
+    times, and the windows of config.window."""
     import dataclasses
     import dka.fused_rel as fr
     torch.manual_seed(0)
     small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4, use_ss_process_noise=True)
-    cases = [dict(), dict(dka_address_decay="shared", dka_address_lag_variance=False),       # reference, M23
-             dict(dka_address_decay="shared"), dict(dka_background=False)]                     # lag test, M15
+    cases = [dict(), dict(dka_address_decay="shared", dka_address_lag_variance=False),       # reference, M13
+             dict(dka_address_decay="shared"), dict(dka_background=False),                      # lag test, M15
+             dict(dka_key_noise="token"), dict(dka_obs_gain="free"), dict(dka_obs_gain="kla")]   # M4, M5, M7
     if ref.startswith("D3"):
-        cases.append(dict(dka_flat_precision=True))                                             # M16
+        cases += [dict(dka_flat_precision=True), dict(dka_weight="relevance"),                  # M16, M1
+                  dict(dka_weight="relevance", dka_relevance_prior="query", dka_obs_gain="free",
+                       dka_key_noise="token")]                                                  # M8
+        if not window:
+            cases.append(dict(dka_learn_decay=True))                                           # M12
     for case in cases:
         bb = build_backbone(make_args(ref, **dict(small, dka_split_dynamics=True, **case)))
         ex = next(m for m in bb.float().cuda().modules() if isinstance(m, MultiheadIsotropicDKAC))
@@ -152,9 +159,12 @@ def _gpu_check(ref, window=False):
             ex.v_inf_a_raw.add_(torch.tensor([0.5, -0.3, 1.0, 0.2], device="cuda"))
             ex.eta_a_raw.add_(torch.tensor([-0.4, 0.3, 0.1, -0.2], device="cuda"))
             ex.sigma_raw.add_(torch.tensor([0.2, -0.6, 0.4, 0.0], device="cuda"))
-            if case.get("dka_background", True):
+            if case.get("dka_background", True) and ex.zeta is not None:
                 ex.zeta.normal_(0, 0.5)
             ex.log_tau.normal_(0, 0.3)
+            for prm in ex.parameters():      # move the token maps (gain, noise, prior) off their zero weights
+                if prm.dim() == 2 and prm.abs().max() == 0:
+                    prm.normal_(0, 0.05)
         tr = type(ex)(dataclasses.replace(ex.config, kernel="triton")).cuda()
         tr.load_state_dict(ex.state_dict())
         g = torch.Generator().manual_seed(23)
@@ -187,6 +197,48 @@ def test_fused_dkac_matches_explicit_gpu():
         return
     _gpu_check("D3.ref")
     _gpu_check("D3.ref", window=True)
+
+
+def test_fused_ladder_matches_explicit_gpu():
+    """The stick-breaking ladder from the new reference DKA, rungs 3-6 on the fused kernel (the dot logit at the
+    address block's E_a = 1 and eta_a^2) against the explicit layer, regular and irregular times."""
+    if not torch.cuda.is_available():
+        print("        (skipped: no GPU)")
+        return
+    import dataclasses
+    from dka.dka_attention import MultiheadIsotropicDKA
+    small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4)
+    for k in (3, 4, 5, 6):
+        torch.manual_seed(0)
+        bb = build_backbone(make_args(f"K3.pa.sbl{k}", **small))
+        ex = next(m for m in bb.float().cuda().modules() if isinstance(m, MultiheadIsotropicDKA))
+        with torch.no_grad():
+            ex.zeta.normal_(0, 0.5)
+            ex.eta_a_raw.add_(torch.tensor([-0.4, 0.3, 0.1, -0.2], device="cuda"))
+            if ex.log_tau is not None:
+                ex.log_tau.normal_(0, 0.3)
+        tr = type(ex)(dataclasses.replace(ex.config, kernel="triton")).cuda()
+        tr.load_state_dict(ex.state_dict())
+        g = torch.Generator().manual_seed(5)
+        x = torch.randn(2, 200, 64, generator=g).cuda()
+        w = torch.randn(2, 200, 64, generator=g).cuda()
+        for irregular in (False, True):
+            t = torch.cumsum(0.4 + torch.rand(2, 200, generator=g), 1).cuda() if irregular else None
+            ex.zero_grad()
+            tr.zero_grad()
+            out_e, _ = ex(x, t_measure=t)
+            out_t, _ = tr(x, t_measure=t)
+            (out_e * w).sum().backward()
+            (out_t * w).sum().backward()
+            err = (out_t - out_e).abs().max().item()
+            assert err <= 2e-4 * max(1.0, out_e.abs().max().item()), f"output rung {k} irregular={irregular}: {err:.2e}"
+            for (n, pe), (_, pt) in zip(ex.named_parameters(), tr.named_parameters()):
+                if pe.grad is None and pt.grad is None:
+                    continue
+                ge = torch.zeros_like(pe) if pe.grad is None else pe.grad    # (a parameter the output does not use:
+                gt = torch.zeros_like(pt) if pt.grad is None else pt.grad    # zero on one side, none on the other)
+                err = (gt - ge).abs().max().item()
+                assert err <= 3e-3 * max(1.0, ge.abs().max().item()), f"grad {n} rung {k}: {err:.2e}"
 
 
 def test_fused_dka_matches_explicit_gpu():

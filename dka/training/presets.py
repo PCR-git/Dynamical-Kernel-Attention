@@ -739,7 +739,7 @@ for _key in ("D3.ref", "K3.ref") + _SBL_MODELS:              # the ladder's rung
 _EXPL = dict(dka_kernel="explicit")
 # The paper numbers these ablations M1-M22 in table order (2026-12-21); the presets keep their A names.
 PAPER_M = {"A1": "M1", "A3": "M2", "A4": "M3", "A6": "M4", "A7": "M5", "A8": "M6", "A9": "M7", "A10": "M8",
-           "A23": "M9", "A15": "M10", "A17": "M11", "A18": "M12", "A20": "M13", "A22": "M14", "A2": "M15",
+           "A23": "M9", "A15": "M10", "A17": "M11", "A20": "M12", "A18": "M14", "A22": "M23", "A2": "M15",
            "A5": "M16", "A14": "M17", "A11": "M18", "A12": "M19", "A13": "M20", "A16": "M21", "A19": "M22"}
 _ABL = {
     "A1": dict(dka_weight="relevance"),                                         # sigmoid relevance
@@ -784,23 +784,6 @@ for _key in ("D3.ref.sm", "K3.ref.sm"):
     # cap at L / 2 (2026-12-23): can the decay alone keep DKA-C's far keys out? At L / 2 a key at lag L has E = e^-2,
     # so training sees most of the decayed regime that a 1.5 L cap (E >= 0.51 within L) never reaches
     PRESETS.setdefault(f"{_key}.h05", dict(PRESETS[_key], dka_decay_floor=1 / (0.5 * 512)))
-# Persistent addressing, the paper's reference since 2026-12-23 (Appendices "Block-Diagonal Dynamics and Separate
-# Projections" and "Reference and Full Models"; config.split_dynamics): the weight tests an address block with
-# mu_a = sigma_a^2 = 0 (E_a = 1, the RoPE distance |K~_j - Q~_i|^2, flat test s_a = eta_a^2) against the background
-# N(0, v_inf,a + eta_a^2), v_inf,a and eta_a^2 learned; the pooling uses the value block (mu_v = mu_h from the spectrum,
-# v_inf,v, eta_v^2); both blocks parameterized by their stationary variances (use_ss_process_noise). Otherwise the old
-# reference D3.ref.sm / K3.ref.sm (horizon caps 1.5 L / L on mu_v). Its ablations <pa>.M<n> are named by the paper's
-# numbers (2026-12-23; the old reference's A presets stay above): M15 no background (the Welsch weight on the address
-# test, no prior zeta), M16 the value block's flat variance s_v = eta_v^2 (DKA-C only: with persistent addressing the
-# key score is already flat, so both are flat), M23 the direct key model (mu_a = mu_h, a flat s_a = eta_a^2)
-_PA = dict(dka_split_dynamics=True, use_ss_process_noise=True)
-_PA_ABL = {"M15": dict(dka_background=False), "M16": dict(dka_flat_precision=True),
-           "M23": dict(dka_address_decay="shared", dka_address_lag_variance=False)}
-for _key, _ref in (("D3.pa.sm", "D3.ref.sm"), ("K3.pa.sm", "K3.ref.sm")):
-    PRESETS.setdefault(_key, dict(PRESETS[_ref], **_PA))
-    for _m, _change in _PA_ABL.items():
-        if not (_key.startswith("K3") and _m == "M16"):
-            PRESETS.setdefault(f"{_key}.{_m}", dict(PRESETS[_key], **_change))
 # Windowed exact DKA (2026-12-21): keys older than 5 horizons unobserved (the fused kernel skips them); K3.ref.sm.win
 # against K3.ref.sm decides whether the small runs switch to it (windows 3840, 3840, 1580, 500, 160, 50, 15, 5 tokens)
 PRESETS.setdefault("K3.ref.sm.win", dict(PRESETS["K3.ref.sm"], dka_window=True))
@@ -868,6 +851,92 @@ for _base in ("K3.ref", "D3.ref", "K3.ref.frz", "K3.ref.full", "B1", "B2", "B2.r
 # the GRU-ODE-Bayes release, times in days. <model>.us (five seeds), .usp (one)
 _US = dict(_PN, p12_dataset="ushcn")
 for _base in ("K3.ref", "D3.ref", "B1", "B2", "B2.rope", "B11"):
+    PRESETS.setdefault(f"{_base}.us", dict(PRESETS[_base], **_US))
+    PRESETS.setdefault(f"{_base}.usp", dict(PRESETS[_base], **dict(_US, p12_seeds=(1,))))
+
+# ===================================================================================================================
+# Persistent addressing, the paper's reference since 2026-12-23 (Appendices "Block-Diagonal Dynamics and Separate
+# Projections" and "Reference and Full Models"; config.split_dynamics). The weight tests an address block with
+# mu_a = sigma_a^2 = 0 (E_a = 1: the RoPE distance |K~_j - Q~_i|^2 at the flat variance eta_a^2) against the background
+# N(0, v_inf,a + eta_a^2), v_inf,a and eta_a^2 learned per head; the pooling uses the value block (mu_v = mu_h from the
+# spectrum, v_inf,v, eta_v^2, the null slot lambda = c_h / eta_v^2); both blocks parameterized by their stationary
+# variances (use_ss_process_noise). Everything else is the old reference's (rare relevance, zeta_h, beta_h, alpha_h,
+# learned value-rotation rate r_h, fused kernels; PG-19: horizon caps 1.5 L DKA-C, L DKA). <D3|K3>.pa (the tasks'
+# base) and .pa.sm (PG-19); ablations .M<n> by the paper's numbers (Table "ablation_defs", 2026-12-23: the dynamics
+# block reordered, M12 learned decay, M13 the direct key model, M14 zero decay, M23 DKA's frozen variance). A learned
+# observation model has one gain gamma_j (dividing Q, K and V) and one noise map rho_j for both blocks, eta_a,j^2 =
+# eta_a^2 rho_j and eta_v,j^2 = eta_v^2 rho_j (M6: two maps, M8: three with the prior)
+_PA = dict(dka_split_dynamics=True, use_ss_process_noise=True)
+_PA_ABL = {
+    "M1": dict(dka_weight="relevance"),                                         # sigmoid relevance (DKA-C)
+    "M2": dict(use_robust_weight=True, **_EXPL),                                # Student-t relevance
+    "M3": dict(dka_relevance_prior="query"),                                    # prior per query
+    "M4": dict(dka_key_noise="token"),                                          # learned noise
+    "M5": dict(dka_obs_gain="free"),                                            # learned gain
+    "M6": dict(dka_obs_gain="free", dka_key_noise="token"),                     # learned gain and noise
+    "M7": dict(dka_obs_gain="kla"),                                             # learned gain, KLA's form
+    "M8": dict(dka_weight="relevance", dka_relevance_prior="query", dka_obs_gain="free",
+               dka_key_noise="token"),                                          # the full model
+    "M9": dict(dka_token_step=True, dka_step_gain=False),                       # step per query alpha_i
+    "M10": dict(dka_learn_value_rotation=False),                                # full value rotation (r_h = 1)
+    "M11": dict(zero_rotations=True),                                           # no rotations
+    "M12": dict(dka_learn_decay=True),                                          # learned value decay
+    "M13": dict(dka_address_decay="shared", dka_address_lag_variance=False),    # direct key model (mu_a = mu_h)
+    "M14": dict(dka_zero_decay=True, dka_decay_floor=None, **_EXPL),            # no value decay (Brownian)
+    "M15": dict(dka_background=False),                                          # no background (Welsch weight)
+    "M16": dict(dka_flat_precision=True),                                       # flat value variance (DKA-C)
+    "M17": dict(dka_residual="dot", **_EXPL),                                   # cross-term score
+    "M18": dict(dka_prior="none"),                                              # no null slot
+    "M19": dict(dka_output="estimate"),                                         # estimate output
+    "M20": dict(dka_plain_values=True, **_EXPL),                                # values as in softmax
+    "M21": dict(dka_learn_value_rotation=False, rotate_values=False),           # no value rotation
+    "M22": dict(use_SC_RoPE=False, dka_decay_init="alibi"),                     # ALiBi's decays, full spectrum
+    "M23": dict(dka_variance="frozen", **_EXPL),                                # frozen variance (DKA)
+}
+_PA_DKAC = [m for m in _PA_ABL if m != "M23"]
+_PA_DKA = ["M6", "M8", "M9", "M13", "M15", "M18", "M23"]        # the table's starred rows (M16 has no DKA form)
+_PA_TASK_ABL = ("M8", "M15", "M23")    # the ablations the task tables report
+_PA_DKA_EXPL = {"M8": _EXPL}            # DKA's fused kernel has the rare limit only (M8: the sigmoid relevance)
+for _key, _ref, _cap in (("D3.pa", "D3.ref", _CAP), ("K3.pa", "K3.ref", _CAP_DKA)):
+    PRESETS.setdefault(_key, dict(PRESETS[_ref], **_PA))
+    PRESETS.setdefault(f"{_key}.sm", dict(PRESETS[_ref], **_SM, **_cap, **_PA))
+    for _m in (_PA_DKAC if _key == "D3.pa" else _PA_DKA):
+        _change = dict(_PA_ABL[_m], **(_PA_DKA_EXPL.get(_m, {}) if _key == "K3.pa" else {}))
+        if _m in _PA_TASK_ABL:                                      # the tasks' models (S1-S5, PhysioNet)
+            PRESETS.setdefault(f"{_key}.{_m}", dict(PRESETS[_key], **_change))
+        PRESETS.setdefault(f"{_key}.sm.{_m}", dict(PRESETS[f"{_key}.sm"], **_change))
+    for _seed in (2026, 2027):                                       # Table "extrapolation": seeds 2025-2027
+        PRESETS.setdefault(f"{_key}.sm.s{_seed}", dict(PRESETS[f"{_key}.sm"], train_seed=_seed))
+# The stick-breaking ladder from the new reference DKA (K3.pa.sbl<k>, as K3.ref.sbl<k>; the dot logit takes the address
+# block, zeta_h + beta_h 2 Re<Q~_i, K~_j> / (d eta_a^2) under persistent addressing)
+_step = dict(PRESETS["K3.pa"], dka_kernel="explicit")
+for _k, _change in enumerate(_SB_LADDER, 1):
+    _step = dict(_step, **_change)
+    PRESETS.setdefault(f"K3.pa.sbl{_k}", _step)
+    PRESETS.setdefault(f"K3.pa.sbl{_k}.sm", dict(_step, **_SM, **({} if _step.get("dka_zero_decay") else _CAP_DKA)))
+_PA_SBL = tuple(f"K3.pa.sbl{_k}" for _k in range(1, len(_SB_LADDER) + 1))
+# The tasks for the new reference: S1 .trk2, S2 .ovw, S3 .trk3 (Table "synthetic": DKA, M15, M23, M8; DKA-C, M15, M8),
+# S4 .pi and S5 .a5.d<k> (Table "state": DKA, M23, DKA-C), PhysioNet .pn (Table "physionet_full": DKA-C, DKA, M23, M8)
+# and USHCN .us (DKA-C, DKA); the ladder's rungs on S1-S5 as before
+_PA_SYN = ("K3.pa", "K3.pa.M15", "K3.pa.M23", "K3.pa.M8", "D3.pa", "D3.pa.M15", "D3.pa.M8")
+for _base in _PA_SYN + _PA_SBL:
+    PRESETS.setdefault(f"{_base}.trk2", dict(PRESETS[_base], **dict(_TRK, **_ARCH, track_task=_TRK_PILOT["burst"])))
+    PRESETS.setdefault(f"{_base}.trk3", dict(PRESETS[_base], **_TRK3))
+    PRESETS.setdefault(f"{_base}.ovw", dict(PRESETS[_base], **dict(_TRK, **_ARCH, track_kind="overwrite",
+                                                                   track_task={})))
+for _base in ("K3.pa", "K3.pa.M23", "D3.pa") + _PA_SBL:
+    for _depth in (1, 2, 3, 4):
+        PRESETS.setdefault(f"{_base}.a5.d{_depth}", dict(PRESETS[_base], **dict(
+            _STATE, state_kind="a5", num_blocks=_depth, seq_len=64, train_batch_size=64, state_steps=15000,
+            state_eval_lengths=(64, 256), state_eval_seqs=(1024, 256), state_eval_batch=64)))
+    PRESETS.setdefault(f"{_base}.pi", dict(PRESETS[_base], **dict(
+        _STATE, state_kind="pi", train_batch_size=32, state_steps=8000,
+        state_eval_updates=(1, 2, 4, 8, 16, 32, 64, 128), state_eval_seqs=256, state_eval_batch=8)))
+for _base in ("D3.pa", "K3.pa", "K3.pa.M23", "K3.pa.M8"):
+    _micro = dict(p12_micro_batch=4) if PRESETS[_base].get("dka_kernel") == "explicit" else {}
+    PRESETS.setdefault(f"{_base}.pn", dict(PRESETS[_base], **_PN, **_micro))
+    PRESETS.setdefault(f"{_base}.pnp", dict(PRESETS[_base], **dict(_PN, p12_seeds=(1,)), **_micro))
+for _base in ("D3.pa", "K3.pa"):
     PRESETS.setdefault(f"{_base}.us", dict(PRESETS[_base], **_US))
     PRESETS.setdefault(f"{_base}.usp", dict(PRESETS[_base], **dict(_US, p12_seeds=(1,))))
 

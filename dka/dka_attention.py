@@ -82,9 +82,9 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         gains = self._gains(Z_q, Z_k, Z_v)                                     # gamma_j (obs_gain), or None
         cos, sin, Q, K, V, V_rot = self._frame(p, Z_q, Z_k, Z_v, t, gains)
         mu_bar, v1 = step_noise(mu, v_inf, t)                                  # per key step [B|1, N, H]
-        eta_k = self._key_noise(p, Z_k, K) if c.key_noise else None            # eta_j^2 [B, N, H] (C3), or None
-        if c.obs_gain == "kla":                                                # KLA: eta_j^2 = eta^2 / gamma_j^2
-            eta_k = p["eta_sq"] / gains[1].to(p["eta_sq"].dtype).pow(2)
+        # each key's eta_j^2 [B, N, H] (key_noise, or KLA's eta^2 / gamma_j^2), or None; with split_dynamics the
+        # value block's (R = eta_v,j^2 / w, the filter) and the address block's eta_a,j^2 (the test)
+        eta_k, eta_a_k = self._token_noise(p, Z_k, Z_v, K, gains)
         zeta = self._relevance_prior(Z_q)                                      # [H] or [B, N, H], or None
 
         if c.kernel == "triton":            # the fused kernel (lean, proximal): no per-pair weights
@@ -99,7 +99,8 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
                 dV, S = triton_sb_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, zeta)
             elif c.weight in ("relevance", "rare_relevance"):                # lag-dependent variance, zeta per row
                 from .fused_dka import triton_dka_rel_update
-                dV, S = triton_dka_rel_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, eta_k=eta_k, zeta=zeta)
+                dV, S = triton_dka_rel_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, eta_k=eta_k, zeta=zeta,
+                                              eta_a=eta_a_k)
             else:
                 from .fused_dka import triton_dka_update                     # imports Triton only when used
                 dV, S = triton_dka_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, eta_k=eta_k)
@@ -111,7 +112,7 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             rows = []
             for i0 in range(0, N, chunk):    # keep the per-pair weights only for the metadata (one block then)
                 r = self._filter_rows(p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, min(i0 + chunk, N), eta_k,
-                                      zeta)
+                                      zeta, eta_a_k)
                 rows.append(r if return_metadata else (r[0], None, r[2]))
             dV = torch.cat([r[0] for r in rows], dim=1)
             S = torch.cat([r[2] for r in rows], dim=1)
@@ -125,7 +126,7 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             dV = dV * F.softplus(self.step_proj(Z_q)).to(dV.dtype)[..., None, None]
         X = dV + V if c.output in ("estimate", "filter_mean") else dV           # new estimate, or innovation
         if gains is not None:                                                   # times the query's gain gamma_i
-            X = X * gains[0].to(X.dtype)[..., None, None]
+            X = X * gains[3].to(X.dtype)[..., None, None]
         out = self.W_o(X.permute(0, 1, 4, 2, 3).reshape(B, N, -1))
 
         info = self._param_summary(p)
@@ -138,7 +139,7 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
                 info.update(self._metadata(p, A_hat, null, S, S, torch.zeros_like(S), denom, dV))
         return out, info
 
-    def _filter_rows(self, p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, i1, eta_k=None, zeta=None):
+    def _filter_rows(self, p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, i1, eta_k=None, zeta=None, eta_a=None):
         """
         Rows (queries) i0..i1-1 over the keys 0..i1-1: reliabilities, each row's Kalman filter, its weights and
         the update. Returns (dV [B, n, H, D, 2], A_hat [B, n, i1, H] (the observation variant: alpha E), S [B, n, H]:
@@ -146,6 +147,7 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         eta_k [B, N, H]: each key's measurement noise eta_j^2 (config.key_noise, ablation C3; obs_gain='kla'), in the
         test, in R_ij = eta_j^2 / w_ij and in the frozen variance's unit-reliability filter; None: the head's eta^2.
         zeta: the relevance's prior log-odds, [H] or per query [B, N, H] (weight 'relevance', 'rare_relevance').
+        eta_a [B, N, H]: split_dynamics, each key's address noise eta_a,j^2 (None: the head's eta_a^2).
         """
         c = self.config
         mu, eta_sq, log_prior_precision = p["mu"], p["eta_sq"], p["log_prior_precision"]
@@ -165,12 +167,15 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         # --- Reliabilities and measurement variances ---
         tau = None if self.log_tau is None else torch.exp(self.log_tau)
         if c.split_dynamics:            # the address residual ||K~_j - E_a Q~_i||^2, its test and background
-            E_a, s_a, s_inf_a = self._address_terms(p, lags)
+            E_a, s_a, s_inf_a = self._address_terms(p, lags, None if eta_a is None else eta_a[:, None, :i1])
             R_sq = dka_residual_norm_sq(Q[:, i0:i1], K[:, :i1], E_a, E_a * E_a)
         elif c.weight != "dot":
             R_sq = dka_residual_norm_sq(Q[:, i0:i1], K[:, :i1], E, E * E)      # ||K~_j - E Q~_i||^2
         if c.weight == "dot":           # the ladder's logit: zeta_h + beta_h 2 E Re<Q~_i, K~_j> / (d eta^2)
-            x = -dot_residual(Q[:, i0:i1], K[:, :i1], E) / (c.head_dim * eta_sq)
+            if c.split_dynamics:        # (the address block's E_a and eta_a^2)
+                x = -dot_residual(Q[:, i0:i1], K[:, :i1], E_a) / (c.head_dim * s_a)
+            else:
+                x = -dot_residual(Q[:, i0:i1], K[:, :i1], E) / (c.head_dim * eta_sq)
             zeta_r = zeta if zeta.dim() == 1 else zeta[:, i0:i1, None, :].to(x.dtype)
             log_w = zeta_r + (x if tau is None else tau * x)
         elif c.weight == "robust":

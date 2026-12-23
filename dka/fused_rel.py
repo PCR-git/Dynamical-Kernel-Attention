@@ -79,8 +79,12 @@ def _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ
     ek2 = ek * ek
     sv = v_inf * (1.0 - ek2) + eta[None, :]                                     # s_ij >= eta_j^2 > 0
     r2 = tl.maximum(k_sq[None, :] + ek2 * q_sq[:, None] - 2.0 * ek * s, 0.0)
-    if SPLIT:                                    # the value block's s_v = v_inf,v (1 - E^2) + eta_v^2 in -log s
-        w, x2 = _pair_logit(e, log2_e, sv, r2, zr, bb, beta, c, SIG, vv * (1.0 - e2) + ev)
+    if SPLIT:                                    # the value block's s_v = v_inf,v (1 - E^2) + eta_v,j^2 in -log s
+        if MASK:
+            evk = tl.load(ev + kn_base + offs_n, mask=col_ok, other=1.0)
+        else:
+            evk = tl.load(ev + kn_base + offs_n)
+        w, x2 = _pair_logit(e, log2_e, sv, r2, zr, bb, beta, c, SIG, vv * (1.0 - e2) + evk[None, :])
     else:
         w, x2 = _pair_logit(e, log2_e, sv, r2, zr, bb, beta, c, SIG)
     if MASK:
@@ -127,7 +131,7 @@ def _rel_fwd_kernel(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, MU, VINF, VV, EV, MUA, BET
     mu2 = tl.load(MU + h) * LOG2E
     v_inf = tl.load(VINF + h)
     vv = tl.load(VV + h)
-    ev = tl.load(EV + h)
+    ev = EV                                      # each key's eta_v,j^2, read by the tiles (SPLIT)
     mua2 = tl.load(MUA + h) * LOG2E
     beta = tl.load(BETA + h)
     c = tl.load(C + h)
@@ -204,9 +208,10 @@ def rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal=True, s
     [B, H, N, Dv] (one dtype); t: [B|1, N]; mu, v_inf, beta, c: [H]; eta, b, z: [B|1, H, N]. sigmoid: the relevance
     (else its rare limit). config: (BLOCK_M, BLOCK_N, num_warps, num_stages), else tuned per shape on first use.
     win [H] (time units) or None: each head's window (causal only); a row does not observe keys older than it.
-    value = (v_inf,v, eta_v^2, mu_a), each [H]: split_dynamics, the pooling's -log s at the value block's s_v =
-    v_inf,v (1 - E^2) + eta_v^2, while the residual and the test s_a = v_inf (1 - E_a^2) + eta_j^2 take the address
-    block's E_a = e^{-mu_a lag} (v_inf, eta then the address block's; mu_a has no gradient); None: one s and E."""
+    value = (v_inf,v [H], eta_v,j^2 [B|1, H, N], mu_a [H]): split_dynamics, the pooling's -log s at the value block's
+    s_v = v_inf,v (1 - E^2) + eta_v,j^2, while the residual and the test s_a = v_inf (1 - E_a^2) + eta_j^2 take the
+    address block's E_a = e^{-mu_a lag} (v_inf, eta then the address block's; mu_a has no gradient); None: one s and
+    E."""
     B, H, N, D2 = q.shape
     if win is not None and not causal:
         raise ValueError("windows are causal")
@@ -214,8 +219,8 @@ def rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal=True, s
     q, k, v, t, eta, b, z = _prep(q, k, v, t, eta, b, z)
     q_sq, k_sq = row_dot(q, q), row_dot(k, k)
     split = value is not None
-    value = value if split else (v_inf, v_inf, mu)                              # (unread when not split)
-    heads = [x.to(torch.float32).contiguous() for x in (mu, v_inf, *value, beta, c)]
+    value = (value[0], value[1].to(torch.float32).expand(B, H, N), value[2]) if split else (v_inf, eta, mu)
+    heads = [x.to(torch.float32).contiguous() for x in (mu, v_inf, *value, beta, c)]     # (value unread if not split)
     o = torch.empty(B, H, N, DV, device=q.device, dtype=v.dtype)
     lse1 = torch.empty(B, H, N, device=q.device, dtype=torch.float32)
     lse2 = torch.empty_like(lse1)
@@ -259,8 +264,8 @@ def _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr, t_k, lse1, r12, dls
                   SIG: tl.constexpr, WINDOW: tl.constexpr = False, SPLIT: tl.constexpr = False):
     """One tile: recomputes the pair terms and returns p, G_w, G_x, G_R2, G_qk, G_s, G_sp, E, R^2, s, q.k and the lag
     (lse1 in units of log2). SPLIT: G_s is dL/ds_a of the test and G_sp dL/ds_v of the pooling (else G_s both, G_sp
-    zero), and the residual's transport ek is the address block's E_a (else E). NEED_MU (the value decay's gradient)
-    is not used with SPLIT (a fixed decay)."""
+    zero), and the residual's transport ek is the address block's E_a (else E); ev: SPLIT, each key's eta_v,j^2
+    [BLOCK_N]."""
     if IEEE:
         s = tl.dot(q, tl.trans(k), input_precision="ieee")
         dp = tl.dot(do, tl.trans(v), input_precision="ieee")
@@ -283,7 +288,7 @@ def _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr, t_k, lse1, r12, dls
     kept = r2 > 0.0
     r2 = tl.where(kept, r2, 0.0)
     if SPLIT:
-        sp = vv * (1.0 - e2) + ev
+        sp = vv * (1.0 - e2) + ev[None, :]
         w, x2 = _pair_logit(e, log2_e, sv, r2, zr, bb, beta, c, SIG, sp)
     else:
         sp = sv
@@ -358,8 +363,11 @@ LSE1,
     p_beta += tl.sum(-g_x * (tl.log2(sv) / LOG2E), 0)
     p_c += tl.sum(-g_x * r2 / sv, 0)
     if NEED_MU:                                  # mu is learned only with learn_decay
-        g_loge = (g_w + (dlse2 * r12)[:, None] * p * e
-                  + e * (g_r2 * (2.0 * e * q_sq[:, None] - 2.0 * s) - 2.0 * e * (v_inf * g_s + vv * g_sp)))
+        if SPLIT:                                # E only in log E, l2 and s_v (the residual and test take E_a)
+            g_loge = g_w + (dlse2 * r12)[:, None] * p * e - 2.0 * vv * e * e * g_sp
+        else:
+            g_loge = (g_w + (dlse2 * r12)[:, None] * p * e
+                      + e * (g_r2 * (2.0 * e * q_sq[:, None] - 2.0 * s) - 2.0 * v_inf * e * g_s))
         p_mu += tl.sum(-g_loge * lag, 0)
     return dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_vv, p_ev, p_beta, p_c
 
@@ -388,7 +396,10 @@ def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2
     mu2 = tl.load(MU + h) * LOG2E
     v_inf = tl.load(VINF + h)
     vv = tl.load(VV + h)
-    ev = tl.load(EV + h)
+    if SPLIT:                                    # each key's eta_v,j^2
+        ev = tl.load(EV + bh * N + offs_n, mask=col_ok, other=1.0)
+    else:
+        ev = vv
     mua2 = tl.load(MUA + h) * LOG2E
     beta = tl.load(BETA + h)
     c = tl.load(C + h)
@@ -473,7 +484,8 @@ def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2
     tl.store(PMU + bh * NKB + pid_n, tl.sum(tl.where(col_ok, p_mu, 0.0), 0))
     tl.store(PVINF + bh * NKB + pid_n, tl.sum(tl.where(col_ok, p_vinf, 0.0), 0))
     tl.store(PVV + bh * NKB + pid_n, tl.sum(tl.where(col_ok, p_vv, 0.0), 0))
-    tl.store(PEV + bh * NKB + pid_n, tl.sum(tl.where(col_ok, p_ev, 0.0), 0))
+    if SPLIT:                                    # per key: deta_v,j^2 [B, H, N]
+        tl.store(PEV + bh * N + offs_n, p_ev, mask=col_ok)
     tl.store(PBETA + bh * NKB + pid_n, tl.sum(tl.where(col_ok, p_beta, 0.0), 0))
     tl.store(PC + bh * NKB + pid_n, tl.sum(tl.where(col_ok, p_c, 0.0), 0))
 
@@ -495,6 +507,8 @@ def _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_b
     eta = tl.load(ETA + n_base + offs_n, mask=col_ok, other=1.0)
     bb = tl.load(BB + n_base + offs_n, mask=col_ok, other=0.0)
     t_k = tl.load(T + t_base + offs_n, mask=col_ok, other=0.0)
+    if SPLIT:                                    # each key's eta_v,j^2
+        ev = tl.load(ev + n_base + offs_n, mask=col_ok, other=1.0)
     p, g_w, g_x, g_r2, g_qk, g_s, g_sp, e, ek, r2, sv, s, lag = _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr,
     t_k,
                                                                     lse1, r12, dlse1, dlse2, dd, offs_m, offs_n, N,
@@ -540,7 +554,7 @@ WIN,
     mu2 = tl.load(MU + h) * LOG2E
     v_inf = tl.load(VINF + h)
     vv = tl.load(VV + h)
-    ev = tl.load(EV + h)
+    ev = EV                                      # each key's eta_v,j^2, read by the tiles (SPLIT)
     mua2 = tl.load(MUA + h) * LOG2E
     beta = tl.load(BETA + h)
     c = tl.load(C + h)
@@ -611,7 +625,7 @@ def rel_backward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2
     """Gradients (dq, dk, dv, dmu, dv_inf, deta, dbeta, dc, db, dz) of rel_forward_triton
     (fused_rel_reference.rel_backward); deta, db, dz are [B, H, N] (sum them over the batch for inputs broadcast from
     [1, H, N]). config: ((BLOCK_M, BLOCK_N, num_warps, num_stages) of the dK/dV kernel, the same of the dQ kernel),
-    else tuned per shape. value as rel_forward_triton's: (dv_inf,v, deta_v) [H] are then appended.
+    else tuned per shape. value as rel_forward_triton's: dv_inf,v [H] and deta_v,j^2 [B, H, N] are then appended.
     """
     B, H, N, D2 = q.shape
     DV = v.shape[-1]
@@ -620,7 +634,8 @@ def rel_backward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2
     q_sq, k_sq, dd = row_dot(q, q), row_dot(k, k), row_dot(do, o.contiguous())
     lse1, lse2, dlse1, dlse2 = (x.float().contiguous() for x in (lse1, lse2, dlse1, dlse2))
     split = value is not None
-    heads = [x.float().contiguous() for x in (mu, v_inf, *(value if split else (v_inf, v_inf, mu)), beta, c)]
+    value = (value[0], value[1].float().expand(B, H, N), value[2]) if split else (v_inf, eta, mu)
+    heads = [x.float().contiguous() for x in (mu, v_inf, *value, beta, c)]
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     dk_sq, deta, db, dz = (torch.empty_like(q_sq) for _ in range(4))
     strides = (q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
@@ -636,6 +651,7 @@ def rel_backward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2
         bm, bn, nw, ns = cfg
         nkb = triton.cdiv(N, bn)
         parts = [torch.empty(B * H, nkb, device=q.device, dtype=torch.float32) for _ in range(6)]
+        parts[3] = torch.empty(B, H, N, device=q.device, dtype=torch.float32)        # deta_v,j^2 per key
         _rel_bwd_dkdv[(nkb, B * H)](*common, dk, dv, dk_sq, deta, db, *parts, wn, *strides, nkb, BLOCK_M=bm,
                                     BLOCK_N=bn, num_warps=nw, num_stages=ns, NEED_MU=need_mu, **meta)
         partials["parts"] = parts
@@ -664,7 +680,8 @@ def rel_backward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2
         config = _TUNED_BWD[key]
     run_dkdv(config[0])
     run_dq(config[1])
-    p_mu, p_vinf, p_vv, p_ev, p_beta, p_c = (x.view(B, H, -1).sum(dim=(0, 2)) for x in partials["parts"])
+    p_mu, p_vinf, p_vv, _, p_beta, p_c = (x.view(B, H, -1).sum(dim=(0, 2)) for x in partials["parts"])
+    p_ev = partials["parts"][3]
     dmu = p_mu if need_mu else torch.zeros_like(heads[0])
     return (dq, dk, dv, dmu, p_vinf, deta, p_beta, p_c, db, dz) + ((p_vv, p_ev) if split else ())
 
@@ -672,8 +689,8 @@ def rel_backward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2
 class FusedRel(torch.autograd.Function):
     """(o1, lse1, lse2) of the relevance update with the lag-dependent variance, with the Triton forward and backward.
     Inputs q, k, v [B, H, N, 2D | Dv] (one dtype), t [B|1, N], mu, v_inf, beta, c [H], eta, b, z [B|1, H, N]; sigmoid:
-    the relevance (else its rare limit). vv, ev, mua [H] (split_dynamics): the value block's v_inf,v and eta_v^2 and
-    the address decay mu_a (no gradient), or None.
+    the relevance (else its rare limit). vv [H], ev [B|1, H, N], mua [H] (split_dynamics): the value block's v_inf,v
+    and each key's eta_v,j^2 and the address decay mu_a (no gradient), or None.
     """
 
     @staticmethod
@@ -699,7 +716,7 @@ class FusedRel(torch.autograd.Function):
             q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2, do.to(o.dtype), dlse1, dlse2, ctx.causal,
             ctx.sigmoid, need_mu=need_mu, win=ctx.win, value=tuple(value) if ctx.split else None)
         fit = lambda g, x: (g.sum(dim=0, keepdim=True) if g.shape != x.shape else g).to(x.dtype)   # [1, H, N] inputs
-        dvalue = tuple(g.to(x.dtype) for g, x in zip(dvalue, value)) if ctx.split else (None, None)
+        dvalue = (dvalue[0].to(value[0].dtype), fit(dvalue[1], value[1])) if ctx.split else (None, None)
         return (dq, dk, dv, None, dmu.to(mu.dtype) if need_mu else None, dv_inf.to(v_inf.dtype), fit(deta, eta),
                 dbeta.to(beta.dtype), dc.to(c.dtype), fit(db, b), fit(dz, z), None, None, None, *dvalue, None)
 
@@ -709,13 +726,14 @@ def _rel_call(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win=No
     return FusedRel.apply(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win, vv, ev, mua)
 
 
-def rel_triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True, eta_k=None, zeta=None):
+def rel_triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True, eta_k=None, zeta=None, eta_a=None):
     """
     The layer's dV (and step) through the fused kernel, for weight 'relevance' (sigmoid) or 'rare_relevance' with the
     Gaussian f (exponential form) and the lag-dependent variance: the logit L + log E with L = -log s + log w_ij
     (dka.kernels.relevance_log_weight), beta and c = beta / d in the kernel, the key-only part b_j = beta (|K_j|^2 /
     (d Sigma_inf,j) + log Sigma_inf,j) formed here and zeta_i read per row. flex_update's interface; tau = beta [H]
-    (None = 1); eta_k [B, N, H] each key's eta_j^2 (None: the head's); zeta [H] or [B, N, H].
+    (None = 1); eta_k [B, N, H] each key's eta_j^2 (None: the head's); zeta [H] or [B, N, H]. split_dynamics: eta_k
+    the value block's eta_v,j^2 and eta_a [B, N, H] the address block's (None: the heads').
     """
     from .flex import combine, null_logit
     B, N, H, D, _ = Q.shape
@@ -734,9 +752,10 @@ def rel_triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True, 
     split = {}
     if config.split_dynamics:   # the test and background from the address block, -log s from the value block's
         # (flat_precision, M16: the value block's s_v = eta_v^2 at every lag)
-        split = dict(vv=torch.zeros_like(v_inf) if config.flat_precision else v_inf, ev=p["eta_sq"].to(f32),
+        split = dict(vv=torch.zeros_like(v_inf) if config.flat_precision else v_inf, ev=eta.transpose(1, 2),
                      mua=p["mu_a"].detach().to(f32))
-        v_inf, eta = p["v_f_a"].to(f32), p["eta_sq_a"].to(f32).expand(B, N, H)
+        v_inf = p["v_f_a"].to(f32)
+        eta = p["eta_sq_a"].to(f32).expand(B, N, H) if eta_a is None else eta_a.to(f32)
         s_inf = p["v_inf_a"].to(f32) + eta
     K_sq = K.to(f32).pow(2).sum(dim=(-1, -2))                                        # [B, N, H]
     b = beta * (K_sq / (config.head_dim * s_inf) + torch.log(s_inf))
