@@ -121,7 +121,7 @@ def _layer_check(layer_cls, cfg_cls, weights, extra=()):
     torch.manual_seed(0)
     for weight in weights:
         for kw in (dict(), dict(relevance_prior="query"), dict(key_noise="token", obs_gain="free"),
-                   dict(obs_gain="kla", relevance_prior="query", learn_value_rotation=True)) + extra:
+                   dict(obs_gain="tied", relevance_prior="query", learn_value_rotation=True)) + extra:
             cfg = dict(d_model=64, n_heads=4, head_dim=16, weight=weight, robust_weight=False, temperature=True, **kw)
             ex = layer_cls(cfg_cls(**cfg)).cuda()
             tr = layer_cls(cfg_cls(**dict(cfg, kernel="triton"))).cuda()
@@ -146,7 +146,7 @@ def _layer_check(layer_cls, cfg_cls, weights, extra=()):
 
 def test_dkac_layer_triton_matches_explicit_gpu():
     """DKA-C with the relevance (sigmoid) and its rare limit: kernel='triton' gives the explicit kernel's output and
-    gradients, with zeta per head or per query, per-key noise, the observation gain and KLA's form."""
+    gradients, with zeta per head or per query, per-key noise, the observation gain and the tied form."""
     if not _gpu():
         print("        (skipped: no GPU)")
         return

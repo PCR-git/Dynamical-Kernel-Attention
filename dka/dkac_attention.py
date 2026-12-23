@@ -297,12 +297,12 @@ class MultiheadIsotropicDKAC(nn.Module):
 
     def _token_noise(self, p, Z_k, Z_v, K, gains):
         """Each key's measurement noises: (eta_v,j^2, eta_a,j^2), each [B, N, H] or None. key_noise: eta_min^2 +
-        softplus(u_j) (self._key_noise); obs_gain='kla': eta^2 / gamma_j^2. Without split_dynamics the first is the
+        softplus(u_j) (self._key_noise); obs_gain='tied': eta^2 / gamma_j^2. Without split_dynamics the first is the
         layer's eta_j^2 and the second None; with it, one map scales both blocks' noise (2026-12-23, the user: one
         gain and one noise map, as in the isotropic model): eta_b,j^2 = eta_b^2 rho_j for b = a, v, with rho_j =
-        eta_j^2 / eta_0^2 from key_noise_proj (1 at the start), or KLA's rho_j = 1 / gamma_j^2."""
+        eta_j^2 / eta_0^2 from key_noise_proj (1 at the start), or, with the noise tied to the gain, 1 / gamma_j^2."""
         c = self.config
-        if not c.key_noise and c.obs_gain != "kla":
+        if not c.key_noise and c.obs_gain != "tied":
             return None, None
         dt = p["eta_sq"].dtype
         if not c.split_dynamics:
@@ -474,7 +474,7 @@ class MultiheadIsotropicDKAC(nn.Module):
         if self.key_evidence_alpha is not None and key_share is not None:
             a = torch.expm1(self.key_evidence_alpha)
             d_eta = (p["eta_sq"] / (1 + a * key_share) - p["eta_sq"])[:, None]   # [B, 1, N, H]
-        # --- Key noise: eta_j^2 = eta_min^2 + softplus(u_j) or KLA's eta^2 / gamma_j^2, entering Sigma_n as its change
+        # --- Key noise: eta_j^2 = eta_min^2 + softplus(u_j) or the tied eta^2 / gamma_j^2, entering Sigma_n as its change
         # from eta^2 (split_dynamics: the value block's; the address block's eta_a,j^2 enters the test) ---
         eta_v_k, eta_a_k = self._token_noise(p, Z_k, Z_v, K, gains)
         if eta_v_k is not None:
@@ -571,11 +571,11 @@ class MultiheadIsotropicDKAC(nn.Module):
     def _rows(self, p, t, Q, K, V, V_rot, cos, sin, i0, i1, causal, d_eta=None, log_gain=None, null_q=None,
               zeta=None, eta_a=None):
         """The update of queries i0..i1-1 against all keys: (dV, A_hat, null, S, S_eff, m, denom), rows i0..i1-1.
-        d_eta [B, 1, N, H]: each key's change of measurement noise (key_evidence, key_noise, obs_gain='kla'), or None.
+        d_eta [B, 1, N, H]: each key's change of measurement noise (key_evidence, key_noise, obs_gain='tied'), or None.
         log_gain [B, 1, N, H]: each key's log gain (key_gain_cap), added to its logit, or None.
         null_q [B, N, H]: each query's null logit log gamma_i^-2 (query_prior), or None (the head's).
         zeta: the relevance's prior log-odds, [H] or per query [B, N, H] (weight 'relevance', 'rare_relevance').
-        eta_a [B, N, H]: each key's address noise eta_a,j^2 (split_dynamics with key_noise or obs_gain='kla'), or None
+        eta_a [B, N, H]: each key's address noise eta_a,j^2 (split_dynamics with key_noise or obs_gain='tied'), or None
         (the head's eta_a^2); d_eta is then the value block's."""
         c = self.config
         N = K.shape[1]

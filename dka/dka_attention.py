@@ -82,7 +82,7 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         gains = self._gains(Z_q, Z_k, Z_v)                                     # gamma_j (obs_gain), or None
         cos, sin, Q, K, V, V_rot = self._frame(p, Z_q, Z_k, Z_v, t, gains)
         mu_bar, v1 = step_noise(mu, v_inf, t)                                  # per key step [B|1, N, H]
-        # each key's eta_j^2 [B, N, H] (key_noise, or KLA's eta^2 / gamma_j^2), or None; with split_dynamics the
+        # each key's eta_j^2 [B, N, H] (key_noise, or the tied eta^2 / gamma_j^2), or None; with split_dynamics the
         # value block's (R = eta_v,j^2 / w, the filter) and the address block's eta_a,j^2 (the test)
         eta_k, eta_a_k = self._token_noise(p, Z_k, Z_v, K, gains)
         zeta = self._relevance_prior(Z_q)                                      # [H] or [B, N, H], or None
@@ -144,7 +144,7 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         Rows (queries) i0..i1-1 over the keys 0..i1-1: reliabilities, each row's Kalman filter, its weights and
         the update. Returns (dV [B, n, H, D, 2], A_hat [B, n, i1, H] (the observation variant: alpha E), S [B, n, H]:
         the exact information J_i, logged as the evidence).
-        eta_k [B, N, H]: each key's measurement noise eta_j^2 (config.key_noise, ablation C3; obs_gain='kla'), in the
+        eta_k [B, N, H]: each key's measurement noise eta_j^2 (config.key_noise, ablation C3; obs_gain='tied'), in the
         test, in R_ij = eta_j^2 / w_ij and in the frozen variance's unit-reliability filter; None: the head's eta^2.
         zeta: the relevance's prior log-odds, [H] or per query [B, N, H] (weight 'relevance', 'rare_relevance').
         eta_a [B, N, H]: split_dynamics, each key's address noise eta_a,j^2 (None: the head's eta_a^2).

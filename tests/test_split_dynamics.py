@@ -143,7 +143,7 @@ def _gpu_check(ref, window=False):
     small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4, use_ss_process_noise=True)
     cases = [dict(), dict(dka_address_decay="shared", dka_address_lag_variance=False),       # reference, M13
              dict(dka_address_decay="shared"), dict(dka_background=False),                      # lag test, M15
-             dict(dka_key_noise="token"), dict(dka_obs_gain="free"), dict(dka_obs_gain="kla")]   # M4, M5, M7
+             dict(dka_key_noise="token"), dict(dka_obs_gain="free"), dict(dka_obs_gain="tied")]   # M4, M5, M7
     if ref.startswith("D3"):
         cases += [dict(dka_flat_precision=True), dict(dka_weight="relevance"),                  # M16, M1
                   dict(dka_weight="relevance", dka_relevance_prior="query", dka_obs_gain="free",

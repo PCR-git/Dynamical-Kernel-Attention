@@ -311,11 +311,11 @@ _ABLATIONS = {"N": dict(dka_prior="none"), "est": dict(dka_output="estimate"), "
               "mix": dict(dka_weight="mixture"), "flat": dict(dka_flat_precision=True), "mu0": dict(dka_zero_decay=True),
               # the thread model (paper's ablations): C1 relevance with zeta_h from 0, C2 its rare-relevance limit,
               # C5 zeta_i read from the query; C3 learned gain and noise (gamma_max = 2, eta_min^2 = e^-5 eta^2), the gain
-              # alone (.gam), and C4 the gain in KLA's form, eta_j = eta / gamma_j
+              # alone (.gam), and C4 the gain with tied noise, eta_j = eta / gamma_j
               "rel": dict(dka_weight="relevance"), "rare": dict(dka_weight="rare_relevance"),
               "relq": dict(dka_weight="relevance", dka_relevance_prior="query"),
               "gam": dict(dka_obs_gain="free"), "gam.etaj": dict(dka_obs_gain="free", dka_key_noise="token"),
-              "kla": dict(dka_obs_gain="kla"),
+              "kla": dict(dka_obs_gain="tied"),
               "vrl": dict(dka_learn_value_rotation=True),       # value-rotation rate learned per head, from 1
               "nonSC.prope": dict(use_SC_RoPE=False, prope_length=512), "prope": dict(prope_length=512),
               "cap3": dict(dka_decay_cap=3 / 512), "cap5": dict(dka_decay_cap=5 / 512),
@@ -750,7 +750,7 @@ _ABL = {
     "A6": dict(dka_key_noise="token"),                                          # learned noise
     "A7": dict(dka_obs_gain="free"),                                            # learned gain
     "A8": dict(dka_obs_gain="free", dka_key_noise="token"),                     # learned gain and noise
-    "A9": dict(dka_obs_gain="kla"),                                             # learned gain, KLA's form
+    "A9": dict(dka_obs_gain="tied"),                                            # learned gain, tied noise
     "A10": dict(dka_weight="relevance", dka_relevance_prior="query", dka_obs_gain="free",
                 dka_key_noise="token"),                                         # the full model
     "A11": dict(dka_prior="none"),                                              # no null slot
@@ -864,8 +864,9 @@ for _base in ("K3.ref", "D3.ref", "B1", "B2", "B2.rope", "B11"):
 # learned value-rotation rate r_h, fused kernels; PG-19: horizon caps 1.5 L DKA-C, L DKA). <D3|K3>.pa (the tasks'
 # base) and .pa.sm (PG-19); ablations .M<n> by the paper's numbers (Table "ablation_defs", 2026-12-23: the dynamics
 # block reordered, M12 learned decay, M13 the direct key model, M14 zero decay, M23 DKA's frozen variance). A learned
-# observation model has one gain gamma_j (dividing Q, K and V) and one noise map rho_j for both blocks, eta_a,j^2 =
-# eta_a^2 rho_j and eta_v,j^2 = eta_v^2 rho_j (M6: two maps, M8: three with the prior)
+# observation model has one gain gamma_j (dividing Q, K and V) and the noise tied to it, eta_b,j^2 = eta_b^2 / gamma_j^2
+# in both blocks (M7, the user 2026-12-23: one content-dependent scalar per token; the full model M8 = M1 + M3 + M7, two
+# token maps with the prior). M4-M6 (a free noise map) stay defined but are not queued
 _PA = dict(dka_split_dynamics=True, use_ss_process_noise=True)
 _PA_ABL = {
     "M1": dict(dka_weight="relevance"),                                         # sigmoid relevance (DKA-C)
@@ -874,9 +875,8 @@ _PA_ABL = {
     "M4": dict(dka_key_noise="token"),                                          # learned noise
     "M5": dict(dka_obs_gain="free"),                                            # learned gain
     "M6": dict(dka_obs_gain="free", dka_key_noise="token"),                     # learned gain and noise
-    "M7": dict(dka_obs_gain="kla"),                                             # learned gain, KLA's form
-    "M8": dict(dka_weight="relevance", dka_relevance_prior="query", dka_obs_gain="free",
-               dka_key_noise="token"),                                          # the full model
+    "M7": dict(dka_obs_gain="tied"),                                            # learned gain, tied noise
+    "M8": dict(dka_weight="relevance", dka_relevance_prior="query", dka_obs_gain="tied"),   # the full model (M1+M3+M7)
     "M9": dict(dka_token_step=True, dka_step_gain=False),                       # step per query alpha_i
     "M10": dict(dka_learn_value_rotation=False),                                # full value rotation (r_h = 1)
     "M11": dict(zero_rotations=True),                                           # no rotations
@@ -894,7 +894,7 @@ _PA_ABL = {
     "M23": dict(dka_variance="frozen", **_EXPL),                                # frozen variance (DKA)
 }
 _PA_DKAC = [m for m in _PA_ABL if m != "M23"]
-_PA_DKA = ["M6", "M8", "M9", "M13", "M15", "M18", "M23"]        # the table's starred rows (M16 has no DKA form)
+_PA_DKA = ["M7", "M8", "M9", "M13", "M15", "M18", "M23"]        # the table's starred rows (M16 has no DKA form)
 _PA_TASK_ABL = ("M8", "M15", "M23")    # the ablations the task tables report
 _PA_DKA_EXPL = {"M8": _EXPL}            # DKA's fused kernel has the rare limit only (M8: the sigmoid relevance)
 for _key, _ref, _cap in (("D3.pa", "D3.ref", _CAP), ("K3.pa", "K3.ref", _CAP_DKA)):

@@ -137,9 +137,9 @@ def _pair(make, kw, gain):
 
 
 def test_gain_starts_at_one():
-    """At initialization gamma_j = 1: the outputs equal the layer without the gain (free and KLA's form)."""
+    """At initialization gamma_j = 1: the outputs equal the layer without the gain (free and the tied form)."""
     for make, x_t in ((dkac_t.make_layer, dkac_t.inputs), (dka_t.make_layer, dka_t.inputs)):
-        for gain in ("free", "kla"):
+        for gain in ("free", "tied"):
             for kw in (dict(), dict(weight="relevance", temperature=True)):
                 base, other = _pair(make, kw, gain)
                 x, t = x_t()
@@ -153,11 +153,11 @@ def _constant_gain(layer, g):
 
 
 def test_constant_gain_rescales_the_projections():
-    """A gain g on every token divides W_q, W_k, W_v (weights and biases) by g and multiplies W_o by g. In KLA's form
+    """A gain g on every token divides W_q, W_k, W_v (weights and biases) by g and multiplies W_o by g. In the tied form
     the noise is also eta^2 / g^2 on every key, with the null slot's lambda = c_h / eta^2 unchanged."""
     g = 1.6
     for make, x_t in ((dkac_t.make_layer, dkac_t.inputs), (dka_t.make_layer, dka_t.inputs)):
-        for gain in ("free", "kla"):
+        for gain in ("free", "tied"):
             for kw in (dict(temperature=True), dict(weight="relevance", temperature=True)):
                 base, other = _pair(make, kw, gain)
                 _constant_gain(other, g)
@@ -166,7 +166,7 @@ def test_constant_gain_rescales_the_projections():
                         W.weight /= g
                         W.bias /= g
                     base.W_o.weight *= g
-                    if gain == "kla":
+                    if gain == "tied":
                         eta_sq = base.sde_params()["eta_sq"]
                         y = eta_sq / g ** 2 - base.config.epsilon                   # softplus^-1 in float64
                         base.eta_raw.copy_(y + torch.log(-torch.expm1(-y)))
@@ -179,7 +179,7 @@ def test_gradients_reach_the_new_maps():
     """The prior map, the gain map and zeta_h receive finite, nonzero gradients."""
     for make, x_t in ((dkac_t.make_layer, dkac_t.inputs), (dka_t.make_layer, dka_t.inputs)):
         for kw in (dict(weight="relevance", relevance_prior="query", obs_gain="free", key_noise="token"),
-                   dict(weight="rare_relevance", obs_gain="kla", temperature=True)):
+                   dict(weight="rare_relevance", obs_gain="tied", temperature=True)):
             layer = randomize(make(**kw))
             x, t = x_t()
             layer(x, t_measure=t)[0].pow(2).sum().backward()
@@ -217,7 +217,7 @@ def test_query_chunk_and_triton_guard():
     """query_chunk gives the same output with the new options (rows are independent); the fused kernels refuse the
     relevance."""
     for make, x_t in ((dkac_t.make_layer, dkac_t.inputs), (dka_t.make_layer, dka_t.inputs)):
-        layer = randomize(make(weight="relevance", relevance_prior="query", obs_gain="kla", temperature=True))
+        layer = randomize(make(weight="relevance", relevance_prior="query", obs_gain="tied", temperature=True))
         x, t = x_t(N=9)
         full = layer(x, t_measure=t)[0]
         layer.query_chunk = 4
@@ -235,7 +235,7 @@ def test_config_checks():
     """Combinations the model does not define are refused."""
     bad = [(DKAConfig, dict(weight="mixture")),
            (DKACConfig, dict(weight="relevance", robust_weight=False, flat_precision=True, kernel="triton")),
-           (DKACConfig, dict(relevance_prior="query")), (DKACConfig, dict(obs_gain="kla", key_noise="token")),
+           (DKACConfig, dict(relevance_prior="query")), (DKACConfig, dict(obs_gain="tied", key_noise="token")),
            (DKACConfig, dict(obs_gain="free", qk_norm=True)), (DKACConfig, dict(obs_gain="free", gain_max=1.0)),
            (DKACConfig, dict(weight="relevance", static_heads=1)),
            (DKAConfig, dict(weight="relevance", anchor="observation"))]
@@ -252,7 +252,7 @@ def test_presets():
     from dka.training.presets import make_args
     expect = {"rel": ("relevance", "head", None, None), "rare": ("rare_relevance", "head", None, None),
               "relq": ("relevance", "query", None, None), "gam.etaj": ("robust", "head", "free", "token"),
-              "gam": ("robust", "head", "free", None), "kla": ("robust", "head", "kla", None)}
+              "gam": ("robust", "head", "free", None), "kla": ("robust", "head", "tied", None)}
     for tag, (weight, prior, gain, noise) in expect.items():
         c = DKACConfig.from_args(make_args(f"D3.b1.r1e4.{tag}"), 64, 4, 16)
         assert (c.weight, c.relevance_prior, c.obs_gain, c.key_noise) == (weight, prior, gain, noise), tag

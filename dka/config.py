@@ -220,9 +220,10 @@ class DKACConfig:
     relevance_prior: Literal["head", "query"] = "head"
     # Learned observation model (paper, Appendix "Gains, noise, and prior relevance"): each token's gain gamma_j =
     # gain_max sigmoid(u_h . z_j + b_h) (1 at initialization) divides its query, key and value, and the query's gain
-    # multiplies the update before W_o. "free": the gain alone (with key_noise="token" as well: C3); "kla": Kalman
-    # Linear Attention's form, the gain with the noise eta_j^2 = eta^2 / gamma_j^2 (C4). None: gamma_j = 1
-    obs_gain: Optional[Literal["free", "kla"]] = None
+    # multiplies the update before W_o. "free": the gain alone (with key_noise="token" as well: C3); "tied": the
+    # gain with the noise tied to it, eta_j^2 = eta^2 / gamma_j^2 (one content-dependent scalar per token; C4, M7;
+    # "kla" is its old name, still accepted). None: gamma_j = 1
+    obs_gain: Optional[Literal["free", "tied", "kla"]] = None
     gain_max: float = 2.0
 
     # --- Proximal prior on the current estimate (the null slot) ---
@@ -471,16 +472,18 @@ class DKACConfig:
         if self.relevance_prior not in ("head", "query") or (self.relevance_prior == "query" and not relevance):
             raise ValueError("relevance_prior='query' needs weight 'relevance' or 'rare_relevance'")
         if self.obs_gain is not None:
-            if self.obs_gain not in ("free", "kla") or not self.gain_max > 1:
-                raise ValueError(f"obs_gain must be 'free' or 'kla' with gain_max > 1, got {self.obs_gain!r}, "
+            if self.obs_gain == "kla":           # the old name of "tied" (saved configs)
+                object.__setattr__(self, "obs_gain", "tied")
+            if self.obs_gain not in ("free", "tied") or not self.gain_max > 1:
+                raise ValueError(f"obs_gain must be 'free' or 'tied' with gain_max > 1, got {self.obs_gain!r}, "
                                  f"{self.gain_max}")
             if self.qk_norm:
                 raise ValueError("obs_gain divides Q and K by the gain, which qk_norm would undo")
-            if self.obs_gain == "kla" and (self.key_noise or self.key_evidence or self.lean_params
+            if self.obs_gain == "tied" and (self.key_noise or self.key_evidence or self.lean_params
                                            or self.kernel not in ("explicit", "triton")
                                            or self.inflation is not None or self.test_scale != "sigma_n"
                                            or self.residual == "polar_obs"):
-                raise ValueError("obs_gain='kla' sets each key's noise eta^2 / gamma_j^2: not with key_noise, "
+                raise ValueError("obs_gain='tied' sets each key's noise eta^2 / gamma_j^2: not with key_noise, "
                                  "key_evidence, lean_params, inflation, test_scale or polar_obs, and kernel 'explicit' "
                                  "or 'triton'")
         if self.inflation is not None and not 0.0 <= self.inflation < 1.0:
