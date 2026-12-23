@@ -164,7 +164,10 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
 
         # --- Reliabilities and measurement variances ---
         tau = None if self.log_tau is None else torch.exp(self.log_tau)
-        if c.weight != "dot":
+        if c.split_dynamics:            # the address residual ||K~_j - E_a Q~_i||^2, its test and background
+            E_a, s_a, s_inf_a = self._address_terms(p, lags)
+            R_sq = dka_residual_norm_sq(Q[:, i0:i1], K[:, :i1], E_a, E_a * E_a)
+        elif c.weight != "dot":
             R_sq = dka_residual_norm_sq(Q[:, i0:i1], K[:, :i1], E, E * E)      # ||K~_j - E Q~_i||^2
         if c.weight == "dot":           # the ladder's logit: zeta_h + beta_h 2 E Re<Q~_i, K~_j> / (d eta^2)
             x = -dot_residual(Q[:, i0:i1], K[:, :i1], E) / (c.head_dim * eta_sq)
@@ -176,9 +179,10 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             K_sq = K[:, :i1].pow(2).sum(dim=(-1, -2))[:, None]                 # [B, 1, i1, H]
             zeta_r = zeta if zeta.dim() == 1 else zeta[:, i0:i1, None, :].to(Sigma_n.dtype)
             # split_dynamics: the address block's test and background; the filter keeps the value block's
-            s_test, s_inf = self._address_test(p, lags) if c.split_dynamics else (Sigma_n, v_inf + eta_sq)
+            s_test, s_inf = (s_a, s_inf_a) if c.split_dynamics else (Sigma_n, v_inf + eta_sq)
             log_w = relevance_log_weight(R_sq, K_sq, s_test, s_inf, c.head_dim, zeta_r, tau,
-                                         p["nu"] if c.robust_weight else None, rare=c.weight == "rare_relevance")
+                                         p["nu"] if c.robust_weight else None, rare=c.weight == "rare_relevance",
+                                         background=c.background)
         if c.exclude_current:           # the query's own key is not scored: K_ii = 0
             own = torch.arange(i1, device=Q.device)[None, :] == torch.arange(i0, i1, device=Q.device)[:, None]
             log_w = log_w.masked_fill(own[None, :, :, None], float("-inf"))

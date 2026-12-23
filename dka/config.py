@@ -425,17 +425,20 @@ class DKACConfig:
     # heads, so no row sees more keys at test than in training (DKACConfig.windows)
     window: bool = False
     window_cap: Optional[int] = None
-    # Separate address and value dynamics (paper, Appendix "Block-Diagonal Dynamics and Separate Projections";
-    # 2026-12-22): each trajectory carries an address block, which the relevance weight tests, and a value block, which
-    # the pooling uses; the decay and rotations stay shared (the values' rotation rate r_h as before). The value block
-    # keeps sigma_raw, eta_raw (its v_inf and eta_v^2, the null slot's units); the address block learns its own spread
-    # v_inf,a and noise eta_a^2 (initialized as the value block's), so the background is N(0, v_inf,a + eta_a^2), and
-    # its test variance is s_a = v_f,a (1 - E^2) + eta_a^2 with the address forcing v_f,a: address_forcing="none"
-    # clamps it at 0 (the persistent-address limit, a flat test against a wider background: a far irrelevant key
-    # keeps log-odds beta (log x - (x - 1)) < 0, x = (v_inf,a + eta_a^2) / eta_a^2, instead of returning to the prior),
-    # "learned" learns it from softplus(-10) ~ 0. With v_inf,a = v_f,a = v_inf and eta_a = eta it is the shared model
+    # Separate address and value dynamics (paper, Appendix "Block-Diagonal Dynamics and Separate Projections"): the
+    # relevance weight tests an address block, the pooling uses a value block (the layer's mu_h, sigma_raw, eta_raw:
+    # its decay, v_inf,v and eta_v^2, the null slot's units); the rotations stay shared (values at r_h omega). The
+    # address block learns its stationary spread v_inf,a and noise eta_a^2 (initialized as the value block's), with
+    # background N(0, v_inf,a + eta_a^2), residual |K~_j - E_a Q~_i|^2 and test variance s_a = v_inf,a (1 - E_a^2) +
+    # eta_a^2, E_a = e^{-mu_a dt}. address_decay: "none" mu_a = 0, persistent addressing (the reference: E_a = 1,
+    # s_a = eta_a^2, the RoPE distance); "shared" mu_a = mu_h. address_lag_variance=False drops v_inf,a (1 - E_a^2)
+    # from s_a (with "shared": the direct key model, M23). With "shared", v_inf,a = v_inf and eta_a = eta it is the
+    # isotropic model. background=False (M15): the Welsch weight log w = -beta |K~ - E_a Q~|^2 / (d s_a), no background
+    # and no prior zeta. flat_precision (M16, DKA-C): the value block's s_v = eta_v^2 at every lag
     split_dynamics: bool = False
-    address_forcing: Literal["none", "learned"] = "none"
+    address_decay: Literal["none", "shared"] = "none"
+    address_lag_variance: bool = True
+    background: bool = True
 
     # --- Numerics ---
     epsilon: float = 1e-5
@@ -487,7 +490,7 @@ class DKACConfig:
         # relevance or its rare limit with the exponential f and the lag-dependent variance (dka/fused_rel.py and
         # the REL mode of dka/fused_dka.py)
         rare_fused = (self.kernel == "triton" and self.weight in ("relevance", "rare_relevance")
-                      and not self.flat_precision and not self.robust_weight)
+                      and (not self.flat_precision or self.split_dynamics) and not self.robust_weight)
         sb_fused = (self.kernel == "triton" and getattr(self, "variance", None) == "constant"   # the SB mode of
                     and self.weight == "dot" and self.output == "filter_mean")                  # dka/fused_dka.py
         if self.kernel in ("triton", "triton_window") and not rare_fused and not sb_fused and (
@@ -584,19 +587,24 @@ class DKACConfig:
                                     or self.weight not in ("robust", "relevance", "rare_relevance")):
             raise ValueError("flat_precision needs no inflation and weight 'robust', 'relevance' or 'rare_relevance'")
 
-        if self.address_forcing not in ("none", "learned") or (self.address_forcing != "none"
-                                                                and not self.split_dynamics):
-            raise ValueError("address_forcing ('none' or 'learned') applies to split_dynamics")
+        default_address = (self.address_decay, self.address_lag_variance, self.background) == ("none", True, True)
+        if self.address_decay not in ("none", "shared") or (not default_address and not self.split_dynamics):
+            raise ValueError("address_decay, address_lag_variance and background apply to split_dynamics")
+        # the address test is flat (s_a = eta_a^2) under persistent addressing or without the address lag variance
+        flat_address = self.address_decay == "none" or not self.address_lag_variance
         if self.split_dynamics and (self.weight not in ("relevance", "rare_relevance") or self.robust_weight
-                                    or self.flat_precision or self.key_noise or self.obs_gain == "kla"
-                                    or self.residual != "euclidean" or self.process_noise != "variance"
-                                    or self.learn_decay or self.qk_norm
-                                    or (self.kernel == "triton" and self.weight != "rare_relevance")
+                                    or self.key_noise or self.obs_gain == "kla"
+                                    or self.residual != "euclidean" or self.learn_decay or self.qk_norm
+                                    or self.zero_decay or self.static_heads
+                                    or (not self.background and (self.weight != "rare_relevance"
+                                                                 or self.relevance_prior != "head"))
+                                    or (self.kernel == "triton" and (self.weight != "rare_relevance"
+                                                                     or (not self.background and not flat_address)))
                                     or self.kernel not in ("explicit", "triton")):
-            raise ValueError("split_dynamics needs the relevance (rare limit on kernel 'triton') with the Gaussian f, "
-                             "the lag-dependent variance, the Euclidean residual, process_noise='variance', the head's "
-                             "eta (no key_noise or obs_gain='kla'), a fixed decay and no qk_norm, on kernel 'explicit' "
-                             "or 'triton'")
+            raise ValueError("split_dynamics needs the relevance (rare limit on kernel 'triton'; background=False: the "
+                             "rare limit with zeta per head, on 'triton' only with a flat address test) with the "
+                             "Gaussian f, the Euclidean residual, the head's eta (no key_noise or obs_gain='kla'), a "
+                             "fixed value decay mu_h > 0 and no qk_norm, on kernel 'explicit' or 'triton'")
 
     def windows(self, mu):
         """The per-head windows of config.window (time units): W_h = window_horizons / mu_h, capped at window_cap."""
@@ -694,7 +702,9 @@ class DKACConfig:
             window_cap=(args.seq_len if getattr(args, "dka_window_cap", None) == "L"       # "L": the training length
                         else getattr(args, "dka_window_cap", None)),
             split_dynamics=getattr(args, "dka_split_dynamics", False),
-            address_forcing=getattr(args, "dka_address_forcing", "none"),
+            address_decay=getattr(args, "dka_address_decay", "none"),
+            address_lag_variance=getattr(args, "dka_address_lag_variance", True),
+            background=getattr(args, "dka_background", True),
             epsilon=args.epsilon,
             **extra,                                 # a subclass's own fields (DKAConfig), validated together
         )
@@ -773,6 +783,9 @@ class DKAConfig(DKACConfig):
             raise ValueError("zero_decay (mu = 0: no stationary law) needs variance='constant' and weight='dot'")
         if self.chunk < 1:
             raise ValueError(f"chunk must be positive, got {self.chunk}")
+        if self.split_dynamics and self.flat_precision:
+            raise ValueError("flat_precision flattens DKA's test, which split_dynamics already takes from the address "
+                             "block; the value block's lag variance is the filter's (v_inf,v), so M16 is DKA-C's only")
         if self.kernel not in ("explicit", "triton"):
             raise ValueError(f"DKA's kernel is 'explicit' or 'triton', got {self.kernel!r}")
         if self.kernel == "triton" and self.anchor != "proximal":

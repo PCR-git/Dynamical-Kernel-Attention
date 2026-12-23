@@ -1,8 +1,13 @@
 """Separate address and value dynamics (split_dynamics; paper, Appendix "Block-Diagonal Dynamics and Separate
-Projections"). CPU: with the address block tied to the value block (v_inf,a = v_f,a = v_inf, eta_a = eta) the split
-layer is the shared one, for DKA-C and DKA; the address block alone sets the weight (changing it moves the output,
-and with address_forcing='none' a far key's log-odds stay below the prior); gradients reach every new parameter.
-GPU: the fused kernels match the explicit layer, untied, forward and backward."""
+Projections"). CPU: with a shared address decay and the address block tied to the value block (v_inf,a = v_inf,
+eta_a = eta) the split layer is the isotropic one, for DKA-C and DKA; persistent addressing (the reference, mu_a = 0)
+scores the RoPE distance at a flat variance eta_a^2 against N(0, v_inf,a + eta_a^2) at every lag, so a far key's
+log-odds keep their content; gradients reach every address parameter. GPU: the fused kernels match the explicit layer
+with the blocks untied, for the reference, the direct key model (M23), a shared lag-dependent address test, no
+background (M15) and the flat value variance (M16).
+
+    python tests/test_split_dynamics.py
+"""
 import os
 import sys
 
@@ -12,8 +17,13 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 from dka.training.presets import make_args, build_backbone  # noqa: E402
 from dka.dkac_attention import MultiheadIsotropicDKAC  # noqa: E402
+from dka.kernels import relevance_log_weight, dka_residual_norm_sq  # noqa: E402
 
 SMALL = dict(device="cpu", d_e=32, d_k_total=32, d_v_total=32, n_heads=2, num_blocks=1, dka_kernel="explicit")
+
+
+def inv_softplus(v):
+    return torch.log(torch.expm1(v))
 
 
 def _layer(preset, dtype=torch.float64, **over):
@@ -29,93 +39,122 @@ def _layer(preset, dtype=torch.float64, **over):
     return layer
 
 
-def inv_softplus(v):
-    return torch.log(torch.expm1(v))
+def test_tied_split_is_the_isotropic_model():
+    """address_decay='shared' with the address block equal to the value block: the isotropic layer, DKA-C and DKA,
+    regular and irregular times, under either parameterization of the forcing."""
+    for ref in ("D3.ref", "K3.ref"):
+        for ss in (False, True):
+            shared = _layer(ref, use_ss_process_noise=ss)
+            split = _layer(ref, use_ss_process_noise=ss, dka_split_dynamics=True, dka_address_decay="shared")
+            split.load_state_dict(shared.state_dict(), strict=False)
+            p = shared.sde_params()
+            with torch.no_grad():
+                split.v_inf_a_raw.copy_(inv_softplus(p["sigma_sq"] / (2 * p["mu"])))
+                split.eta_a_raw.copy_(shared.eta_raw)
+            Z = torch.randn(2, 19, 32, dtype=torch.float64)
+            t = torch.cumsum(torch.rand(2, 19, dtype=torch.float64) * 2, dim=1)
+            for tm in (None, t):
+                a, _ = shared(Z, t_measure=tm)
+                b, _ = split(Z, t_measure=tm)
+                assert torch.allclose(a, b, atol=1e-11), (ref, ss, (a - b).abs().max().item())
 
 
-def _tie(split, shared):
-    """Copy the shared layer's weights into the split one, the address block equal to the value block."""
-    split.load_state_dict(shared.state_dict(), strict=False)
-    p = shared.sde_params()
-    with torch.no_grad():
+def test_steady_state_parameterization():
+    """The reference presets learn v_inf directly (use_ss_process_noise): softplus(sigma_raw) is v_inf,v, starting at
+    the preset's v_inf in every head."""
+    for ref in ("D3.pa.sm", "K3.pa.sm"):
+        layer = _layer(ref, **{k: v for k, v in SMALL.items() if k != "dka_kernel"})
+        c = layer.config
+        assert c.process_noise == "steady_state" and c.split_dynamics and c.address_decay == "none"
+        p = layer.sde_params()
         v_inf = p["sigma_sq"] / (2 * p["mu"])
-        split.v_inf_a_raw.copy_(inv_softplus(v_inf))
-        split.eta_a_raw.copy_(shared.eta_raw)
-        split.force_a_raw.copy_(inv_softplus(v_inf))
+        assert torch.allclose(v_inf, torch.nn.functional.softplus(layer.sigma_raw))
+        assert torch.allclose(p["v_inf_a"], torch.full_like(p["mu"], c.init_steady_state_var))
+        assert (p["mu_a"] == 0).all()
 
 
-def test_tied_split_is_the_shared_model():
-    for ref in ("D3.ref", "K3.ref"):
-        shared = _layer(ref)
-        split = _layer(ref, dka_split_dynamics=True, dka_address_forcing="learned")
-        _tie(split, shared)
-        Z = torch.randn(2, 19, 32, dtype=torch.float64)
-        t = torch.cumsum(torch.rand(2, 19, dtype=torch.float64) * 2, dim=1)          # irregular times
-        for tm in (None, t):
-            a, _ = shared(Z, t_measure=tm)
-            b, _ = split(Z, t_measure=tm)
-            assert torch.allclose(a, b, atol=1e-11), (ref, (a - b).abs().max().item())
-
-
-def test_address_block_sets_the_weight_and_learns():
-    for ref in ("D3.ref", "K3.ref"):
-        split = _layer(ref, dka_split_dynamics=True, dka_address_forcing="learned")
-        Z = torch.randn(2, 17, 32, dtype=torch.float64)
-        out, _ = split(Z)
-        out.pow(2).sum().backward()
-        for name in ("v_inf_a_raw", "eta_a_raw", "force_a_raw", "sigma_raw", "eta_raw"):
-            g = getattr(split, name).grad
-            assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0, name
-        with torch.no_grad():                    # a different address spread changes the output
-            split.v_inf_a_raw.add_(1.0)
-            out2, _ = split(Z)
-        assert (out2 - out).abs().max() > 1e-6
-
-
-def test_persistent_address_keeps_far_keys_below_the_prior():
-    """address_forcing='none': s_a = eta_a^2 at every lag, so a key of typical background norm |K|^2 = d Sigma_inf,a
-    at E -> 0 has rare log-odds zeta + beta (log x - (x - 1)) < zeta (x = Sigma_inf,a / eta_a^2 > 1)."""
-    from dka.kernels import relevance_log_weight, dka_residual_norm_sq
+def test_persistent_addressing():
+    """mu_a = 0: E_a = 1 and s_a = eta_a^2 at every lag, the residual is the RoPE distance |K~ - Q~|^2, and the
+    log-odds are those of Appendix B at any lag: beta (|K|^2 / Sigma_inf,a - |K~ - Q~|^2 / eta_a^2) / d + beta log x
+    (without the background, M15: -beta |K~ - Q~|^2 / (d eta_a^2))."""
     layer = _layer("D3.ref", dka_split_dynamics=True)
     p = layer.sde_params()
-    assert (p["v_f_a"] == 0).all()
-    d, H = layer.config.head_dim, 2
-    lags = torch.tensor([1e6], dtype=torch.float64)[..., None]
-    s_a, s_inf = layer._address_test(p, lags)
-    assert torch.allclose(s_a, p["eta_sq_a"].expand_as(s_a))
-    x = s_inf / p["eta_sq_a"]
-    K = torch.randn(1, 1, H, d, 2, dtype=torch.float64)
-    K = K / K.pow(2).sum(dim=(-1, -2), keepdim=True).sqrt() * (d * s_inf)[None, None, :, None, None].sqrt()
-    Q = torch.randn(1, 1, H, d, 2, dtype=torch.float64)
-    E = torch.zeros(1, 1, 1, H, dtype=torch.float64)
-    R_sq = dka_residual_norm_sq(Q, K, E, E * E)
+    d = layer.config.head_dim
+    for lag in (0.0, 30.0, 1e6):
+        lags = torch.tensor([lag], dtype=torch.float64)[..., None]
+        E_a, s_a, s_inf = layer._address_terms(p, lags)
+        assert (E_a == 1).all() and torch.allclose(s_a, p["eta_sq_a"].expand_as(s_a))
+    Q, K = (torch.randn(1, 1, 2, d, 2, dtype=torch.float64) for _ in range(2))
+    one = torch.ones(1, 1, 1, 2, dtype=torch.float64)
+    R_sq = dka_residual_norm_sq(Q, K, one, one)
+    assert torch.allclose(R_sq.flatten(), (K - Q).pow(2).sum(dim=(-1, -2)).flatten())
     K_sq = K.pow(2).sum(dim=(-1, -2))[:, None]
-    zeta = torch.zeros(H, dtype=torch.float64)
-    ell = relevance_log_weight(R_sq, K_sq, s_a, s_inf, d, zeta, None, rare=True)
-    assert torch.allclose(ell.flatten(), (torch.log(x) - (x - 1)).flatten())
-    assert (ell < 0).all()
+    ell = relevance_log_weight(R_sq, K_sq, s_a, s_inf, d, torch.zeros(2, dtype=torch.float64), None, rare=True)
+    want = (K_sq / s_inf - R_sq / p["eta_sq_a"]) / d + torch.log(s_inf / p["eta_sq_a"])
+    assert torch.allclose(ell, want)
+    no_bg = relevance_log_weight(R_sq, K_sq, s_a, s_inf, d, torch.zeros(2, dtype=torch.float64), None, rare=True,
+                                 background=False)
+    assert torch.allclose(no_bg, -R_sq / (d * p["eta_sq_a"]))      # M15: the Welsch weight
+
+
+def test_address_parameters_learn():
+    """Gradients reach v_inf,a and eta_a^2 (and the value block's); changing the spread moves the output, except
+    without the background (M15), where v_inf,a no longer enters and zeta is a zero buffer."""
+    for ref in ("D3.ref", "K3.ref"):
+        for over in (dict(), dict(dka_address_decay="shared", dka_address_lag_variance=False),
+                     dict(dka_background=False)):
+            split = _layer(ref, dka_split_dynamics=True, **over) if over.get("dka_background", True) else                 _layer_nozeta(ref, dka_split_dynamics=True, **over)
+            Z = torch.randn(2, 17, 32, dtype=torch.float64)
+            out, _ = split(Z)
+            out.pow(2).sum().backward()
+            bg = over.get("dka_background", True)
+            for name in ("eta_a_raw", "sigma_raw", "eta_raw") + (("v_inf_a_raw",) if bg else ()):
+                g = getattr(split, name).grad
+                assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0, (ref, over, name)
+            if not bg:
+                assert "zeta" not in dict(split.named_parameters())
+            with torch.no_grad():
+                split.v_inf_a_raw.add_(1.0)
+                out2, _ = split(Z)
+            assert ((out2 - out).abs().max() > 1e-6) == bg, (ref, over)
+
+
+def _layer_nozeta(preset, dtype=torch.float64, **over):
+    """_layer for background=False, whose zeta is a buffer that stays zero."""
+    torch.manual_seed(0)
+    bb = build_backbone(make_args(preset, **dict(SMALL, **over))).to(dtype)
+    layer = next(m for m in bb.modules() if isinstance(m, MultiheadIsotropicDKAC))
+    with torch.no_grad():
+        layer.log_tau.copy_(torch.tensor([0.3, -0.2]))
+        layer.sigma_raw.add_(torch.tensor([0.3, -0.5]))
+        layer.eta_raw.add_(torch.tensor([-0.2, 0.4]))
+    return layer
 
 
 def _gpu_check(ref, window=False):
     """The fused kernel against the explicit layer, float32, output and every gradient, with the address block untied
-    from the value block (each forcing mode), regular and irregular times, and the windows of config.window."""
+    from the value block, for the reference (mu_a = 0), the direct key model (M24) and a shared lag-dependent test,
+    regular and irregular times, and the windows of config.window."""
     import dataclasses
     import dka.fused_rel as fr
     torch.manual_seed(0)
-    small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4)
-    for forcing in ("none", "learned"):
-        bb = build_backbone(make_args(ref, **dict(small, dka_split_dynamics=True, dka_address_forcing=forcing)))
+    small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4, use_ss_process_noise=True)
+    cases = [dict(), dict(dka_address_decay="shared", dka_address_lag_variance=False),       # reference, M23
+             dict(dka_address_decay="shared"), dict(dka_background=False)]                     # lag test, M15
+    if ref.startswith("D3"):
+        cases.append(dict(dka_flat_precision=True))                                             # M16
+    for case in cases:
+        bb = build_backbone(make_args(ref, **dict(small, dka_split_dynamics=True, **case)))
         ex = next(m for m in bb.float().cuda().modules() if isinstance(m, MultiheadIsotropicDKAC))
         if window:
             ex = type(ex)(dataclasses.replace(ex.config, window=True, window_horizons=2.0)).cuda()
-        with torch.no_grad():                # untie the blocks and move the scalars off their initial values
+        with torch.no_grad():
             ex.v_inf_a_raw.add_(torch.tensor([0.5, -0.3, 1.0, 0.2], device="cuda"))
             ex.eta_a_raw.add_(torch.tensor([-0.4, 0.3, 0.1, -0.2], device="cuda"))
             ex.sigma_raw.add_(torch.tensor([0.2, -0.6, 0.4, 0.0], device="cuda"))
-            ex.zeta.normal_(0, 0.5)
+            if case.get("dka_background", True):
+                ex.zeta.normal_(0, 0.5)
             ex.log_tau.normal_(0, 0.3)
-            if ex.force_a_raw is not None:
-                ex.force_a_raw.copy_(torch.tensor([-1.0, 0.5, -3.0, 0.0], device="cuda"))
         tr = type(ex)(dataclasses.replace(ex.config, kernel="triton")).cuda()
         tr.load_state_dict(ex.state_dict())
         g = torch.Generator().manual_seed(23)
@@ -131,7 +170,7 @@ def _gpu_check(ref, window=False):
             out_t, _ = tr(x, t_measure=t)
             (out_e * w).sum().backward()
             (out_t * w).sum().backward()
-            what = f"{ref} forcing={forcing} irregular={irregular} window={window}"
+            what = f"{ref} {case} irregular={irregular} window={window}"
             err = (out_t - out_e).abs().max().item()
             assert err <= 2e-4 * max(1.0, out_e.abs().max().item()), f"output {what}: {err:.2e}"
             for (n, pe), (_, pt) in zip(ex.named_parameters(), tr.named_parameters()):

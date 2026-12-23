@@ -40,7 +40,7 @@ def _pair_logit(e, log2_e, sv, r2, zr, bb, beta, c, SIG: tl.constexpr, sp=None):
 
 @triton.jit
 def _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base,
-                  kn_base, t_base, skn, svn, N, mu2, v_inf, vv, ev, beta, c, win,
+                  kn_base, t_base, skn, svn, N, mu2, v_inf, vv, ev, mua2,  beta, c, win,
                   D2: tl.constexpr, DV: tl.constexpr, BLOCK_N: tl.constexpr, CAUSAL: tl.constexpr,
                   MASK: tl.constexpr, IEEE: tl.constexpr, SIG: tl.constexpr, WINDOW: tl.constexpr = False,
                   SPLIT: tl.constexpr = False):
@@ -72,8 +72,13 @@ def _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ
     log2_e = -mu2 * lag
     e = tl.exp2(log2_e)
     e2 = e * e
-    sv = v_inf * (1.0 - e2) + eta[None, :]                                      # s_ij >= eta_j^2 > 0
-    r2 = tl.maximum(k_sq[None, :] + e2 * q_sq[:, None] - 2.0 * e * s, 0.0)
+    if SPLIT:                                    # the address block: E_a = e^{-mu_a lag} in the residual and test
+        ek = tl.exp2(-mua2 * lag)
+    else:
+        ek = e
+    ek2 = ek * ek
+    sv = v_inf * (1.0 - ek2) + eta[None, :]                                     # s_ij >= eta_j^2 > 0
+    r2 = tl.maximum(k_sq[None, :] + ek2 * q_sq[:, None] - 2.0 * ek * s, 0.0)
     if SPLIT:                                    # the value block's s_v = v_inf,v (1 - E^2) + eta_v^2 in -log s
         w, x2 = _pair_logit(e, log2_e, sv, r2, zr, bb, beta, c, SIG, vv * (1.0 - e2) + ev)
     else:
@@ -102,7 +107,7 @@ def _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ
 
 
 @triton.jit
-def _rel_fwd_kernel(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, MU, VINF, VV, EV, BETA, C, O, LSE1, LSE2, WIN,
+def _rel_fwd_kernel(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, MU, VINF, VV, EV, MUA, BETA, C, O, LSE1, LSE2, WIN,
                     sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sob, soh, son, stb, H, N,
                     D2: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                     CAUSAL: tl.constexpr, IEEE: tl.constexpr, SIG: tl.constexpr, WINDOW: tl.constexpr = False,
@@ -123,6 +128,7 @@ def _rel_fwd_kernel(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, MU, VINF, VV, EV, BETA, C,
     v_inf = tl.load(VINF + h)
     vv = tl.load(VV + h)
     ev = tl.load(EV + h)
+    mua2 = tl.load(MUA + h) * LOG2E
     beta = tl.load(BETA + h)
     c = tl.load(C + h)
     k_base, v_base, kn_base, t_base = b * skb + h * skh, b * svb + h * svh, bh * N, b * stb
@@ -144,13 +150,14 @@ def _rel_fwd_kernel(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, MU, VINF, VV, EV, BETA, C,
                 if t_row1 - tl.load(T + b * stb + start_n) > win:
                     acc, l1, l2, m_i = _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ,
                                                      ETA, BB, T, k_base, v_base, kn_base, t_base, skn, svn, N, mu2,
-                                                     v_inf, vv, ev, beta, c, win, D2, DV, BLOCK_N, CAUSAL, True, IEEE,
+                                                     v_inf, vv, ev, mua2,  beta, c, win, D2, DV, BLOCK_N, CAUSAL,
+                                                     True, IEEE,
                                                      SIG,
                                                      True, SPLIT=SPLIT)
                 else:
                     acc, l1, l2, m_i = _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ,
                                                      ETA, BB, T, k_base, v_base, kn_base, t_base, skn, svn, N, mu2,
-                                                     v_inf, vv, ev, beta, c, win, D2, DV, BLOCK_N, CAUSAL, False,
+                                                     v_inf, vv, ev, mua2,  beta, c, win, D2, DV, BLOCK_N, CAUSAL, False,
                                                      IEEE, SIG,
                                                      False, SPLIT=SPLIT)
         else:
@@ -158,17 +165,19 @@ def _rel_fwd_kernel(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, MU, VINF, VV, EV, BETA, C,
             for start_n in range(0, diag, BLOCK_N):
                 acc, l1, l2, m_i = _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ, ETA,
                                                  BB, T, k_base, v_base, kn_base, t_base, skn, svn, N, mu2, v_inf, vv,
-                                                 ev,
+                                                 ev, mua2,
                                                  beta, c, win, D2, DV, BLOCK_N, CAUSAL, False, IEEE, SIG, SPLIT=SPLIT)
         for start_n in range(diag, tl.minimum(diag + BLOCK_M, N), BLOCK_N):
             acc, l1, l2, m_i = _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ, ETA,
                                              BB, T, k_base, v_base, kn_base, t_base, skn, svn, N, mu2, v_inf, vv, ev,
+                                             mua2, 
                                              beta,
                                              c, win, D2, DV, BLOCK_N, CAUSAL, True, IEEE, SIG, WINDOW, SPLIT=SPLIT)
     else:
         for start_n in range(0, N, BLOCK_N):
             acc, l1, l2, m_i = _rel_fwd_tile(acc, l1, l2, m_i, q, q_sq, t_q, zr, offs_m, start_n, K, V, KSQ, ETA,
                                              BB, T, k_base, v_base, kn_base, t_base, skn, svn, N, mu2, v_inf, vv, ev,
+                                             mua2, 
                                              beta,
                                              c, 0.0, D2, DV, BLOCK_N, CAUSAL, True, IEEE, SIG, SPLIT=SPLIT)
     acc = acc / l1[:, None]
@@ -195,8 +204,9 @@ def rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal=True, s
     [B, H, N, Dv] (one dtype); t: [B|1, N]; mu, v_inf, beta, c: [H]; eta, b, z: [B|1, H, N]. sigmoid: the relevance
     (else its rare limit). config: (BLOCK_M, BLOCK_N, num_warps, num_stages), else tuned per shape on first use.
     win [H] (time units) or None: each head's window (causal only); a row does not observe keys older than it.
-    value = (v_inf,v, eta_v^2), each [H]: split_dynamics, the pooling's -log s at the value block's s_v = v_inf,v
-    (1 - E^2) + eta_v^2 while v_inf, eta are the address block's (the test); None: one s for both."""
+    value = (v_inf,v, eta_v^2, mu_a), each [H]: split_dynamics, the pooling's -log s at the value block's s_v =
+    v_inf,v (1 - E^2) + eta_v^2, while the residual and the test s_a = v_inf (1 - E_a^2) + eta_j^2 take the address
+    block's E_a = e^{-mu_a lag} (v_inf, eta then the address block's; mu_a has no gradient); None: one s and E."""
     B, H, N, D2 = q.shape
     if win is not None and not causal:
         raise ValueError("windows are causal")
@@ -204,7 +214,7 @@ def rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal=True, s
     q, k, v, t, eta, b, z = _prep(q, k, v, t, eta, b, z)
     q_sq, k_sq = row_dot(q, q), row_dot(k, k)
     split = value is not None
-    value = value if split else (v_inf, v_inf)                                  # (unread when not split)
+    value = value if split else (v_inf, v_inf, mu)                              # (unread when not split)
     heads = [x.to(torch.float32).contiguous() for x in (mu, v_inf, *value, beta, c)]
     o = torch.empty(B, H, N, DV, device=q.device, dtype=v.dtype)
     lse1 = torch.empty(B, H, N, device=q.device, dtype=torch.float32)
@@ -245,11 +255,12 @@ def rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal=True, s
 
 @triton.jit
 def _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr, t_k, lse1, r12, dlse1, dlse2, dd, offs_m, offs_n, N,
-                  mu2, v_inf, vv, ev, beta, c, win, CAUSAL: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
+                  mu2, v_inf, vv, ev, mua2,  beta, c, win, CAUSAL: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
                   SIG: tl.constexpr, WINDOW: tl.constexpr = False, SPLIT: tl.constexpr = False):
     """One tile: recomputes the pair terms and returns p, G_w, G_x, G_R2, G_qk, G_s, G_sp, E, R^2, s, q.k and the lag
     (lse1 in units of log2). SPLIT: G_s is dL/ds_a of the test and G_sp dL/ds_v of the pooling (else G_s both, G_sp
-    zero)."""
+    zero), and the residual's transport ek is the address block's E_a (else E). NEED_MU (the value decay's gradient)
+    is not used with SPLIT (a fixed decay)."""
     if IEEE:
         s = tl.dot(q, tl.trans(k), input_precision="ieee")
         dp = tl.dot(do, tl.trans(v), input_precision="ieee")
@@ -261,9 +272,14 @@ def _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr, t_k, lse1, r12, dls
     log2_e = -mu2 * lag
     e = tl.exp2(log2_e)
     e2 = e * e
-    sv = v_inf * (1.0 - e2) + eta[None, :]
+    if SPLIT:
+        ek = tl.exp2(-mua2 * lag)
+    else:
+        ek = e
+    ek2 = ek * ek
+    sv = v_inf * (1.0 - ek2) + eta[None, :]
     inv_s = 1.0 / sv
-    r2 = k_sq[None, :] + e2 * q_sq[:, None] - 2.0 * e * s
+    r2 = k_sq[None, :] + ek2 * q_sq[:, None] - 2.0 * ek * s
     kept = r2 > 0.0
     r2 = tl.where(kept, r2, 0.0)
     if SPLIT:
@@ -292,15 +308,15 @@ def _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr, t_k, lse1, r12, dls
     else:
         g_s = (g_x * (c * r2 * inv_s - beta) - g_w) * inv_s
         g_sp = g_s * 0.0
-    g_qk = -2.0 * e * g_r2
-    return p, g_w, g_x, g_r2, g_qk, g_s, g_sp, e, r2, sv, s, lag
+    g_qk = -2.0 * ek * g_r2
+    return p, g_w, g_x, g_r2, g_qk, g_s, g_sp, e, ek, r2, sv, s, lag
 
 
 @triton.jit
 def _rel_bwd_dkdv_block(dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_vv, p_ev, p_beta, p_c, start_m, Q, DO, QSQ, T, Z,
 LSE1,
                         LSE2, DLSE1, DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k,
-                        offs_n, N, mu2, v_inf, vv, ev, beta, c, win, D2: tl.constexpr, DVD: tl.constexpr,
+                        offs_n, N, mu2, v_inf, vv, ev, mua2,  beta, c, win, D2: tl.constexpr, DVD: tl.constexpr,
                         BLOCK_M: tl.constexpr, CAUSAL: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
                         NEED_MU: tl.constexpr, SIG: tl.constexpr, WINDOW: tl.constexpr = False,
                         SPLIT: tl.constexpr = False):
@@ -319,10 +335,11 @@ LSE1,
     dlse2 = tl.load(DLSE2 + n_base + offs_m, mask=row_ok, other=0.0)
     dd = tl.load(DD + n_base + offs_m, mask=row_ok, other=0.0)
     r12 = tl.exp2(lse1 - lse2)
-    p, g_w, g_x, g_r2, g_qk, g_s, g_sp, e, r2, sv, s, lag = _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr,
+    p, g_w, g_x, g_r2, g_qk, g_s, g_sp, e, ek, r2, sv, s, lag = _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr,
     t_k,
                                                                     lse1, r12, dlse1, dlse2, dd, offs_m, offs_n, N,
-                                                                    mu2, v_inf, vv, ev, beta, c, win, CAUSAL, MASK,
+                                                                    mu2, v_inf, vv, ev, mua2,  beta, c, win, CAUSAL,
+                                                                    MASK,
                                                                     IEEE, SIG,
                                                                     WINDOW, SPLIT=SPLIT)
     if IEEE:
@@ -334,7 +351,7 @@ LSE1,
     dk_sq += tl.sum(g_r2, 0)
     d_eta += tl.sum(g_s, 0)
     d_b += tl.sum(g_x, 0)
-    p_vinf += tl.sum(g_s * (1.0 - e * e), 0)
+    p_vinf += tl.sum(g_s * (1.0 - ek * ek), 0)
     if SPLIT:
         p_vv += tl.sum(g_sp * (1.0 - e * e), 0)
         p_ev += tl.sum(g_sp, 0)
@@ -348,7 +365,7 @@ LSE1,
 
 
 @triton.jit
-def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, VINF, VV, EV, BETA, C,
+def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, VINF, VV, EV, MUA, BETA, C,
                   DK, DV, DKSQ, DETA, DB, PMU, PVINF, PVV, PEV, PBETA, PC, WIN,
                   sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdb, sdh, sdn, stb, H, N, NKB,
                   D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
@@ -372,6 +389,7 @@ def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2
     v_inf = tl.load(VINF + h)
     vv = tl.load(VV + h)
     ev = tl.load(EV + h)
+    mua2 = tl.load(MUA + h) * LOG2E
     beta = tl.load(BETA + h)
     c = tl.load(C + h)
     q_base, do_base, n_base, t_base = b * sqb + h * sqh, b * sdb + h * sdh, bh * N, b * stb
@@ -408,7 +426,7 @@ def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2
                 dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_vv, p_ev, p_beta, p_c, start_m, Q, DO, QSQ, T, Z, LSE1,
                 LSE2, DLSE1,
                 DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k, offs_n, N, mu2, v_inf,
-                vv, ev,
+                vv, ev, mua2,
                 beta, c, win, D2, DVD, BLOCK_M, CAUSAL, True, IEEE, NEED_MU, SIG, WINDOW, SPLIT=SPLIT)
         for start_m in range(diag_end, end, BLOCK_M):
             if WINDOW:               # a query block with some pair beyond its window: masked
@@ -417,21 +435,23 @@ def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2
                         dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_vv, p_ev, p_beta, p_c, start_m, Q, DO, QSQ, T, Z,
                         LSE1, LSE2,
                         DLSE1, DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k, offs_n,
-                        N, mu2, v_inf, vv, ev, beta, c, win, D2, DVD, BLOCK_M, CAUSAL, True, IEEE, NEED_MU, SIG, True,
+                        N, mu2, v_inf, vv, ev, mua2,  beta, c, win, D2, DVD, BLOCK_M, CAUSAL, True, IEEE, NEED_MU,
+                        SIG, True,
                         SPLIT=SPLIT)
                 else:
                     dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_vv, p_ev, p_beta, p_c = _rel_bwd_dkdv_block(
                         dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_vv, p_ev, p_beta, p_c, start_m, Q, DO, QSQ, T, Z,
                         LSE1, LSE2,
                         DLSE1, DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k, offs_n,
-                        N, mu2, v_inf, vv, ev, beta, c, win, D2, DVD, BLOCK_M, CAUSAL, False, IEEE, NEED_MU, SIG,
+                        N, mu2, v_inf, vv, ev, mua2,  beta, c, win, D2, DVD, BLOCK_M, CAUSAL, False, IEEE, NEED_MU, SIG,
                         False, SPLIT=SPLIT)
             else:
                 dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_vv, p_ev, p_beta, p_c = _rel_bwd_dkdv_block(
                     dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_vv, p_ev, p_beta, p_c, start_m, Q, DO, QSQ, T, Z, LSE1,
                     LSE2,
                     DLSE1, DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k, offs_n, N,
-                    mu2, v_inf, vv, ev, beta, c, win, D2, DVD, BLOCK_M, CAUSAL, False, IEEE, NEED_MU, SIG, SPLIT=SPLIT)
+                    mu2, v_inf, vv, ev, mua2,  beta, c, win, D2, DVD, BLOCK_M, CAUSAL, False, IEEE, NEED_MU, SIG,
+                    SPLIT=SPLIT)
     else:                            # non-causal, or the last (partial) key block: masks throughout
         lo = (n0 // BLOCK_M) * BLOCK_M if CAUSAL else 0
         for start_m in range(lo, end, BLOCK_M):
@@ -439,7 +459,7 @@ def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2
                 dk, dv, dk_sq, d_eta, d_b, p_mu, p_vinf, p_vv, p_ev, p_beta, p_c, start_m, Q, DO, QSQ, T, Z, LSE1,
                 LSE2, DLSE1,
                 DLSE2, DD, q_base, do_base, n_base, t_base, sqn, sdn, k, v, k_sq, eta, bb, t_k, offs_n, N, mu2, v_inf,
-                vv, ev,
+                vv, ev, mua2,
                 beta, c, win, D2, DVD, BLOCK_M, CAUSAL, True, IEEE, NEED_MU, SIG, WINDOW, SPLIT=SPLIT)
 
     dk += 2.0 * k.to(tl.float32) * dk_sq[:, None]           # the |k|^2 term of the pair gradients, fused
@@ -460,7 +480,8 @@ def _rel_bwd_dkdv(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2
 
 @triton.jit
 def _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base, n_base, t_base, skn, svn, q,
-                      do, q_sq, t_q, zr, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, v_inf, vv, ev, beta, c, win,
+                      do, q_sq, t_q, zr, lse1, r12, dlse1, dlse2, dd, offs_m, N, mu2, v_inf, vv, ev, mua2,  beta, c,
+                      win,
                       D2: tl.constexpr, DVD: tl.constexpr, BLOCK_N: tl.constexpr, CAUSAL: tl.constexpr,
                       MASK: tl.constexpr, IEEE: tl.constexpr, SIG: tl.constexpr, WINDOW: tl.constexpr = False,
                       SPLIT: tl.constexpr = False):
@@ -474,23 +495,24 @@ def _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_b
     eta = tl.load(ETA + n_base + offs_n, mask=col_ok, other=1.0)
     bb = tl.load(BB + n_base + offs_n, mask=col_ok, other=0.0)
     t_k = tl.load(T + t_base + offs_n, mask=col_ok, other=0.0)
-    p, g_w, g_x, g_r2, g_qk, g_s, g_sp, e, r2, sv, s, lag = _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr,
+    p, g_w, g_x, g_r2, g_qk, g_s, g_sp, e, ek, r2, sv, s, lag = _rel_bwd_core(q, k, v, do, q_sq, k_sq, eta, bb, t_q, zr,
     t_k,
                                                                     lse1, r12, dlse1, dlse2, dd, offs_m, offs_n, N,
-                                                                    mu2, v_inf, vv, ev, beta, c, win, CAUSAL, MASK,
+                                                                    mu2, v_inf, vv, ev, mua2,  beta, c, win, CAUSAL,
+                                                                    MASK,
                                                                     IEEE, SIG,
                                                                     WINDOW, SPLIT=SPLIT)
     if IEEE:
         dq += tl.dot(g_qk, k, input_precision="ieee")
     else:
         dq += tl.dot(g_qk.to(k.dtype), k)
-    dq_sq += tl.sum(g_r2 * e * e, 1)
+    dq_sq += tl.sum(g_r2 * ek * ek, 1)
     dz += tl.sum(g_x, 1)
     return dq, dq_sq, dz
 
 
 @triton.jit
-def _rel_bwd_dq(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, VINF, VV, EV, BETA, C, DQ, DZ,
+def _rel_bwd_dq(Q, K, V, T, QSQ, KSQ, ETA, BB, Z, DO, LSE1, LSE2, DLSE1, DLSE2, DD, MU, VINF, VV, EV, MUA, BETA, C, DQ, DZ,
 WIN,
                 sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sdb, sdh, sdn, stb, H, N,
                 D2: tl.constexpr, DVD: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
@@ -519,6 +541,7 @@ WIN,
     v_inf = tl.load(VINF + h)
     vv = tl.load(VV + h)
     ev = tl.load(EV + h)
+    mua2 = tl.load(MUA + h) * LOG2E
     beta = tl.load(BETA + h)
     c = tl.load(C + h)
     k_base, v_base, n_base, t_base = b * skb + h * skh, b * svb + h * svh, bh * N, b * stb
@@ -539,13 +562,15 @@ WIN,
                 if t_row1 - tl.load(T + b * stb + start_n) > win:
                     dq, dq_sq, dz = _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base,
                                                       n_base, t_base, skn, svn, q, do, q_sq, t_q, zr, lse1, r12, dlse1,
-                                                      dlse2, dd, offs_m, N, mu2, v_inf, vv, ev, beta, c, win, D2, DVD,
+                                                      dlse2, dd, offs_m, N, mu2, v_inf, vv, ev, mua2,  beta, c, win,
+                                                      D2, DVD,
                                                       BLOCK_N,
                                                       CAUSAL, True, IEEE, SIG, True, SPLIT=SPLIT)
                 else:
                     dq, dq_sq, dz = _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base,
                                                       n_base, t_base, skn, svn, q, do, q_sq, t_q, zr, lse1, r12, dlse1,
-                                                      dlse2, dd, offs_m, N, mu2, v_inf, vv, ev, beta, c, win, D2, DVD,
+                                                      dlse2, dd, offs_m, N, mu2, v_inf, vv, ev, mua2,  beta, c, win,
+                                                      D2, DVD,
                                                       BLOCK_N,
                                                       CAUSAL, False, IEEE, SIG, False, SPLIT=SPLIT)
         else:
@@ -553,20 +578,23 @@ WIN,
             for start_n in range(0, diag, BLOCK_N):
                 dq, dq_sq, dz = _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base,
                                                   n_base, t_base, skn, svn, q, do, q_sq, t_q, zr, lse1, r12, dlse1,
-                                                  dlse2, dd, offs_m, N, mu2, v_inf, vv, ev, beta, c, win, D2, DVD,
+                                                  dlse2, dd, offs_m, N, mu2, v_inf, vv, ev, mua2,  beta, c, win, D2,
+                                                  DVD,
                                                   BLOCK_N,
                                                   CAUSAL, False, IEEE, SIG, SPLIT=SPLIT)
         for start_n in range(diag, tl.minimum(diag + BLOCK_M, N), BLOCK_N):
             dq, dq_sq, dz = _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base, n_base,
                                               t_base, skn, svn, q, do, q_sq, t_q, zr, lse1, r12, dlse1, dlse2, dd,
-                                              offs_m, N, mu2, v_inf, vv, ev, beta, c, win, D2, DVD, BLOCK_N, CAUSAL,
+                                              offs_m, N, mu2, v_inf, vv, ev, mua2,  beta, c, win, D2, DVD, BLOCK_N,
+                                              CAUSAL,
                                               True,
                                               IEEE, SIG, WINDOW, SPLIT=SPLIT)
     else:
         for start_n in range(0, N, BLOCK_N):
             dq, dq_sq, dz = _rel_bwd_dq_block(dq, dq_sq, dz, start_n, K, V, KSQ, ETA, BB, T, k_base, v_base, n_base,
                                               t_base, skn, svn, q, do, q_sq, t_q, zr, lse1, r12, dlse1, dlse2, dd,
-                                              offs_m, N, mu2, v_inf, vv, ev, beta, c, 0.0, D2, DVD, BLOCK_N, CAUSAL,
+                                              offs_m, N, mu2, v_inf, vv, ev, mua2,  beta, c, 0.0, D2, DVD, BLOCK_N,
+                                              CAUSAL,
                                               True,
                                               IEEE, SIG, SPLIT=SPLIT)
     dq += 2.0 * q.to(tl.float32) * dq_sq[:, None]           # the |q|^2 term, fused
@@ -592,7 +620,7 @@ def rel_backward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2
     q_sq, k_sq, dd = row_dot(q, q), row_dot(k, k), row_dot(do, o.contiguous())
     lse1, lse2, dlse1, dlse2 = (x.float().contiguous() for x in (lse1, lse2, dlse1, dlse2))
     split = value is not None
-    heads = [x.float().contiguous() for x in (mu, v_inf, *(value if split else (v_inf, v_inf)), beta, c)]
+    heads = [x.float().contiguous() for x in (mu, v_inf, *(value if split else (v_inf, v_inf, mu)), beta, c)]
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     dk_sq, deta, db, dz = (torch.empty_like(q_sq) for _ in range(4))
     strides = (q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
@@ -644,12 +672,14 @@ def rel_backward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, o, lse1, lse2
 class FusedRel(torch.autograd.Function):
     """(o1, lse1, lse2) of the relevance update with the lag-dependent variance, with the Triton forward and backward.
     Inputs q, k, v [B, H, N, 2D | Dv] (one dtype), t [B|1, N], mu, v_inf, beta, c [H], eta, b, z [B|1, H, N]; sigmoid:
-    the relevance (else its rare limit). vv, ev [H] (split_dynamics): the value block's v_inf,v and eta_v^2, or None.
+    the relevance (else its rare limit). vv, ev, mua [H] (split_dynamics): the value block's v_inf,v and eta_v^2 and
+    the address decay mu_a (no gradient), or None.
     """
 
     @staticmethod
-    def forward(ctx, q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win=None, vv=None, ev=None):
-        value = None if vv is None else (vv, ev)
+    def forward(ctx, q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win=None, vv=None, ev=None,
+                mua=None):
+        value = None if vv is None else (vv, ev, mua)
         o, lse1, lse2 = rel_forward_triton(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win=win,
                                            value=value)
         ctx.win, ctx.split = win, value is not None
@@ -671,12 +701,12 @@ class FusedRel(torch.autograd.Function):
         fit = lambda g, x: (g.sum(dim=0, keepdim=True) if g.shape != x.shape else g).to(x.dtype)   # [1, H, N] inputs
         dvalue = tuple(g.to(x.dtype) for g, x in zip(dvalue, value)) if ctx.split else (None, None)
         return (dq, dk, dv, None, dmu.to(mu.dtype) if need_mu else None, dv_inf.to(v_inf.dtype), fit(deta, eta),
-                dbeta.to(beta.dtype), dc.to(c.dtype), fit(db, b), fit(dz, z), None, None, None, *dvalue)
+                dbeta.to(beta.dtype), dc.to(c.dtype), fit(db, b), fit(dz, z), None, None, None, *dvalue, None)
 
 
 @torch.compiler.disable      # the Triton launches and the tuner stay outside an enclosing torch.compile
-def _rel_call(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win=None, vv=None, ev=None):
-    return FusedRel.apply(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win, vv, ev)
+def _rel_call(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win=None, vv=None, ev=None, mua=None):
+    return FusedRel.apply(q, k, v, t, mu, v_inf, eta, beta, c, b, z, causal, sigmoid, win, vv, ev, mua)
 
 
 def rel_triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True, eta_k=None, zeta=None):
@@ -703,11 +733,15 @@ def rel_triton_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, causal=True, 
     s_inf = v_inf + eta
     split = {}
     if config.split_dynamics:   # the test and background from the address block, -log s from the value block's
-        split = dict(vv=v_inf, ev=p["eta_sq"].to(f32))
+        # (flat_precision, M16: the value block's s_v = eta_v^2 at every lag)
+        split = dict(vv=torch.zeros_like(v_inf) if config.flat_precision else v_inf, ev=p["eta_sq"].to(f32),
+                     mua=p["mu_a"].detach().to(f32))
         v_inf, eta = p["v_f_a"].to(f32), p["eta_sq_a"].to(f32).expand(B, N, H)
         s_inf = p["v_inf_a"].to(f32) + eta
     K_sq = K.to(f32).pow(2).sum(dim=(-1, -2))                                        # [B, N, H]
     b = beta * (K_sq / (config.head_dim * s_inf) + torch.log(s_inf))
+    if not config.background:   # M15, flat test s_a = eta_a^2: b_j = beta log eta_a^2 cancels the kernel's -beta log s
+        b = beta * torch.log(eta)
     z = (zeta.to(f32) if zeta is not None else torch.zeros_like(mu)).expand(B, N, H)
     win = config.windows(mu.detach()) if config.window else None          # W_h, time units
     o1, lse1, lse2 = _rel_call(q, k, v, t.to(torch.float32), mu, v_inf, eta.transpose(1, 2), beta,

@@ -784,15 +784,23 @@ for _key in ("D3.ref.sm", "K3.ref.sm"):
     # cap at L / 2 (2026-12-23): can the decay alone keep DKA-C's far keys out? At L / 2 a key at lag L has E = e^-2,
     # so training sees most of the decayed regime that a 1.5 L cap (E >= 0.51 within L) never reaches
     PRESETS.setdefault(f"{_key}.h05", dict(PRESETS[_key], dka_decay_floor=1 / (0.5 * 512)))
-# Separate address and value dynamics (2026-12-22; paper, Appendix "Block-Diagonal Dynamics and Separate Projections";
-# config.split_dynamics): the weight tests the address block (its own spread v_inf,a and noise eta_a^2, background
-# N(0, v_inf,a + eta_a^2)), the pooling uses the value block (the reference's v_inf, eta^2); decay and rotations shared
-# and fixed, as the reference's. <ref>.kv: no address forcing (the persistent-address limit, a flat test s_a = eta_a^2,
-# so a far irrelevant key stays below the prior); <ref>.kvf: the address forcing learned from ~0. Candidates for the
-# new reference (the user, 2026-12-22): against <ref> and its flat-variance ablation A5
-for _key in ("D3.ref.sm", "K3.ref.sm"):
-    PRESETS.setdefault(f"{_key}.kv", dict(PRESETS[_key], dka_split_dynamics=True))
-    PRESETS.setdefault(f"{_key}.kvf", dict(PRESETS[_key], dka_split_dynamics=True, dka_address_forcing="learned"))
+# Persistent addressing, the paper's reference since 2026-12-23 (Appendices "Block-Diagonal Dynamics and Separate
+# Projections" and "Reference and Full Models"; config.split_dynamics): the weight tests an address block with
+# mu_a = sigma_a^2 = 0 (E_a = 1, the RoPE distance |K~_j - Q~_i|^2, flat test s_a = eta_a^2) against the background
+# N(0, v_inf,a + eta_a^2), v_inf,a and eta_a^2 learned; the pooling uses the value block (mu_v = mu_h from the spectrum,
+# v_inf,v, eta_v^2); both blocks parameterized by their stationary variances (use_ss_process_noise). Otherwise the old
+# reference D3.ref.sm / K3.ref.sm (horizon caps 1.5 L / L on mu_v). Its ablations <pa>.M<n> are named by the paper's
+# numbers (2026-12-23; the old reference's A presets stay above): M15 no background (the Welsch weight on the address
+# test, no prior zeta), M16 the value block's flat variance s_v = eta_v^2 (DKA-C only: with persistent addressing the
+# key score is already flat, so both are flat), M23 the direct key model (mu_a = mu_h, a flat s_a = eta_a^2)
+_PA = dict(dka_split_dynamics=True, use_ss_process_noise=True)
+_PA_ABL = {"M15": dict(dka_background=False), "M16": dict(dka_flat_precision=True),
+           "M23": dict(dka_address_decay="shared", dka_address_lag_variance=False)}
+for _key, _ref in (("D3.pa.sm", "D3.ref.sm"), ("K3.pa.sm", "K3.ref.sm")):
+    PRESETS.setdefault(_key, dict(PRESETS[_ref], **_PA))
+    for _m, _change in _PA_ABL.items():
+        if not (_key.startswith("K3") and _m == "M16"):
+            PRESETS.setdefault(f"{_key}.{_m}", dict(PRESETS[_key], **_change))
 # Windowed exact DKA (2026-12-21): keys older than 5 horizons unobserved (the fused kernel skips them); K3.ref.sm.win
 # against K3.ref.sm decides whether the small runs switch to it (windows 3840, 3840, 1580, 500, 160, 50, 15, 5 tokens)
 PRESETS.setdefault("K3.ref.sm.win", dict(PRESETS["K3.ref.sm"], dka_window=True))
