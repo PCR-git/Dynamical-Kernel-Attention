@@ -143,7 +143,8 @@ def _gpu_check(ref, window=False):
     small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4, use_ss_process_noise=True)
     cases = [dict(), dict(dka_address_decay="shared", dka_address_lag_variance=False),       # reference, M13
              dict(dka_address_decay="shared"), dict(dka_background=False),                      # lag test, M15
-             dict(dka_key_noise="token"), dict(dka_obs_gain="free"), dict(dka_obs_gain="tied")]   # M4, M5, M7
+             dict(dka_key_noise="token"), dict(dka_obs_gain="free"), dict(dka_obs_gain="tied"),   # M4, M5, M7
+             dict(dka_prior="none")]                                                            # M18
     if ref.startswith("D3"):
         cases += [dict(dka_flat_precision=True), dict(dka_weight="relevance"),                  # M16, M1
                   dict(dka_weight="relevance", dka_relevance_prior="query", dka_obs_gain="free",
@@ -247,6 +248,41 @@ def test_fused_dka_matches_explicit_gpu():
         return
     _gpu_check("K3.ref")
     _gpu_check("K3.ref", window=True)
+
+
+def test_fused_dka_low_information_gpu():
+    """No null slot (M18) with keys of almost no weight (zeta = -15, J ~ e^-15 against 1 / v_inf ~ 1): the fused
+    kernel's J = u / Sigma (the explicit S = sum A_hat E) stays positive, where 1 / Sigma - 1 / v_inf cancelled to 0
+    in float32 and the step 0 / 0 gave NaN (K3.pa.sm.M18, 2026-12-24); output and gradients match the explicit layer."""
+    if not torch.cuda.is_available():
+        print("        (skipped: no GPU)")
+        return
+    import dataclasses
+    from dka.dka_attention import MultiheadIsotropicDKA
+    small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4)
+    torch.manual_seed(0)
+    bb = build_backbone(make_args("K3.pa.sm.M18", **small))
+    ex = next(m for m in bb.float().cuda().modules() if isinstance(m, MultiheadIsotropicDKA))
+    with torch.no_grad():
+        ex.zeta.fill_(-15.0)
+    tr = type(ex)(dataclasses.replace(ex.config, kernel="triton")).cuda()
+    tr.load_state_dict(ex.state_dict())
+    g = torch.Generator().manual_seed(7)
+    x = torch.randn(2, 200, 64, generator=g).cuda()
+    w = torch.randn(2, 200, 64, generator=g).cuda()
+    out_e, _ = ex(x)
+    out_t, _ = tr(x)
+    assert torch.isfinite(out_t).all()
+    err = (out_t - out_e).abs().max().item()
+    assert err <= 2e-3 * max(1.0, out_e.abs().max().item()), f"output: {err:.2e}"
+    (out_e * w).sum().backward()
+    (out_t * w).sum().backward()
+    for (n, pe), (_, pt) in zip(ex.named_parameters(), tr.named_parameters()):
+        if pe.grad is None:
+            continue
+        assert torch.isfinite(pt.grad).all(), n
+        err = (pt.grad - pe.grad).abs().max().item()
+        assert err <= 1e-2 * max(1.0, pe.grad.abs().max().item()), f"grad {n}: {err:.2e}"
 
 
 if __name__ == "__main__":
