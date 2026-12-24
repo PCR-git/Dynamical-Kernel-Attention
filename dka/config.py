@@ -774,11 +774,16 @@ class DKAConfig(DKACConfig):
         super().__post_init__()
         if self.tile_pool not in ("exact", "weighted"):
             raise ValueError(f"unknown tile_pool {self.tile_pool!r}")
-        if self.tile is not None and (self.tile < 1 or self.kernel != "explicit" or self.anchor != "proximal"
+        if self.tile is not None and (self.tile < 1 or self.anchor != "proximal"
                                       or self.variance not in ("chunked", "loop", "adjoint")
                                       or self.output == "filter_mean" or self.exclude_current):
-            raise ValueError("tile needs tile >= 1, kernel='explicit' (no fused tiled kernel yet), anchor='proximal', "
-                             "an exact variance ('chunked', 'loop', 'adjoint') and the proximal output")
+            raise ValueError("tile needs tile >= 1, anchor='proximal', an exact variance ('chunked', 'loop', "
+                             "'adjoint') and the proximal output")
+        if self.tile is not None and self.kernel == "triton" and (
+                self.tile not in (16, 32, 64) or self.weight != "rare_relevance" or not self.split_dynamics
+                or self.window or self.tile_pool != "exact" or self.learn_decay):
+            raise ValueError("the fused tiled kernel (dka/fused_tiled_dka.py) needs tile 16, 32 or 64, the rare "
+                             "relevance with split_dynamics, no window, tile_pool='exact' and fixed decays")
         defaults = {f.name: f.default for f in fields(DKACConfig)}
         changed = [n for n in _DKA_UNSUPPORTED if getattr(self, n) != defaults[n]]
         if changed:

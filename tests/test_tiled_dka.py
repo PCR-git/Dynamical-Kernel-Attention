@@ -168,6 +168,55 @@ def test_gradcheck():
     assert torch.autograd.gradcheck(f, (log_R, log_a))
 
 
+def test_fused_tiled_matches_explicit_gpu():
+    """The fused tiled kernel (dka/fused_tiled_dka.py) against the explicit tiled layer, float32, output and every
+    gradient: the reference (persistent addressing), M4 (token noise), M15 (no background), M18 (no null slot); tiles
+    16 and 32, regular and irregular times, a partial last tile."""
+    if not torch.cuda.is_available():
+        print("        (skipped: no GPU)")
+        return
+    import dataclasses
+    from dka.dka_attention import MultiheadIsotropicDKA
+    small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4, dka_variance="adjoint")
+    for tile in (16, 32):
+        for case in (dict(), dict(dka_key_noise="token"), dict(dka_background=False), dict(dka_prior="none")):
+            torch.manual_seed(0)
+            bb = build_backbone(make_args("K3.pa", **small, dka_tile=tile, **case))
+            ex = next(m for m in bb.float().cuda().modules() if isinstance(m, MultiheadIsotropicDKA))
+            with torch.no_grad():
+                ex.v_inf_a_raw.add_(torch.tensor([0.5, -0.3, 1.0, 0.2], device="cuda"))
+                ex.eta_a_raw.add_(torch.tensor([-0.4, 0.3, 0.1, -0.2], device="cuda"))
+                ex.sigma_raw.add_(torch.tensor([0.2, -0.6, 0.4, 0.0], device="cuda"))
+                if case.get("dka_background", True):
+                    ex.zeta.normal_(0, 0.5)
+                ex.log_tau.normal_(0, 0.3)
+                for prm in ex.parameters():
+                    if prm.dim() == 2 and prm.abs().max() == 0:
+                        prm.normal_(0, 0.05)
+            tr = type(ex)(dataclasses.replace(ex.config, kernel="triton")).cuda()
+            tr.load_state_dict(ex.state_dict())
+            g = torch.Generator().manual_seed(23)
+            N = 150
+            x = torch.randn(2, N, 64, generator=g).cuda()
+            w = torch.randn(2, N, 64, generator=g).cuda()
+            for irregular in (False, True):
+                t = torch.cumsum(0.4 + torch.rand(2, N, generator=g), 1).cuda() if irregular else None
+                ex.zero_grad()
+                tr.zero_grad()
+                out_e, _ = ex(x, t_measure=t)
+                out_t, _ = tr(x, t_measure=t)
+                (out_e * w).sum().backward()
+                (out_t * w).sum().backward()
+                what = f"tile {tile} {case} irregular={irregular}"
+                err = (out_t - out_e).abs().max().item()
+                assert err <= 2e-4 * max(1.0, out_e.abs().max().item()), f"output {what}: {err:.2e}"
+                for (n, pe), (_, pt) in zip(ex.named_parameters(), tr.named_parameters()):
+                    ge = torch.zeros_like(pe) if pe.grad is None else pe.grad
+                    gt = torch.zeros_like(pt) if pt.grad is None else pt.grad
+                    err = (gt - ge).abs().max().item()
+                    assert err <= 3e-3 * max(1.0, ge.abs().max().item()), f"grad {n} {what}: {err:.2e}"
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_")]:

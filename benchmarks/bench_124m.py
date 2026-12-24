@@ -48,6 +48,9 @@ MODELS = {                                                   # name: (preset, ov
     "dka_pa_noscan": ("D3.b1.pp1024.nl", dict(_REF, **_CAP, **_PA, attention_type="dka", _ablate=(2, 3))),
     "dka_pa_win_noscan": ("D3.b1.pp1024.nl", dict(_REF, **_CAP, **_PA, attention_type="dka", dka_window=True,
                                                   _ablate=(2, 3))),
+    # tiled DKA (dka/fused_tiled_dka.py): the exact recursion over each row's last two tiles, earlier tiles pooled
+    "dka_pa_tile32": ("D3.b1.pp1024.nl", dict(_REF, **_CAP, **_PA, attention_type="dka", dka_tile=32)),
+    "dka_pa_tile64": ("D3.b1.pp1024.nl", dict(_REF, **_CAP, **_PA, attention_type="dka", dka_tile=64)),
 }
 LENGTHS = (1024, 4096, 8192)
 TOKENS = 8192
