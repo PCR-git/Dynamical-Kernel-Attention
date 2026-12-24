@@ -202,11 +202,14 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             pos = torch.arange(i1, device=Q.device)
             e = ((pos // c.tile + 1) * c.tile - 1).clamp(max=i1 - 1)              # each key's tile's last key
             lag_e = (t[:, e] - t[:, :i1])[..., None]                             # [B|1, i1, 1]
-            eta_e = eta_sq[:, 0] if eta_sq.dim() == 4 else eta_sq                 # [B, i1, H] or [H]
-            # s_ej, the value block's variance at the lag to the tile's end (as Sigma_n), and w_ij = eta_j^2 / R_ij
-            s_e = eta_e if c.flat_precision else forcing_variance(mu, p["sigma_sq"], lag_e) + eta_e
-            log_s = torch.log(s_e)
-            log_a = torch.log(eta_sq) - log_R - (log_s if log_s.dim() == 1 else log_s[:, None])
+            drift = forcing_variance(mu, p["sigma_sq"], lag_e)[:, None]           # v_inf (1 - E_ej^2) [B|1, 1, i1, H]
+            if c.tile_pool == "exact":  # the key's noise plus the drift to t_e: a_ij = 1 / (R_ij + v_inf (1 - E_ej^2))
+                log_a = -torch.log(torch.exp(log_R) + drift)     # (drift 0 at the tile's end: no log 0; R <= e^60)
+            else:                       # DKA-C's tempered likelihood: a_ij = w_ij / s_ej, w_ij = eta_j^2 / R_ij
+                eta_e = eta_sq[:, 0] if eta_sq.dim() == 4 else eta_sq             # [B, i1, H] or [H]
+                s_e = eta_e if c.flat_precision else forcing_variance(mu, p["sigma_sq"], lag_e) + eta_e
+                log_s = torch.log(s_e)
+                log_a = torch.log(eta_sq) - log_R - (log_s if log_s.dim() == 1 else log_s[:, None])
             log_R, log_share, pooled = tiled_measurements(log_R, log_a, -mu * lag_e, c.tile, i0)
 
         # --- Row recursion and Kalman weights ---

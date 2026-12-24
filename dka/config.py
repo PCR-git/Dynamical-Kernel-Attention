@@ -764,9 +764,16 @@ class DKAConfig(DKACConfig):
     # row runs the exact recursion over its own tile and the one before and pools every earlier tile into one Kalman
     # update (Eq. block_update). None: per-token DKA. Tile 1, or a tile >= N, is per-token DKA exactly
     tile: Optional[int] = None
+    # How a pooled key's precision about the tile's last state is read (2026-12-24, the user: "exact"): "exact" = the
+    # single key's conditional, a_ij = 1 / (R_ij + v_inf (1 - E_ej^2)) (its noise plus the drift from t_j to t_e, as
+    # per-token DKA's own measurement model); "weighted" = DKA-C's tempered likelihood, a_ij = w_ij / s_ej (the
+    # comparison of Phase 2). Both are 1 / R_ij at lag 0, so tile 1 is per-token DKA either way
+    tile_pool: Literal["exact", "weighted"] = "exact"
 
     def __post_init__(self):
         super().__post_init__()
+        if self.tile_pool not in ("exact", "weighted"):
+            raise ValueError(f"unknown tile_pool {self.tile_pool!r}")
         if self.tile is not None and (self.tile < 1 or self.kernel != "explicit" or self.anchor != "proximal"
                                       or self.variance not in ("chunked", "loop", "adjoint")
                                       or self.output == "filter_mean" or self.exclude_current):
@@ -818,7 +825,8 @@ class DKAConfig(DKACConfig):
         return super().from_args(args, d_model, n_heads, head_dim, variance=getattr(args, "dka_variance", "chunked"),
                                  chunk=getattr(args, "dka_chunk", 16), anchor=getattr(args, "dka_anchor", "proximal"),
                                  exclude_current=getattr(args, "dka_exclude_current", False),
-                                 tile=getattr(args, "dka_tile", None))
+                                 tile=getattr(args, "dka_tile", None),
+                                 tile_pool=getattr(args, "dka_tile_pool", "exact"))
 
 
 # RFA ablation flags (args name -> RFA default) that have no DKA-C counterpart

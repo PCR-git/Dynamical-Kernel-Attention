@@ -1,6 +1,6 @@
 """Tiled DKA (paper, Appendix "Tiled Filtering"; DKAConfig.tile), the explicit reference. CPU, float64: tile 1 and a
 tile >= N are per-token DKA exactly (the reference DKA layer, persistent addressing, with irregular times and per-key
-noise); the weights from tiled_measurements and tiled_log_weights reproduce a direct run of Eq. block_update (the
+noise; either pooling rule); the weights from tiled_measurements and tiled_log_weights reproduce a direct run of Eq. block_update (the
 pooled updates, then the exact tail), including Sigma, the mean and u = 1 - Sigma / v_inf; the three exact recursions
 agree; gradients pass gradcheck.
 
@@ -38,20 +38,25 @@ def _layer_out(tile, N=21, variance="loop", **over):
 
 
 def test_tile_limits():
-    """tile = 1 and tile >= N give per-token DKA's output (reference layer, irregular times; also per-key noise M4)."""
+    """tile = 1 and tile >= N give per-token DKA's output (reference layer, irregular times; also per-key noise M4),
+    with either pooling rule."""
     for over in ({}, dict(dka_key_noise="token")):
         ref = _layer_out(None, **over)
-        for tile in (1, 21, 64):
-            out = _layer_out(tile, **over)
-            assert torch.allclose(out, ref, atol=1e-10, rtol=1e-9), (over, tile, (out - ref).abs().max())
+        for pool in ("exact", "weighted"):
+            for tile in (1, 21, 64):
+                out = _layer_out(tile, dka_tile_pool=pool, **over)
+                assert torch.allclose(out, ref, atol=1e-10, rtol=1e-9), (over, pool, tile, (out - ref).abs().max())
 
 
 def test_tiled_differs_in_between():
     """An intermediate tile changes the output (the pooled tiles are not the exact filter), by a small amount."""
     ref = _layer_out(None, N=40)
-    out = _layer_out(4, N=40)
-    rel = ((out - ref).norm() / ref.norm()).item()
-    assert 1e-8 < rel < 0.5, rel
+    rels = []
+    for pool in ("exact", "weighted"):
+        out = _layer_out(4, N=40, dka_tile_pool=pool)
+        rels.append(((out - ref).norm() / ref.norm()).item())
+        assert 1e-8 < rels[-1] < 0.5, (pool, rels[-1])
+    assert rels[0] != rels[1], rels
 
 
 def test_variants_agree():
@@ -62,8 +67,9 @@ def test_variants_agree():
         assert torch.allclose(out, ref, atol=1e-9, rtol=1e-8), (v, (out - ref).abs().max())
 
 
-def _direct(i, tile, t, log_w, mu, v_inf, eta_sq, V):
-    """Row i of tiled DKA by Eq. block_update as written: (Sigma, m, u)."""
+def _direct(i, tile, t, log_w, mu, v_inf, eta_sq, V, pool="exact"):
+    """Row i of tiled DKA by Eq. block_update as written: (Sigma, m, u). pool 'exact': a_j = 1 / (R_j + v_inf
+    (1 - E_ej^2)); 'weighted': a_j = w_j / s_ej, s_ej = v_inf (1 - E_ej^2) + eta^2."""
     sig, m, u, t_prev = v_inf, torch.zeros_like(V[0]), 0.0, t[0]
     q = i // tile
     for mm in range(max(q - 1, 0)):                                   # pooled tiles 0 .. q - 2
@@ -72,7 +78,10 @@ def _direct(i, tile, t, log_w, mu, v_inf, eta_sq, V):
         sm = F * F * sig + v_inf * (1 - F * F)
         js = range(mm * tile, e + 1)
         E = [math.exp(-mu * (t[e] - t[j])) for j in js]
-        a = [math.exp(log_w[j]) / (v_inf * (1 - Ej * Ej) + eta_sq) for j, Ej in zip(js, E)]
+        if pool == "exact":
+            a = [1 / (eta_sq * math.exp(-log_w[j]) + v_inf * (1 - Ej * Ej)) for j, Ej in zip(js, E)]
+        else:
+            a = [math.exp(log_w[j]) / (v_inf * (1 - Ej * Ej) + eta_sq) for j, Ej in zip(js, E)]
         S = sum(aj * Ej * Ej for aj, Ej in zip(a, E))
         xh = sum(aj * Ej * V[j] for j, aj, Ej in zip(js, a, E)) / S
         K = sm * S / (1 + sm * S)
@@ -102,19 +111,39 @@ def test_matches_direct_filter():
     pos = torch.arange(M)
     e = ((pos // tile + 1) * tile - 1).clamp(max=M - 1)
     lag_e = t[e] - t
-    s_e = v_inf * (1 - torch.exp(-2 * mu * lag_e)) + eta_sq
-    log_a = log_w - torch.log(s_e)[None, :]
-    log_Rt, log_share, pooled = tiled_measurements(log_R, log_a[None, :, :, None], (-mu * lag_e)[None, :, None], tile)
+    drift = v_inf * (1 - torch.exp(-2 * mu * lag_e))
     mu_bar, v1 = step_noise(muv, vinf, t[None])
-    log_K, log_1mK, log_Sig = row_riccati_loop(log_Rt, mu_bar, v1, vinf)
-    alpha = torch.exp(tiled_log_weights(kalman_log_weights(log_K, log_1mK), log_share, pooled, tile))[0, :, :, 0]
-    for i in range(M):
-        sig, m, u = _direct(i, tile, t.tolist(), log_w[i].tolist(), mu, v_inf, eta_sq, V)
-        assert abs(math.exp(log_Sig[0, i, 0]) - sig) < 1e-10 * v_inf, (i, math.exp(log_Sig[0, i, 0]), sig)
-        mi = (alpha[i, :, None] * E[i, :, None] * V).sum(0)
-        assert torch.allclose(mi, m, atol=1e-10), (i, mi, m)
-        ui = (alpha[i] * E[i] ** 2).sum().item()
-        assert abs(ui - u) < 1e-10 and abs(u - (1 - sig / v_inf)) < 1e-10, (i, ui, u, 1 - sig / v_inf)
+    for pool in ("exact", "weighted"):          # the layer's two rules for log a
+        if pool == "exact":
+            log_a = -torch.log(eta_sq * torch.exp(-log_w) + drift[None, :])
+        else:
+            log_a = log_w - torch.log(drift + eta_sq)[None, :]
+        log_Rt, log_share, pooled = tiled_measurements(log_R, log_a[None, :, :, None], (-mu * lag_e)[None, :, None],
+                                                       tile)
+        log_K, log_1mK, log_Sig = row_riccati_loop(log_Rt, mu_bar, v1, vinf)
+        alpha = torch.exp(tiled_log_weights(kalman_log_weights(log_K, log_1mK), log_share, pooled, tile))[0, :, :, 0]
+        for i in range(M):
+            sig, m, u = _direct(i, tile, t.tolist(), log_w[i].tolist(), mu, v_inf, eta_sq, V, pool)
+            assert abs(math.exp(log_Sig[0, i, 0]) - sig) < 1e-10 * v_inf, (pool, i, math.exp(log_Sig[0, i, 0]), sig)
+            mi = (alpha[i, :, None] * E[i, :, None] * V).sum(0)
+            assert torch.allclose(mi, m, atol=1e-10), (pool, i, mi, m)
+            ui = (alpha[i] * E[i] ** 2).sum().item()
+            assert abs(ui - u) < 1e-10 and abs(u - (1 - sig / v_inf)) < 1e-10, (pool, i, ui, u, 1 - sig / v_inf)
+
+
+def test_layer_gradients_finite():
+    """The layer's backward with tiles (exact pooling: the drift is 0 at each tile's last key) is finite, for every
+    parameter, and reaches v_inf (sigma_raw) in every head."""
+    torch.manual_seed(0)
+    args = make_args("K3.pa", **SMALL, dka_variance="adjoint", dka_tile=4)
+    attn = build_backbone(args).double().blocks[0].attn
+    x = torch.randn(2, 30, 32, dtype=torch.float64)
+    out, _ = attn(x)
+    out.pow(2).sum().backward()
+    for name, prm in attn.named_parameters():
+        if prm.grad is not None:
+            assert torch.isfinite(prm.grad).all(), name
+    assert attn.sigma_raw.grad.abs().min() > 0, "no gradient reaches v_inf (the pooled drift)"   # mu is a buffer
 
 
 def test_gradcheck():
