@@ -915,6 +915,9 @@ PRESETS.setdefault("K3.pa.sm.M18.diag", dict(PRESETS["K3.pa.sm.M18"], train_diag
 # keeping resumable checkpoints of epochs 9-11 to replay the excursion if it recurs
 for _k in ("K3.pa.sm", "K3.pa.sm.s2026"):
     PRESETS.setdefault(f"{_k}.stall", dict(PRESETS[_k], train_log_grad_norm=True, train_keep_epochs=(9, 10, 11)))
+# DKA-C capped at 1 L as DKA (2026-12-24, the user: one horizon rule for both; the 1.5 L cap was chosen on the old
+# reference, before alpha_h and persistent addressing)
+PRESETS.setdefault("D3.pa.sm.h1", dict(PRESETS["D3.pa.sm"], **_CAP_DKA))
 # The stick-breaking ladder from the new reference DKA (K3.pa.sbl<k>, as K3.ref.sbl<k>; the dot logit takes the address
 # block, zeta_h + beta_h 2 Re<Q~_i, K~_j> / (d eta_a^2) under persistent addressing)
 _step = dict(PRESETS["K3.pa"], dka_kernel="explicit")
