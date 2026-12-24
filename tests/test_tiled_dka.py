@@ -170,16 +170,17 @@ def test_gradcheck():
 
 def test_fused_tiled_matches_explicit_gpu():
     """The fused tiled kernel (dka/fused_tiled_dka.py) against the explicit tiled layer, float32, output and every
-    gradient: the reference (persistent addressing), M4 (token noise), M15 (no background), M18 (no null slot); tiles
-    16 and 32, regular and irregular times, a partial last tile."""
+    gradient: the reference (persistent addressing), M4 (token noise), M15 (no background), M18 (no null slot), a shared address decay (mu_a > 0); tiles
+    16, 32 and 64, regular and irregular times, a partial last tile."""
     if not torch.cuda.is_available():
         print("        (skipped: no GPU)")
         return
     import dataclasses
     from dka.dka_attention import MultiheadIsotropicDKA
     small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4, dka_variance="adjoint")
-    for tile in (16, 32):
-        for case in (dict(), dict(dka_key_noise="token"), dict(dka_background=False), dict(dka_prior="none")):
+    for tile in (16, 32, 64):
+        for case in (dict(), dict(dka_key_noise="token"), dict(dka_background=False), dict(dka_prior="none"),
+                     dict(dka_address_decay="shared")):        # (mu_a > 0: the general, non-persistent path)
             torch.manual_seed(0)
             bb = build_backbone(make_args("K3.pa", **small, dka_tile=tile, **case))
             ex = next(m for m in bb.float().cuda().modules() if isinstance(m, MultiheadIsotropicDKA))

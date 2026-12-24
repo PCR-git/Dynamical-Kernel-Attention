@@ -49,20 +49,31 @@ from .fused_dka import _fwd_tile, _bwd_tile, LOG2E, LOG_R_MAX, LOG_W_MAX, OMK_MI
 
 @triton.jit
 def _pool_pair(q, q_sq, t_q, zr, k, k_sq, t_k, cs, lb, ea_k, t_e, mu2, v_inf, vfa, mua2, log_eta, kappa,
-               IEEE: tl.constexpr):
+               IEEE: tl.constexpr, PERSIST: tl.constexpr):
     """A query tile against an earlier (pooled) key tile: the address residual and test, log2 R (raw and clamped),
-    the pooling weight a_ij = 1 / (R_ij + v_inf (1 - E_ej^2)) and E_ej, the decay to the tile's last key."""
+    the pooling weight a_ij = 1 / (R_ij + v_inf (1 - E_ej^2)) and E_ej, the decay to the tile's last key. PERSIST
+    (mu_a = 0 in every head, persistent addressing): E_a = 1 and s_a = eta_a,j^2, so ek is 1.0 and sv, inv_s are
+    per-key rows [1, BLOCK]."""
     if IEEE:
         s = tl.dot(q, tl.trans(k), input_precision="ieee")
     else:
         s = tl.dot(q, tl.trans(k))
-    t_ref = tl.max(t_k, 0)                       # every key precedes every row: E_a as an outer product
-    ek = tl.exp2(-mua2 * (t_q - t_ref))[:, None] * tl.exp2(-mua2 * (t_ref - t_k))[None, :]
-    r2_raw = k_sq[None, :] + ek * ek * q_sq[:, None] - 2.0 * ek * s
-    r2 = tl.maximum(r2_raw, 0.0)
-    sv = vfa * (1.0 - ek * ek) + ea_k[None, :]
-    inv_s = 1.0 / sv
-    log2_r_raw = (lb[None, :] - zr[:, None]) * LOG2E + (kappa * LOG2E) * (r2 * inv_s) + log_eta * tl.log2(sv)
+    if PERSIST:
+        ek = 1.0
+        r2_raw = k_sq[None, :] + q_sq[:, None] - 2.0 * s
+        r2 = tl.maximum(r2_raw, 0.0)
+        sv = ea_k[None, :]
+        inv_s = 1.0 / sv
+        log2_r_raw = ((lb * LOG2E + log_eta * tl.log2(ea_k))[None, :] - (zr * LOG2E)[:, None]
+                      + r2 * ((kappa * LOG2E) * inv_s))
+    else:
+        t_ref = tl.max(t_k, 0)                   # every key precedes every row: E_a as an outer product
+        ek = tl.exp2(-mua2 * (t_q - t_ref))[:, None] * tl.exp2(-mua2 * (t_ref - t_k))[None, :]
+        r2_raw = k_sq[None, :] + ek * ek * q_sq[:, None] - 2.0 * ek * s
+        r2 = tl.maximum(r2_raw, 0.0)
+        sv = vfa * (1.0 - ek * ek) + ea_k[None, :]
+        inv_s = 1.0 / sv
+        log2_r_raw = (lb[None, :] - zr[:, None]) * LOG2E + (kappa * LOG2E) * (r2 * inv_s) + log_eta * tl.log2(sv)
     lo = tl.log2(cs)[None, :] - LOG_W_MAX * LOG2E
     log2_r = tl.minimum(tl.maximum(log2_r_raw, lo), LOG_R_MAX * LOG2E)
     inv_r = tl.exp2(-log2_r)
@@ -75,7 +86,8 @@ def _pool_pair(q, q_sq, t_q, zr, k, k_sq, t_k, cs, lb, ea_k, t_e, mu2, v_inf, vf
 @triton.jit
 def _tiled_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA, KAPPA, ACC, LOGSIG, CK, CS, LB, ZR, U,
                       sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sab, sah, san, stb, H, N, NT,
-                      D2: tl.constexpr, DV: tl.constexpr, BLOCK: tl.constexpr, IEEE: tl.constexpr):
+                      D2: tl.constexpr, DV: tl.constexpr, BLOCK: tl.constexpr, IEEE: tl.constexpr,
+                      PERSIST: tl.constexpr):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -117,7 +129,7 @@ def _tiled_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA, KAPP
         f = tl.exp2(-mu2 * (t_e - t_prev))
         sm = f * f * sig + v_inf * (1.0 - f * f)
         ek, r2_raw, r2, sv, inv_s, log2_r_raw, lo, a, e_e, drift = _pool_pair(
-            q, q_sq, t_q, zr, k, k_sq, t_k, cs, lb, ea_k, t_e, mu2, v_inf, vfa, mua2, log_eta, kappa, IEEE)
+            q, q_sq, t_q, zr, k, k_sq, t_k, cs, lb, ea_k, t_e, mu2, v_inf, vfa, mua2, log_eta, kappa, IEEE, PERSIST)
         w = a * e_e[None, :]
         S = tl.sum(w * e_e[None, :], 1)
         if IEEE:
@@ -151,7 +163,8 @@ def _tiled_bwd_rows_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA,
                            DQ, DK, DVV, DQSQ, DKSQ, GPAR, CS, LB, DCS, DLB, ZR, DZR, U, DU,
                            sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sab, sah, san, stb,
                            sdkb, sdkh, sdkn, sdvb, sdvh, sdvn, H, N, NT,
-                           D2: tl.constexpr, DV: tl.constexpr, BLOCK: tl.constexpr, IEEE: tl.constexpr):
+                           D2: tl.constexpr, DV: tl.constexpr, BLOCK: tl.constexpr, IEEE: tl.constexpr,
+                           PERSIST: tl.constexpr):
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -226,7 +239,7 @@ def _tiled_bwd_rows_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA,
         f = tl.exp2(-mu2 * (t_e - t_prev))
         sm = f * f * sig_prev + v_inf * (1.0 - f * f)
         ek, r2_raw, r2, sv, inv_s, log2_r_raw, lo, a, e_e, drift = _pool_pair(
-            q, q_sq, t_q, zr, k, k_sq, t_k, cs, lb, ea_k, t_e, mu2, v_inf, vfa, mua2, log_eta, kappa, IEEE)
+            q, q_sq, t_q, zr, k, k_sq, t_k, cs, lb, ea_k, t_e, mu2, v_inf, vfa, mua2, log_eta, kappa, IEEE, PERSIST)
         vf = v.to(tl.float32)
         if IEEE:
             dp = tl.dot(g_acc, tl.trans(vf), input_precision="ieee")             # dacc_i . v_j
@@ -256,15 +269,16 @@ def _tiled_bwd_rows_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA,
 
         # the pairs: a through S and n; a = 1 / (R + drift): da / dlog R = -a (1 - a drift), da / dv_inf = -a^2 (1 - E^2)
         da = g_s[:, None] * (e_e * e_e)[None, :] + rho[:, None] * e_e[None, :] * dp
-        g_vinf += tl.sum(-da * a * a * (1.0 - e_e * e_e)[None, :], 1)
         dlogr = tl.where((log2_r_raw < LOG_R_MAX * LOG2E) & (log2_r_raw > lo) & row_ok[:, None],
                          -da * a * (1.0 - a * drift[None, :]), 0.0)
         g_x = -dlogr                                                           # dlog R / dx = -1 (the rare limit)
-        g_eta += tl.sum(-g_x * (tl.log2(sv) / LOG2E), 1)
-        g_kap += tl.sum(-g_x * (r2 * inv_s), 1)
         g_z += tl.sum(g_x, 1)
-        gs = g_x * (kappa * r2 * inv_s - log_eta) * inv_s
-        g_vfa += tl.sum(gs * (1.0 - ek * ek), 1)
+        if not PERSIST:  # (PERSIST: the per-head sums factor through per-key column sums, taken by the keys pass)
+            g_vinf += tl.sum(-da * a * a * (1.0 - e_e * e_e)[None, :], 1)
+            g_eta += tl.sum(-g_x * (tl.log2(sv) / LOG2E), 1)
+            g_kap += tl.sum(-g_x * (r2 * inv_s), 1)
+            gs = g_x * (kappa * r2 * inv_s - log_eta) * inv_s
+            g_vfa += tl.sum(gs * (1.0 - ek * ek), 1)
         dr2 = tl.where(r2_raw > 0.0, (-kappa * g_x) * inv_s, 0.0)
         dq_sq += tl.sum(dr2 * ek * ek, 1)
         ds = -2.0 * ek * dr2
@@ -288,10 +302,11 @@ def _tiled_bwd_rows_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA,
 
 @triton.jit
 def _tiled_bwd_keys_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA, KAPPA, DACC, GS, RHO,
-                           DK, DVV, DKSQ, CS, LB, DCS, DLB, ZR,
+                           DK, DVV, DKSQ, CS, LB, DCS, DLB, ZR, GPAR,
                            sqb, sqh, sqn, skb, skh, skn, svb, svh, svn, sab, sah, san, stb,
                            sdkb, sdkh, sdkn, sdvb, sdvh, sdvn, H, N, NT,
-                           D2: tl.constexpr, DV: tl.constexpr, BLOCK: tl.constexpr, IEEE: tl.constexpr):
+                           D2: tl.constexpr, DV: tl.constexpr, BLOCK: tl.constexpr, IEEE: tl.constexpr,
+                           PERSIST: tl.constexpr):
     pid_n = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -324,6 +339,8 @@ def _tiled_bwd_keys_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA,
     dk_sq = tl.zeros([BLOCK], dtype=tl.float32)
     dlb = tl.zeros([BLOCK], dtype=tl.float32)
     dcs = tl.zeros([BLOCK], dtype=tl.float32)
+    cxr = tl.zeros([BLOCK], dtype=tl.float32)    # PERSIST: column sums of g_x R^2 and of -da a^2
+    cva = tl.zeros([BLOCK], dtype=tl.float32)
     for qt in range(pid_n + 2, NT):              # the query tiles that pool this key tile
         offs_m = qt * BLOCK + tl.arange(0, BLOCK)
         row_ok = offs_m < N
@@ -337,7 +354,7 @@ def _tiled_bwd_keys_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA,
         g_s = tl.load(GS + row_idx, mask=row_ok, other=0.0)
         rho = tl.load(RHO + row_idx, mask=row_ok, other=0.0)
         ek, r2_raw, r2, sv, inv_s, log2_r_raw, lo, a, e_e, drift = _pool_pair(
-            q, q_sq, t_q, zr, k, k_sq, t_k, cs, lb, ea_k, t_e, mu2, v_inf, vfa, mua2, log_eta, kappa, IEEE)
+            q, q_sq, t_q, zr, k, k_sq, t_k, cs, lb, ea_k, t_e, mu2, v_inf, vfa, mua2, log_eta, kappa, IEEE, PERSIST)
         if IEEE:
             dp = tl.dot(g_acc, tl.trans(vf), input_precision="ieee")
         else:
@@ -352,7 +369,11 @@ def _tiled_bwd_keys_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA,
                          -da * a * (1.0 - a * drift[None, :]), 0.0)
         g_x = -dlogr
         dlb += tl.sum(dlogr, 0)
-        dcs += tl.sum(g_x * (kappa * r2 * inv_s - log_eta) * inv_s, 0)       # deta_a,j^2 (SPLIT: in DCS)
+        if PERSIST:      # s_a = eta_a,j^2 per key: deta_a,j^2 and the per-head sums from column sums (below)
+            cxr += tl.sum(g_x * r2, 0)
+            cva += tl.sum(-da * a * a, 0)
+        else:
+            dcs += tl.sum(g_x * (kappa * r2 * inv_s - log_eta) * inv_s, 0)   # deta_a,j^2 (SPLIT: in DCS)
         dr2 = tl.where(r2_raw > 0.0, (-kappa * g_x) * inv_s, 0.0)
         dk_sq += tl.sum(dr2, 0)
         ds = -2.0 * ek * dr2
@@ -361,6 +382,15 @@ def _tiled_bwd_keys_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA,
             dk += tl.dot(tl.trans(ds), qf, input_precision="ieee")
         else:
             dk += tl.dot(tl.trans(ds), qf)
+    if PERSIST:      # with cx = -dlb: deta_a,j^2 = (c cxr / s - beta cx) / s; dbeta = -sum_j cx_j log s_j;
+        cx = -dlb    # dc = -sum_j cxr_j / s_j; dv_inf = sum_j cva_j (1 - E_ej^2); dv_f,a = 0 (E_a = 1)
+        inv_sj = tl.where(col_ok, 1.0 / ea_k, 0.0)
+        dcs = (kappa * cxr * inv_sj - log_eta * cx) * inv_sj
+        e_k = tl.exp2(-mu2 * (t_e - t_k))                                     # E_ej of this key tile
+        tl.atomic_add(GPAR + bh * 6 + 1, tl.sum(tl.where(col_ok, cva * (1.0 - e_k * e_k), 0.0), 0), sem="relaxed")
+        tl.atomic_add(GPAR + bh * 6 + 2, tl.sum(tl.where(col_ok, -cx * (tl.log2(ea_k) / LOG2E), 0.0), 0),
+                      sem="relaxed")
+        tl.atomic_add(GPAR + bh * 6 + 3, tl.sum(-cxr * inv_sj, 0), sem="relaxed")
     # added to the tail's (written atomically by the rows pass, which has finished)
     dk_ptr = DK + b * sdkb + h * sdkh + offs_n[:, None] * sdkn + offs_d[None, :]
     dv_ptr = DVV + b * sdvb + h * sdvh + offs_n[:, None] * sdvn + offs_v[None, :]
@@ -437,9 +467,11 @@ def tiled_dka_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, beta, c, rel, split, ti
             q, k, v, t, q_sq, k_sq, *consts, acc, log_sig, ck, cs, lb, zr, u,
             q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
             v.stride(0), v.stride(1), v.stride(2), acc.stride(0), acc.stride(1), acc.stride(2), t.stride(0), H, N, nt,
-            D2=D2, DV=DV, BLOCK=tile, IEEE=q.dtype == torch.float32, num_warps=cfg[0], num_stages=cfg[1])
+            D2=D2, DV=DV, BLOCK=tile, IEEE=q.dtype == torch.float32, PERSIST=persist, num_warps=cfg[0],
+            num_stages=cfg[1])
 
-    run(_tuned(("fwd", N, D2, DV, q.dtype, B * H, tile, torch.cuda.get_device_name(q.device)), run))
+    persist = bool((split[2] == 0).all())
+    run(_tuned(("fwd", N, D2, DV, q.dtype, B * H, tile, torch.cuda.get_device_name(q.device), persist), run))
     return acc, log_sig, ck, u
 
 
@@ -460,8 +492,9 @@ def tiled_dka_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, beta, c, rel, split, t
     du = du.to(torch.float32).contiguous()
     strides = (q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
                v.stride(0), v.stride(1), v.stride(2), acc.stride(0), acc.stride(1), acc.stride(2), t.stride(0))
-    meta = dict(D2=D2, DV=DV, BLOCK=tile, IEEE=q.dtype == torch.float32)
-    dev_key = (N, D2, DV, q.dtype, B * H, tile, torch.cuda.get_device_name(q.device))
+    persist = bool((split[2] == 0).all())
+    meta = dict(D2=D2, DV=DV, BLOCK=tile, IEEE=q.dtype == torch.float32, PERSIST=persist)
+    dev_key = (N, D2, DV, q.dtype, B * H, tile, torch.cuda.get_device_name(q.device), persist)
 
     def rows(cfg):
         out = dict(dq=torch.empty(B, H, N, D2, device=q.device, dtype=torch.float32),
@@ -473,8 +506,8 @@ def tiled_dka_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, beta, c, rel, split, t
                    dcs=torch.zeros(B, H, N, device=q.device, dtype=torch.float32),
                    dlb=torch.zeros(B, H, N, device=q.device, dtype=torch.float32),
                    dzr=torch.empty(B, H, N, device=q.device, dtype=torch.float32),
-                   gs=torch.zeros(B, H, N, nt, device=q.device, dtype=torch.float32),
-                   rho=torch.zeros(B, H, N, nt, device=q.device, dtype=torch.float32))
+                   gs=torch.empty(B, H, N, nt, device=q.device, dtype=torch.float32),     # (every entry read
+                   rho=torch.empty(B, H, N, nt, device=q.device, dtype=torch.float32))    # is written)
         o = out
         _tiled_bwd_rows_kernel[(nt, B * H)](
             q, k, v, t, q_sq, k_sq, *consts, acc, dacc, dlog_sig, ckpt, o["gs"], o["rho"], o["dq"], o["dk"], o["dv"],
@@ -486,7 +519,7 @@ def tiled_dka_backward(q, k, v, t, q_sq, k_sq, mu, v_inf, beta, c, rel, split, t
     def keys(cfg, o):
         _tiled_bwd_keys_kernel[(nt, B * H)](
             q, k, v, t, q_sq, k_sq, *consts, dacc, o["gs"], o["rho"], o["dk"], o["dv"], o["dk_sq"], cs, lb, o["dcs"],
-            o["dlb"], zr, *strides, o["dk"].stride(0), o["dk"].stride(1), o["dk"].stride(2), o["dv"].stride(0),
+            o["dlb"], zr, o["gpar"], *strides, o["dk"].stride(0), o["dk"].stride(1), o["dk"].stride(2), o["dv"].stride(0),
             o["dv"].stride(1), o["dv"].stride(2), H, N, nt, **meta, num_warps=cfg[0], num_stages=cfg[1])
 
     cfg_r = _tuned(("rows",) + dev_key, rows)
