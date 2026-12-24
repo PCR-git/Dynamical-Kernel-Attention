@@ -910,6 +910,11 @@ for _key, _ref, _cap in (("D3.pa", "D3.ref", _CAP), ("K3.pa", "K3.ref", _CAP_DKA
         PRESETS.setdefault(f"{_key}.sm.s{_seed}", dict(PRESETS[f"{_key}.sm"], train_seed=_seed))
 # K3.pa.sm.M18 (no null slot) went non-finite at step ~6860 of epoch 1 (2026-12-24): replay it with the diagnosis on
 PRESETS.setdefault("K3.pa.sm.M18.diag", dict(PRESETS["K3.pa.sm.M18"], train_diagnose=True, train_stop_after=8000))
+# K3.pa.sm (seed 2025) and .s2026 had a transient loss excursion in epochs 10-11 that s2027 did not (2026-12-24), all
+# on the fused kernel before 8842194: rerun both seeds on the fixed kernel, logging every step's gradient norm and
+# keeping resumable checkpoints of epochs 9-11 to replay the excursion if it recurs
+for _k in ("K3.pa.sm", "K3.pa.sm.s2026"):
+    PRESETS.setdefault(f"{_k}.stall", dict(PRESETS[_k], train_log_grad_norm=True, train_keep_epochs=(9, 10, 11)))
 # The stick-breaking ladder from the new reference DKA (K3.pa.sbl<k>, as K3.ref.sbl<k>; the dot logit takes the address
 # block, zeta_h + beta_h 2 Re<Q~_i, K~_j> / (d eta_a^2) under persistent addressing)
 _step = dict(PRESETS["K3.pa"], dka_kernel="explicit")

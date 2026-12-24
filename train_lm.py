@@ -22,6 +22,7 @@ import ast
 import datetime
 import glob
 import os
+import shutil
 import sys
 import time
 
@@ -253,6 +254,8 @@ def main():
             torch.save({**ckpt, "optimizer_state_dict": optimizer.state_dict(),
                         "scheduler_state_dict": scheduler.state_dict()}, resume_path + ".tmp")
             os.replace(resume_path + ".tmp", resume_path)
+            if epoch + 1 in getattr(args, "train_keep_epochs", ()):   # a resumable copy kept past the run's end
+                shutil.copyfile(resume_path, os.path.join(run_dir, f"keep_epoch_{epoch + 1}.pt"))
         elif os.path.exists(resume_path):
             os.remove(resume_path)
         plot_training_progress_lm(history, epoch, run_dir)

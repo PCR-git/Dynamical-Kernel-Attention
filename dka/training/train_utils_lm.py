@@ -57,6 +57,7 @@ def single_epoch_lm(model, train_loader, history, optimizer, args, scheduler=Non
     optimizer.zero_grad()
     bad = 0                                         # consecutive non-finite losses
     diagnose = getattr(args, "train_diagnose", False)
+    log_grad_norm = diagnose or getattr(args, "train_log_grad_norm", False)   # every step's gradient norm (cheap)
     stop_after = getattr(args, "train_stop_after", None)
     if diagnose:
         log_every = 1
@@ -79,8 +80,9 @@ def single_epoch_lm(model, train_loader, history, optimizer, args, scheduler=Non
                 g_decay = torch.sqrt(sum(p.grad.float().pow(2).sum() for p in decay if p.grad is not None)).item() \
                     if decay else float("nan")
             grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            if diagnose:
+            if log_grad_norm:
                 history.setdefault("grad_norm", []).append(grad_norm.item())
+            if diagnose:
                 history.setdefault("grad_norm_decay", []).append(g_decay)
                 if not (math.isfinite(loss.item()) and math.isfinite(grad_norm.item())):
                     path = os.path.join(getattr(args, "run_dir", "."), "diagnose_dump.pt")
