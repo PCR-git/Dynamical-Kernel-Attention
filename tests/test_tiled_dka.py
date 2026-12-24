@@ -170,13 +170,16 @@ def test_gradcheck():
 
 def test_fused_tiled_matches_explicit_gpu():
     """The fused tiled kernel (dka/fused_tiled_dka.py) against the explicit tiled layer, float32, output and every
-    gradient: the reference (persistent addressing), M4 (token noise), M15 (no background), M18 (no null slot), a shared address decay (mu_a > 0); tiles
-    16, 32 and 64, regular and irregular times, a partial last tile."""
+    gradient: the reference (persistent addressing), M4 (token noise), M15 (no background), M18 (no null slot), a
+    shared address decay (mu_a > 0); tiles 16, 32 and 64, blocks of 1, 2 and 4 tiles of query rows (up to 128 rows),
+    regular and irregular times, a partial last tile."""
     if not torch.cuda.is_available():
         print("        (skipped: no GPU)")
         return
     import dataclasses
+    import dka.fused_tiled_dka as ft
     from dka.dka_attention import MultiheadIsotropicDKA
+    configs = ft._configs
     small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4, dka_variance="adjoint")
     for tile in (16, 32, 64):
         for case in (dict(), dict(dka_key_noise="token"), dict(dka_background=False), dict(dka_prior="none"),
@@ -203,19 +206,27 @@ def test_fused_tiled_matches_explicit_gpu():
             for irregular in (False, True):
                 t = torch.cumsum(0.4 + torch.rand(2, N, generator=g), 1).cuda() if irregular else None
                 ex.zero_grad()
-                tr.zero_grad()
                 out_e, _ = ex(x, t_measure=t)
-                out_t, _ = tr(x, t_measure=t)
                 (out_e * w).sum().backward()
-                (out_t * w).sum().backward()
-                what = f"tile {tile} {case} irregular={irregular}"
-                err = (out_t - out_e).abs().max().item()
-                assert err <= 2e-4 * max(1.0, out_e.abs().max().item()), f"output {what}: {err:.2e}"
-                for (n, pe), (_, pt) in zip(ex.named_parameters(), tr.named_parameters()):
-                    ge = torch.zeros_like(pe) if pe.grad is None else pe.grad
-                    gt = torch.zeros_like(pt) if pt.grad is None else pt.grad
-                    err = (gt - ge).abs().max().item()
-                    assert err <= 3e-3 * max(1.0, ge.abs().max().item()), f"grad {n} {what}: {err:.2e}"
+                for rr in (1, 2, 4):           # R tiles per block of query rows (every block shape the tuner tries)
+                    if rr * tile > 128:
+                        continue
+                    ft._TUNED.clear()
+                    ft._configs = lambda tile_, rr=rr: [(rr, 4, 2)]
+                    tr.zero_grad()
+                    try:
+                        out_t, _ = tr(x, t_measure=t)
+                        (out_t * w).sum().backward()
+                    finally:
+                        ft._configs, _ = configs, ft._TUNED.clear()
+                    what = f"tile {tile} R={rr} {case} irregular={irregular}"
+                    err = (out_t - out_e).abs().max().item()
+                    assert err <= 2e-4 * max(1.0, out_e.abs().max().item()), f"output {what}: {err:.2e}"
+                    for (n, pe), (_, pt) in zip(ex.named_parameters(), tr.named_parameters()):
+                        ge = torch.zeros_like(pe) if pe.grad is None else pe.grad
+                        gt = torch.zeros_like(pt) if pt.grad is None else pt.grad
+                        err = (gt - ge).abs().max().item()
+                        assert err <= 3e-3 * max(1.0, ge.abs().max().item()), f"grad {n} {what}: {err:.2e}"
 
 
 if __name__ == "__main__":
