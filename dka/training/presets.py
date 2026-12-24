@@ -908,6 +908,8 @@ for _key, _ref, _cap in (("D3.pa", "D3.ref", _CAP), ("K3.pa", "K3.ref", _CAP_DKA
         PRESETS.setdefault(f"{_key}.sm.{_m}", dict(PRESETS[f"{_key}.sm"], **_change))
     for _seed in (2026, 2027):                                       # Table "extrapolation": seeds 2025-2027
         PRESETS.setdefault(f"{_key}.sm.s{_seed}", dict(PRESETS[f"{_key}.sm"], train_seed=_seed))
+# K3.pa.sm.M18 (no null slot) went non-finite at step ~6860 of epoch 1 (2026-12-24): replay it with the diagnosis on
+PRESETS.setdefault("K3.pa.sm.M18.diag", dict(PRESETS["K3.pa.sm.M18"], train_diagnose=True, train_stop_after=8000))
 # The stick-breaking ladder from the new reference DKA (K3.pa.sbl<k>, as K3.ref.sbl<k>; the dot logit takes the address
 # block, zeta_h + beta_h 2 Re<Q~_i, K~_j> / (d eta_a^2) under persistent addressing)
 _step = dict(PRESETS["K3.pa"], dka_kernel="explicit")
