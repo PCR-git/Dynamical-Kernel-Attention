@@ -1,0 +1,24 @@
+
+== N = 1024, batch 32 x 12 heads x 64 channels (bf16)
+softmax: fwd 1.04 ms, fwd+bwd 5.53 ms
+DKA: fwd 2.78 ms, bwd 12.13 ms, fwd+bwd 14.91 ms (2.70x softmax)
+  forward without the variance scan: 2.56 ms (scan 0.22 ms = 8% of the forward)
+  forward without scan and cumulative sum: 1.84 ms
+  backward without the recomputed variance scan: 11.98 ms (saves 0.15 ms = 1% of the backward, 1% of fwd+bwd)
+  backward without the adjoint reverse scan: 10.25 ms (saves 1.89 ms = 16% of the backward, 13% of fwd+bwd)
+  backward without the atomic additions: 10.32 ms (saves 1.81 ms = 15% of the backward, 12% of fwd+bwd)
+  backward without the all three: 7.86 ms (saves 4.27 ms = 35% of the backward, 29% of fwd+bwd)
+  layer dkac_pa: fwd 13.12 ms, fwd+bwd 42.22 ms, bwd 29.10 ms
+  layer dka_pa: fwd 15.46 ms, fwd+bwd 53.47 ms, bwd 38.01 ms
+
+== N = 8192, batch 4 x 12 heads x 64 channels (bf16)
+softmax: fwd 7.67 ms, fwd+bwd 36.45 ms
+DKA: fwd 18.92 ms, bwd 77.40 ms, fwd+bwd 96.33 ms (2.64x softmax)
+  forward without the variance scan: 14.90 ms (scan 4.02 ms = 21% of the forward)
+  forward without scan and cumulative sum: 11.99 ms
+  backward without the recomputed variance scan: 75.78 ms (saves 1.62 ms = 2% of the backward, 2% of fwd+bwd)
+  backward without the adjoint reverse scan: 61.87 ms (saves 15.53 ms = 20% of the backward, 16% of fwd+bwd)
+  backward without the atomic additions: 62.80 ms (saves 14.60 ms = 19% of the backward, 15% of fwd+bwd)
+  backward without the all three: 41.61 ms (saves 35.79 ms = 46% of the backward, 37% of fwd+bwd)
+  layer dkac_pa: fwd 20.45 ms, fwd+bwd 74.24 ms, bwd 53.78 ms
+  layer dka_pa: fwd 32.04 ms, fwd+bwd 137.24 ms, bwd 105.19 ms
