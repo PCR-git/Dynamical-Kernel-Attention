@@ -285,6 +285,43 @@ def test_fused_dka_low_information_gpu():
         assert err <= 1e-2 * max(1.0, pe.grad.abs().max().item()), f"grad {n}: {err:.2e}"
 
 
+def test_fused_dka_gain_near_one_gpu():
+    """A copy-previous-token head (K3.pa.sm, the fastest head: eta_v = 0.02, zeta = 6, v_inf = 5, so 1 - K ~ 1e-7, at
+    float32's resolution): the fused kernel's 1 - K = 1 / (1 + Sigma^- / R) and its adjoint without the terms
+    ~ K / (1 - K) give the explicit layer's gradients. With 1 - K = 1 - Sigma / R the backward gave this head's v_inf a
+    gradient ~1e4 times too large, which took K3.pa.sm's training off course (2026-12-25)."""
+    if not torch.cuda.is_available():
+        print("        (skipped: no GPU)")
+        return
+    import dataclasses
+    from dka.dka_attention import MultiheadIsotropicDKA
+    small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4)
+    torch.manual_seed(0)
+    bb = build_backbone(make_args("K3.pa.sm", **small))
+    ex = next(m for m in bb.float().cuda().modules() if isinstance(m, MultiheadIsotropicDKA))
+    h = int(ex.mu.argmax())                                    # the fastest head
+    with torch.no_grad():
+        ex.zeta[h] = 6.0
+        ex.eta_raw[h] = inv_softplus(torch.tensor(0.02))
+        ex.sigma_raw[h] = inv_softplus(torch.tensor(5.0))
+    tr = type(ex)(dataclasses.replace(ex.config, kernel="triton")).cuda()
+    tr.load_state_dict(ex.state_dict())
+    g = torch.Generator().manual_seed(7)
+    x = torch.randn(2, 200, 64, generator=g).cuda()
+    w = torch.randn(2, 200, 64, generator=g).cuda()
+    out_e, _ = ex(x)
+    out_t, _ = tr(x)
+    err = (out_t - out_e).abs().max().item()
+    assert err <= 2e-3 * max(1.0, out_e.abs().max().item()), f"output: {err:.2e}"
+    (out_e * w).sum().backward()
+    (out_t * w).sum().backward()
+    for (n, pe), (_, pt) in zip(ex.named_parameters(), tr.named_parameters()):
+        if pe.grad is None:
+            continue
+        assert torch.isfinite(pt.grad).all(), n
+        err = (pt.grad - pe.grad).abs().max().item()
+        assert err <= 1e-2 * max(1.0, pe.grad.abs().max().item()), f"grad {n}: {err:.2e} (scale {pe.grad.abs().max():.2e})"
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_")]:

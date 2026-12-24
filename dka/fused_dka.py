@@ -41,6 +41,21 @@ def _moebius_combine(a1, b1, c1, a2, b2, c2):
 
 
 @triton.jit
+def _prev_combine(l1, s1, f1, l2, s2, f2):
+    """Segments (last value, the value before it, has two or more): the concatenation's. As an associative scan from
+    (v_j, fill, 0) it gives each column the previous column's value (the fill at the first); reversed, the next's."""
+    return l2, tl.where(f2 > 0.0, s2, l1), f1 * 0.0 + 1.0
+
+
+@triton.jit
+def _shift(v, fill, REVERSE: tl.constexpr):
+    """v [M, N] shifted by one column along N: v[:, j - 1] (REVERSE: v[:, j + 1]), fill [M] at the edge; exact."""
+    _, out, _ = tl.associative_scan((v, tl.zeros_like(v) + fill[:, None], tl.zeros_like(v)), 1, _prev_combine,
+                                    reverse=REVERSE)
+    return out
+
+
+@triton.jit
 def _fwd_tile(acc, sig, u, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, k_base, v_base, kn_base, t_base,
               skn, svn, N, mu, v_inf, vfa, ea, mua, log_eta, kappa, CS, LB, zr, win,
               D2: tl.constexpr, DV: tl.constexpr, BLOCK_N: tl.constexpr, MASK: tl.constexpr, IEEE: tl.constexpr,
@@ -147,8 +162,8 @@ def _fwd_tile(acc, sig, u, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, 
         inv_r = tl.exp2(-log2_r)                                                    # 1 / R (one exp per pair)
 
         # the tile's posterior variances: prefix composites of the key maps, applied to the entering variance
-        rho = libdevice.fast_dividef(inv_r, v1[None, :] * inv_r + 1.0)             # 1 / (v1 + R)
-        one_m = 1.0 - v1[None, :] * rho
+        one_m = 1.0 / (v1[None, :] * inv_r + 1.0)                                  # R / (v1 + R), no cancellation
+        rho = inv_r * one_m                                                         # 1 / (v1 + R)
         a = mb[None, :] * one_m
         b = v1[None, :] * one_m
         c = mb[None, :] * rho
@@ -158,8 +173,15 @@ def _fwd_tile(acc, sig, u, ck_ptr, q, q_sq, t_q, offs_m, start_n, K, V, KSQ, T, 
 
         # gains, and the weights of the values: K_c times e^{D_e - D_c}, D the in-tile cumulative sums of
         # ell = log(1 - K) - mu dt, here in base 2 (lg2 and ex2 are single instructions); 1 - K floored at OMK_MIN
-        kg = sigma * inv_r
-        ell = tl.log2(tl.maximum(1.0 - kg, OMK_MIN)) - mu2 * dt[None, :]
+        # 1 - K = R / (Sigma^- + R) = 1 / (1 + Sigma^- / R), Sigma^- = mu_bar Sigma_{c-1} + v1 from the previous key's
+        # posterior: 1 - Sigma / R cancels in float32 when K -> 1 (2026-12-25: a copy-previous-token head with
+        # 1 - K ~ 1e-7 gave the backward's v_inf gradient ~1e2 instead of ~1e-2, and blew up K3.pa.sm's training)
+        sm = mb[None, :] * _shift(sigma, sig, False) + v1[None, :]
+        xr = sm * inv_r
+        omk = 1.0 / (1.0 + xr)
+        kg = xr * omk
+        sigma = sm * omk
+        ell = tl.log2(tl.maximum(omk, OMK_MIN)) - mu2 * dt[None, :]
     if MASK:
         ell = tl.where(valid, ell, 0.0)
     if ABLATE < 2:
@@ -378,13 +400,15 @@ def dka_fused_forward(q, k, v, t, q_sq, k_sq, mu, v_inf, log_eta_sq, kappa, conf
 # (so alpha E = K 2^{r + D_e - D_c}); suf, the sum over the later tiles of G = (dacc . v) alpha E; and lam_in, the
 # gradient of the variance at the tile's last key from the later keys. In a tile:
 #   d ell_c   = sum_{j < c} G = (Gtot - suf - sum_tile G) + (in-tile exclusive prefix of G),  Gtot = dacc . acc
-#   direct_c  = dL/dSigma_c held fixed elsewhere = G / Sigma - d ell K / (Sigma (1 - K))  (+ dlogSig / Sigma at i)
-#   m_c       = f'_c lam_c, f' = mu_bar (1 - K)^2, by the reverse affine scan m_c = f'_c m_{c+1} + f'_c direct_c from
-#               m = lam_in after the tile's last key (0 after a row's own key), so lam_c = m_c / f'_c (f' >= mu_bar
-#               (eta^2 / (v_inf + eta^2))^2 > 0) and the carry to the left is m at the tile's first key
-#   dlog R    = -G + d ell K / (1 - K) + lam K Sigma;   dSigma^- = lam (1 - K)^2
-#   mu, v_inf through mu_bar, v1:  dmu += -2 dt dSigma^- (Sigma^- - v_inf), dv_inf += dSigma^- (1 - mu_bar), with
-#               Sigma^- = Sigma / (1 - K) (no previous column needed); the initial variance v_inf takes the final carry
+#   Sigma^-_c = mu_bar Sigma_{c-1} + v1 (Sigma_{c-1} the previous column, by a shift), 1 - K = 1 / (1 + Sigma^- / R):
+#               no cancellation as K -> 1 (1 - Sigma / R and the terms ~ K / (1 - K) below lose every digit there)
+#   direct_c  = ((G + dlogSig [own key]) (1 - K) - d ell K) / Sigma^-, the key's own share of dL/dSigma^-_c
+#   m_c       = dL/dSigma_{c-1} from key c on, by the reverse affine scan m_c = f'_c m_{c+1} + mu_bar direct_c,
+#               f' = mu_bar (1 - K)^2, from m = lam_in after the tile's last key (0 after a row's own key); the carry
+#               to the left is m at the tile's first key, and lam'_c = m_{c+1} (a shift) is dL/dSigma_c from later keys
+#   dSigma^-  = direct + lam' (1 - K)^2;   dlog R = -G (1 - K) + (d ell + dlogSig [own key] + lam' Sigma) K
+#   mu, v_inf through mu_bar, v1:  dmu += -2 dt dSigma^- (Sigma^- - v_inf), dv_inf += dSigma^- (1 - mu_bar); the
+#               initial variance v_inf takes the final carry
 # then through log R = log eta^2 + kappa R^2 and R^2 = |k|^2 + E^2 |q|^2 - 2 E s as in DKA-C's backward. dq is kept
 # in registers; dk, dv, d|k|^2 and the per-(batch, head) scalars are added atomically (float32, relaxed: a sum needs
 # no ordering, and acquire-release atomics fence memory at every add).
@@ -490,16 +514,19 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap
             log2_r_lo = -3.0e38
         log2_r = tl.where(valid, tl.minimum(tl.maximum(log2_r_raw, log2_r_lo), LOG_R_MAX * LOG2E), LOG_R_MAX * LOG2E)
         inv_r = tl.exp2(-log2_r)
-        rho = libdevice.fast_dividef(inv_r, v1[None, :] * inv_r + 1.0)
-        one_m = 1.0 - v1[None, :] * rho
+        one_m = 1.0 / (v1[None, :] * inv_r + 1.0)
+        rho = inv_r * one_m
         a = mb[None, :] * one_m
         b = v1[None, :] * one_m
         c = mb[None, :] * rho
         if ABLATE & 1 == 0:           # (ABLATE, benchmarking only: bit 1 skips this scan, 2 the adjoint's, 4 the atomics)
             a, b, c = tl.associative_scan((a, b, c), 1, _moebius_combine)
         sigma = libdevice.fast_dividef(a * sig_in[:, None] + b, c * sig_in[:, None] + 1.0)
-        kg = sigma * inv_r
-        omk_raw = 1.0 - kg
+        sm = mb[None, :] * _shift(sigma, sig_in, False) + v1[None, :]           # Sigma^- (as the forward)
+        xr = sm * inv_r
+        omk_raw = 1.0 / (1.0 + xr)
+        kg = xr * omk_raw
+        sigma = sm * omk_raw
         omk = tl.maximum(omk_raw, OMK_MIN)                                          # as the forward (OMK_MIN)
         ell = tl.where(valid, tl.log2(omk) - mu2 * dt[None, :], 0.0)
     d = tl.cumsum(ell, 1)
@@ -535,26 +562,31 @@ def _bwd_tile(dq, dq_sq, r, suf, lam_in, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap
             g_mu -= tl.sum(ds * s * lag, 1)
     else:
         # --- the adjoint of the variance recursion ---
+        # In terms of the later keys' share lam' = m_{c+1} = dL/dSigma_c through Sigma_{c+1} (the next column of the
+        # reverse scan), without the terms ~ K / (1 - K) that cancel in pairs (and without dividing by (1 - K)^2):
+        #   dL/dSigma^-_c = (G (1 - K) - d ell K + dls (1 - K) [own key]) / Sigma^- + lam' (1 - K)^2,
+        #   dL/dlog R_c   = -G (1 - K) + d ell K + dls K [own key] + lam' K Sigma_c,
+        # with d ell dropped where 1 - K is floored (as the forward's constant log(1 - K) there)
         own = (offs_n[None, :] == offs_m[:, None]) & valid
-        inv_sigma = libdevice.fast_dividef(1.0, sigma)
-        k_omk = tl.where(omk_raw > OMK_MIN, libdevice.fast_dividef(kg, omk), 0.0)  # K / (1 - K); 0 where floored
-        direct = (G - g_ell * k_omk + tl.where(own, dls[:, None], 0.0)) * inv_sigma
-        fp = mb[None, :] * omk * omk
-        sa = tl.where(seen, fp, 0.0)
-        sb = tl.where(seen, fp * direct, 0.0)
+        g_ell_k = tl.where(omk_raw > OMK_MIN, g_ell, 0.0)
+        g_own = tl.where(own, dls[:, None], 0.0)
+        direct = libdevice.fast_dividef((G + g_own) * omk_raw - g_ell_k * kg, sm)   # the key's own share of dSigma^-
+        o2 = omk_raw * omk_raw
+        sa = tl.where(seen, mb[None, :] * o2, 0.0)
+        sb = tl.where(seen, mb[None, :] * direct, 0.0)
         if ABLATE & 2 == 0:
             sa, sb = tl.associative_scan((sa, sb), 1, _affine_combine, reverse=True)
-        m = sa * lam_in[:, None] + sb                                               # f'_c lam_c
-        lam = tl.where(seen, libdevice.fast_dividef(m, fp), 0.0)
+        m = sa * lam_in[:, None] + sb                                               # dL/dSigma_{c-1} from key c on
+        lam_next = tl.where(seen, _shift(m, lam_in, True), 0.0)                     # lam' = m_{c+1}
         lam_out = tl.sum(tl.where(offs_n[None, :] == start_n, m, 0.0), 1)            # the carry to the left
-        dsm = lam * omk * omk                                                       # dL/dSigma^-
+        dsm = tl.where(seen, direct + lam_next * o2, 0.0)                           # dL/dSigma^-
         if NEED_MU:
-            g_mu += tl.sum(-2.0 * dt[None, :] * dsm * (libdevice.fast_dividef(sigma, omk) - v_inf), 1)
+            g_mu += tl.sum(-2.0 * dt[None, :] * dsm * (sm - v_inf), 1)
         g_vinf += tl.sum(dsm * (1.0 - mb[None, :]), 1)
 
         # --- through log R = log eta^2 + kappa R^2 (unclamped), R^2 = |k|^2 + E^2 |q|^2 - 2 E s (positive) ---
         dlogr = tl.where(valid & (log2_r_raw < LOG_R_MAX * LOG2E) & (log2_r_raw > log2_r_lo),
-                         -G + g_ell * k_omk + lam * kg * sigma, 0.0)
+                         -G * omk_raw + (g_ell_k + g_own + lam_next * sigma) * kg, 0.0)
         if REL:      # through x (G_x = dL/dx): g_eta, g_kap carry dbeta, dc; per key dlb_j and deta_j (in DCS)
             if SIG:                                  # dlogR / dx = -sigmoid(-x) = -1 / (1 + 2^x2)
                 g_x = -dlogr / (1.0 + tl.exp2(x2))

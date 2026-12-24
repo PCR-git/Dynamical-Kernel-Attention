@@ -217,6 +217,10 @@ def test_fused_tiled_matches_explicit_gpu():
                     try:
                         out_t, _ = tr(x, t_measure=t)
                         (out_t * w).sum().backward()
+                    except RuntimeError as err:        # (128 rows of tile 64 exceed shared memory in float32)
+                        if "no tiled DKA configuration fits" in str(err):
+                            continue
+                        raise
                     finally:
                         ft._configs, _ = configs, ft._TUNED.clear()
                     what = f"tile {tile} R={rr} {case} irregular={irregular}"
