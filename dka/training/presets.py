@@ -895,8 +895,8 @@ _PA_ABL = {
     "M22": dict(use_SC_RoPE=False, dka_decay_init="alibi"),                     # ALiBi's decays, full spectrum
 }
 _PA_DKAC = [m for m in _PA_ABL if m != "M14"]
-_PA_DKA = ["M6", "M7", "M8", "M12", "M14", "M15", "M18"]        # the table's starred rows (M16 has no DKA form)
-_PA_TASK_ABL = ("M7", "M14", "M15")    # the ablations the task tables report
+_PA_DKA = ["M4", "M6", "M7", "M8", "M12", "M14", "M15", "M18"]  # the table's starred rows (M16 has no DKA form)
+_PA_TASK_ABL = ("M4", "M7", "M14", "M15")    # the ablations the task tables report (M4: content-dependent eta_j)
 _PA_DKA_EXPL = {"M7": _EXPL}            # DKA's fused kernel has the rare limit only (M7: the sigmoid relevance)
 for _key, _ref, _cap in (("D3.pa", "D3.ref", _CAP), ("K3.pa", "K3.ref", _CAP_DKA)):
     PRESETS.setdefault(_key, dict(PRESETS[_ref], **_PA))
@@ -921,13 +921,13 @@ _PA_SBL = tuple(f"K3.pa.sbl{_k}" for _k in range(1, len(_SB_LADDER) + 1))
 # The tasks for the new reference: S1 .trk2, S2 .ovw, S3 .trk3 (Table "synthetic": DKA, M15, M14, M7; DKA-C, M15, M7),
 # S4 .pi and S5 .a5.d<k> (Table "state": DKA, M14, DKA-C), PhysioNet .pn (Table "physionet_full": DKA-C, DKA, M14, M7)
 # and USHCN .us (DKA-C, DKA); the ladder's rungs on S1-S5 as before
-_PA_SYN = ("K3.pa", "K3.pa.M15", "K3.pa.M14", "K3.pa.M7", "D3.pa", "D3.pa.M15", "D3.pa.M7")
+_PA_SYN = ("K3.pa", "K3.pa.M15", "K3.pa.M14", "K3.pa.M7", "K3.pa.M4", "D3.pa", "D3.pa.M15", "D3.pa.M7", "D3.pa.M4")
 for _base in _PA_SYN + _PA_SBL:
     PRESETS.setdefault(f"{_base}.trk2", dict(PRESETS[_base], **dict(_TRK, **_ARCH, track_task=_TRK_PILOT["burst"])))
     PRESETS.setdefault(f"{_base}.trk3", dict(PRESETS[_base], **_TRK3))
     PRESETS.setdefault(f"{_base}.ovw", dict(PRESETS[_base], **dict(_TRK, **_ARCH, track_kind="overwrite",
                                                                    track_task={})))
-for _base in ("K3.pa", "K3.pa.M14", "D3.pa") + _PA_SBL:
+for _base in ("K3.pa", "K3.pa.M14", "K3.pa.M4", "D3.pa", "D3.pa.M4") + _PA_SBL:
     for _depth in (1, 2, 3, 4):
         PRESETS.setdefault(f"{_base}.a5.d{_depth}", dict(PRESETS[_base], **dict(
             _STATE, state_kind="a5", num_blocks=_depth, seq_len=64, train_batch_size=64, state_steps=15000,
@@ -935,11 +935,11 @@ for _base in ("K3.pa", "K3.pa.M14", "D3.pa") + _PA_SBL:
     PRESETS.setdefault(f"{_base}.pi", dict(PRESETS[_base], **dict(
         _STATE, state_kind="pi", train_batch_size=32, state_steps=8000,
         state_eval_updates=(1, 2, 4, 8, 16, 32, 64, 128), state_eval_seqs=256, state_eval_batch=8)))
-for _base in ("D3.pa", "K3.pa", "K3.pa.M14", "K3.pa.M7"):
+for _base in ("D3.pa", "K3.pa", "K3.pa.M14", "K3.pa.M7", "D3.pa.M4", "K3.pa.M4"):
     _micro = dict(p12_micro_batch=4) if PRESETS[_base].get("dka_kernel") == "explicit" else {}
     PRESETS.setdefault(f"{_base}.pn", dict(PRESETS[_base], **_PN, **_micro))
     PRESETS.setdefault(f"{_base}.pnp", dict(PRESETS[_base], **dict(_PN, p12_seeds=(1,)), **_micro))
-for _base in ("D3.pa", "K3.pa"):
+for _base in ("D3.pa", "K3.pa", "D3.pa.M4", "K3.pa.M4"):
     PRESETS.setdefault(f"{_base}.us", dict(PRESETS[_base], **_US))
     PRESETS.setdefault(f"{_base}.usp", dict(PRESETS[_base], **dict(_US, p12_seeds=(1,))))
 
