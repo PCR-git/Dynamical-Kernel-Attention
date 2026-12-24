@@ -1,0 +1,151 @@
+"""Tiled DKA (paper, Appendix "Tiled Filtering"; DKAConfig.tile), the explicit reference. CPU, float64: tile 1 and a
+tile >= N are per-token DKA exactly (the reference DKA layer, persistent addressing, with irregular times and per-key
+noise); the weights from tiled_measurements and tiled_log_weights reproduce a direct run of Eq. block_update (the
+pooled updates, then the exact tail), including Sigma, the mean and u = 1 - Sigma / v_inf; the three exact recursions
+agree; gradients pass gradcheck.
+
+    python tests/test_tiled_dka.py
+"""
+import math
+import os
+import sys
+
+import torch
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+from dka.training.presets import make_args, build_backbone  # noqa: E402
+from dka.dka_kernels import (step_noise, row_riccati_loop, kalman_log_weights, tiled_measurements,  # noqa: E402
+                             tiled_log_weights)
+
+SMALL = dict(device="cpu", d_e=32, d_k_total=32, d_v_total=32, n_heads=2, num_blocks=1, dka_kernel="explicit")
+
+
+def _layer_out(tile, N=21, variance="loop", **over):
+    torch.manual_seed(0)
+    args = make_args("K3.pa", **SMALL, dka_variance=variance, dka_tile=tile, **over)
+    net = build_backbone(args).double()
+    for name, prm in net.named_parameters():          # move every scalar off its initial value
+        if prm.dim() <= 1:
+            with torch.no_grad():
+                prm.add_(0.3 * torch.randn_like(prm))
+    torch.manual_seed(1)
+    x = torch.randn(2, N, 32, dtype=torch.float64)
+    t = torch.cumsum(torch.rand(2, N, dtype=torch.float64) * 2 + 0.1, 1)        # irregular times
+    attn = net.blocks[0].attn
+    out, info = attn(x, t_measure=t)
+    return out
+
+
+def test_tile_limits():
+    """tile = 1 and tile >= N give per-token DKA's output (reference layer, irregular times; also per-key noise M4)."""
+    for over in ({}, dict(dka_key_noise="token")):
+        ref = _layer_out(None, **over)
+        for tile in (1, 21, 64):
+            out = _layer_out(tile, **over)
+            assert torch.allclose(out, ref, atol=1e-10, rtol=1e-9), (over, tile, (out - ref).abs().max())
+
+
+def test_tiled_differs_in_between():
+    """An intermediate tile changes the output (the pooled tiles are not the exact filter), by a small amount."""
+    ref = _layer_out(None, N=40)
+    out = _layer_out(4, N=40)
+    rel = ((out - ref).norm() / ref.norm()).item()
+    assert 1e-8 < rel < 0.5, rel
+
+
+def test_variants_agree():
+    """The loop, chunked and adjoint recursions give the same tiled output."""
+    ref = _layer_out(4, N=40, variance="loop")
+    for v in ("chunked", "adjoint"):
+        out = _layer_out(4, N=40, variance=v)
+        assert torch.allclose(out, ref, atol=1e-9, rtol=1e-8), (v, (out - ref).abs().max())
+
+
+def _direct(i, tile, t, log_w, mu, v_inf, eta_sq, V):
+    """Row i of tiled DKA by Eq. block_update as written: (Sigma, m, u)."""
+    sig, m, u, t_prev = v_inf, torch.zeros_like(V[0]), 0.0, t[0]
+    q = i // tile
+    for mm in range(max(q - 1, 0)):                                   # pooled tiles 0 .. q - 2
+        e = (mm + 1) * tile - 1
+        F = math.exp(-mu * (t[e] - t_prev))
+        sm = F * F * sig + v_inf * (1 - F * F)
+        js = range(mm * tile, e + 1)
+        E = [math.exp(-mu * (t[e] - t[j])) for j in js]
+        a = [math.exp(log_w[j]) / (v_inf * (1 - Ej * Ej) + eta_sq) for j, Ej in zip(js, E)]
+        S = sum(aj * Ej * Ej for aj, Ej in zip(a, E))
+        xh = sum(aj * Ej * V[j] for j, aj, Ej in zip(js, a, E)) / S
+        K = sm * S / (1 + sm * S)
+        sig, m, u, t_prev = (1 - K) * sm, (1 - K) * F * m + K * xh, (1 - K) * F * F * u + K, t[e]
+    for j in range(max(q - 1, 0) * tile, i + 1):                    # the exact tail
+        F = math.exp(-mu * (t[j] - t_prev))
+        sm = F * F * sig + v_inf * (1 - F * F)
+        K = sm / (sm + eta_sq * math.exp(-log_w[j]))
+        sig, m, u, t_prev = (1 - K) * sm, (1 - K) * F * m + K * V[j], (1 - K) * F * F * u + K, t[j]
+    return sig, m, u
+
+
+def test_matches_direct_filter():
+    """The weights alpha (tiled_measurements, the row recursion, kalman_log_weights, tiled_log_weights) reproduce the
+    direct filter's Sigma_i, mean m_i = sum_j alpha_ij E_ij V_j and u_i = sum_j alpha_ij E_ij^2 = 1 - Sigma_i / v_inf,
+    one head, irregular times."""
+    torch.manual_seed(2)
+    M, tile, D = 23, 4, 3
+    mu, v_inf, eta_sq = 0.15, 0.7, 0.4
+    t = torch.cumsum(torch.rand(M, dtype=torch.float64) * 1.5 + 0.2, 0)
+    log_w = torch.randn(M, M, dtype=torch.float64)                  # row-dependent weights [rows, keys]
+    V = torch.randn(M, D, dtype=torch.float64)
+    muv, vinf = torch.tensor([mu], dtype=torch.float64), torch.tensor([v_inf], dtype=torch.float64)
+    log_R = (math.log(eta_sq) - log_w)[None, :, :, None]           # [1, M, M, 1]
+    lags = (t[:, None] - t[None, :]).abs()
+    E = torch.exp(-mu * lags)
+    pos = torch.arange(M)
+    e = ((pos // tile + 1) * tile - 1).clamp(max=M - 1)
+    lag_e = t[e] - t
+    s_e = v_inf * (1 - torch.exp(-2 * mu * lag_e)) + eta_sq
+    log_a = log_w - torch.log(s_e)[None, :]
+    log_Rt, log_share, pooled = tiled_measurements(log_R, log_a[None, :, :, None], (-mu * lag_e)[None, :, None], tile)
+    mu_bar, v1 = step_noise(muv, vinf, t[None])
+    log_K, log_1mK, log_Sig = row_riccati_loop(log_Rt, mu_bar, v1, vinf)
+    alpha = torch.exp(tiled_log_weights(kalman_log_weights(log_K, log_1mK), log_share, pooled, tile))[0, :, :, 0]
+    for i in range(M):
+        sig, m, u = _direct(i, tile, t.tolist(), log_w[i].tolist(), mu, v_inf, eta_sq, V)
+        assert abs(math.exp(log_Sig[0, i, 0]) - sig) < 1e-10 * v_inf, (i, math.exp(log_Sig[0, i, 0]), sig)
+        mi = (alpha[i, :, None] * E[i, :, None] * V).sum(0)
+        assert torch.allclose(mi, m, atol=1e-10), (i, mi, m)
+        ui = (alpha[i] * E[i] ** 2).sum().item()
+        assert abs(ui - u) < 1e-10 and abs(u - (1 - sig / v_inf)) < 1e-10, (i, ui, u, 1 - sig / v_inf)
+
+
+def test_gradcheck():
+    """Tiled weights: gradcheck through tiled_measurements, the recursion and tiled_log_weights (float64)."""
+    torch.manual_seed(3)
+    M, tile = 11, 3
+    t = torch.cumsum(torch.rand(1, M, dtype=torch.float64) + 0.2, 1)
+    muv, vinf = torch.tensor([0.2], dtype=torch.float64), torch.tensor([0.8], dtype=torch.float64)
+    mu_bar, v1 = step_noise(muv, vinf, t)
+    pos = torch.arange(M)
+    e = ((pos // tile + 1) * tile - 1).clamp(max=M - 1)
+    lag_e = (t[:, e] - t)[..., None]
+
+    def f(log_R, log_a):
+        log_Rt, log_share, pooled = tiled_measurements(log_R, log_a, -0.2 * lag_e, tile)
+        log_K, log_1mK, log_Sig = row_riccati_loop(log_Rt, mu_bar, v1, vinf)
+        la = tiled_log_weights(kalman_log_weights(log_K, log_1mK), log_share, pooled, tile)
+        return torch.exp(la).masked_fill(torch.isinf(la), 0.0), log_Sig
+
+    log_R = torch.randn(1, M, M, 1, dtype=torch.float64, requires_grad=True)
+    log_a = torch.randn(1, M, M, 1, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(f, (log_R, log_a))
+
+
+if __name__ == "__main__":
+    failed = 0
+    for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_")]:
+        try:
+            fn()
+            print(f"[pass]  {name}")
+        except Exception as ex:            # noqa: BLE001
+            failed += 1
+            print(f"[FAIL]  {name}: {type(ex).__name__}: {ex}")
+    sys.exit(1 if failed else 0)

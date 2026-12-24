@@ -23,6 +23,7 @@ _REF = dict(dka_flat_precision=False, dka_lean_params=False, dka_weight="rare_re
             dka_learn_value_rotation=True)
 # the horizon caps of the models (2026-12-22): DKA-C at 1.5 L, DKA at L (L = 1024); they set the windows (5 horizons)
 _CAP_C, _CAP = dict(dka_decay_floor=1 / (1.5 * 1024)), dict(dka_decay_floor=1 / 1024)
+_PA = dict(dka_split_dynamics=True, use_ss_process_noise=True)
 MODELS = {                                                   # name: (preset, overrides)
     "rope": ("B1.pp1024.nl", {}),
     "rope_alibi": ("B2.rope.pp1024.nl", {}),                # RoPE + ALiBi on FlexAttention
@@ -37,6 +38,16 @@ MODELS = {                                                   # name: (preset, ov
     "sb": ("D3.b1.pp1024.nl", dict(_REF, attention_type="dka", dka_variance="constant", dka_weight="dot",
                                    dka_output="filter_mean", dka_exclude_current=True, dka_zero_decay=True,
                                    zero_rotations=True, dka_step_gain=False)),
+    # the current references (persistent addressing, 2026-12-23) and, for tiled DKA's bound (2026-12-24), DKA with the
+    # per-pair recursion switched off (_ablate: the forward's variance scan and cumulative sum, the backward's two scans;
+    # wrong values, the time tiled DKA approaches when most keys lie in pooled tiles)
+    "dkac_pa": ("D3.b1.pp1024.nl", dict(_REF, **_CAP_C, **_PA)),
+    "dkac_pa_win": ("D3.b1.pp1024.nl", dict(_REF, **_CAP_C, **_PA, dka_window=True)),
+    "dka_pa": ("D3.b1.pp1024.nl", dict(_REF, **_CAP, **_PA, attention_type="dka")),
+    "dka_pa_win": ("D3.b1.pp1024.nl", dict(_REF, **_CAP, **_PA, attention_type="dka", dka_window=True)),
+    "dka_pa_noscan": ("D3.b1.pp1024.nl", dict(_REF, **_CAP, **_PA, attention_type="dka", _ablate=(2, 3))),
+    "dka_pa_win_noscan": ("D3.b1.pp1024.nl", dict(_REF, **_CAP, **_PA, attention_type="dka", dka_window=True,
+                                                  _ablate=(2, 3))),
 }
 LENGTHS = (1024, 4096, 8192)
 TOKENS = 8192
@@ -51,6 +62,13 @@ def child(spec):
     from dka.training.presets import make_args, build_language_model
     dev = torch.device("cuda")
     preset, overrides = MODELS[spec["model"]]
+    overrides = dict(overrides)
+    ablate = overrides.pop("_ablate", None)
+    if ablate:                                   # (forward, backward) ablate bits on every fused DKA call
+        import functools
+        import dka.fused_dka as fd
+        fd.dka_fused_forward = functools.partial(fd.dka_fused_forward, ablate=ablate[0])
+        fd.dka_fused_backward = functools.partial(fd.dka_fused_backward, ablate=ablate[1])
     B, N = spec["batch"], spec["N"]
     torch.manual_seed(0)
     try:

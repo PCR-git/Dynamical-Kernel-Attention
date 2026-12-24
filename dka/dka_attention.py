@@ -6,7 +6,7 @@ from .dkac_attention import MultiheadIsotropicDKAC
 from .kernels import rotate, forcing_variance, dka_residual_norm_sq, relevance_log_weight, dot_residual
 from .dka_kernels import (log_reliability, log_measurement_variance, step_noise, row_riccati_loop,
                           row_riccati_chunked, row_riccati_adjoint, row_riccati_frozen, kalman_log_weights,
-                          dka_update, _diagonal)
+                          dka_update, _diagonal, tiled_measurements, tiled_log_weights)
 
 
 class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
@@ -198,6 +198,17 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             own = torch.arange(i1, device=Q.device)[None, :] == torch.arange(i0, i1, device=Q.device)[:, None]
             log_R = torch.where(own[None, :, :, None], -log_prior_precision, log_R)
 
+        if c.tile:                      # tiled DKA: pool the tiles before the row's last two (Eq. block_update)
+            pos = torch.arange(i1, device=Q.device)
+            e = ((pos // c.tile + 1) * c.tile - 1).clamp(max=i1 - 1)              # each key's tile's last key
+            lag_e = (t[:, e] - t[:, :i1])[..., None]                             # [B|1, i1, 1]
+            eta_e = eta_sq[:, 0] if eta_sq.dim() == 4 else eta_sq                 # [B, i1, H] or [H]
+            # s_ej, the value block's variance at the lag to the tile's end (as Sigma_n), and w_ij = eta_j^2 / R_ij
+            s_e = eta_e if c.flat_precision else forcing_variance(mu, p["sigma_sq"], lag_e) + eta_e
+            log_s = torch.log(s_e)
+            log_a = torch.log(eta_sq) - log_R - (log_s if log_s.dim() == 1 else log_s[:, None])
+            log_R, log_share, pooled = tiled_measurements(log_R, log_a, -mu * lag_e, c.tile, i0)
+
         # --- Row recursion and Kalman weights ---
         mb, vv = mu_bar[:, :i1], v1[:, :i1]
         if c.variance == "constant":    # Sigma^- = eta^2 before every key: K = w / (1 + w), no recursion
@@ -213,6 +224,8 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             eta_f = p["eta_sq"] if eta_k is None else eta_k[:, :i1]               # [H] or [B, i1, H]
             log_K, log_1mK, log_Sigma = row_riccati_frozen(log_R, mb, vv, v_inf, eta_f, i0=i0)
         log_alpha = kalman_log_weights(log_K, log_1mK, i0=i0)
+        if c.tile:
+            log_alpha = tiled_log_weights(log_alpha, log_share, pooled, c.tile)
 
         # --- Update (the counter-rotation Phi+ only when the values were rotated in) ---
         cos_i, sin_i = (cos[:, i0:i1], sin[:, i0:i1]) if c.rotate_values else (None, None)

@@ -328,6 +328,50 @@ def kalman_log_weights(log_K, log_1mK, i0=0):
     return log_alpha.masked_fill(future[None, :, :, None], float("-inf"))
 
 
+def tiled_measurements(log_R, log_a, log_E_e, tile, i0=0):
+    """
+    Tiled DKA (Appendix "Tiled Filtering", Eq. block_update): the measurements of each row's filter when the keys are
+    split into tiles of width `tile` on the grid of absolute key positions (tile m holds keys m*tile .. (m+1)*tile - 1)
+    and the row's tile q and tile q - 1 run the exact recursion, while every earlier tile m is pooled into one
+    measurement at its last key e: precision S_im = sum_{j in m} a_ij E_ej^2 (log R = -log S_im at e), and no
+    measurement at its other keys (log R = LOG_R_MAX: K ~ 0, the prediction only). The row recursion then gives
+    Sigma^- = E_ee'^2 Sigma + v_inf (1 - E_ee'^2) before each pooled update, as in the equation.
+    log_R [B, n, M, H] (rows i0 .. i0 + n - 1); log_a [B, n, M, H]: log a_ij = log w_ij - log s_ej; log_E_e [B|1, M, H]:
+    log E_ej = -mu (t_e - t_j), the decay from each key to its tile's last key. Returns (log_R_tiled, log_share, pooled):
+    log_share [B, n, M, H] = log a_ij - log S_im, each pooled key's share of its tile's update, and pooled [n, M] (bool)
+    the keys each row pools; tiled_log_weights finishes the weights. log R is clamped at LOG_R_MAX, so every log a is
+    finite and an empty tile (all keys windowed out) has S >= e^-LOG_R_MAX: no infinities reach the gradients.
+    """
+    B, n, M, H = log_R.shape
+    dev = log_R.device
+    n_t = -(-M // tile)
+    pos = torch.arange(M, device=dev)
+    q = torch.arange(i0, i0 + n, device=dev) // tile
+    pooled = (pos // tile)[None, :] <= q[:, None] - 2                          # [n, M]
+    x = log_a + 2 * log_E_e[:, None]
+    x = F.pad(x, (0, 0, 0, n_t * tile - M), value=float("-inf")).reshape(B, n, n_t, tile, H)
+    log_S = torch.logsumexp(x, dim=3).clamp(min=-LOG_R_MAX)                    # [B, n, n_t, H]
+    log_S = log_S.repeat_interleave(tile, dim=2)[:, :, :M]                     # each key's tile's
+    end = (pos % tile == tile - 1)[None, :] & pooled                           # the pooled tiles' last keys
+    log_R_tiled = torch.where(pooled[None, :, :, None], torch.full_like(log_R, LOG_R_MAX), log_R)
+    log_R_tiled = torch.where(end[None, :, :, None], -log_S, log_R_tiled)
+    return log_R_tiled, log_a - log_S, pooled
+
+
+def tiled_log_weights(log_alpha, log_share, pooled, tile):
+    """
+    The weights of tiled DKA from kalman_log_weights on tiled_measurements' log_R: a pooled key j of tile m (last key
+    e) enters the row's mean through the tile's update, log alpha_ij = log alpha_ie + log a_ij - log S_im (the update's
+    gain and the later (1 - K) factors are alpha_ie's; E_ej E_ie = E_ij), and every other key keeps its own weight.
+    log_alpha, log_share [B, n, M, H]; pooled [n, M]. Returns [B, n, M, H].
+    """
+    M = log_alpha.shape[2]
+    pos = torch.arange(M, device=log_alpha.device)
+    e = ((pos // tile + 1) * tile - 1).clamp(max=M - 1)                        # each key's tile's last key
+    at_end = log_alpha.index_select(2, e)
+    return torch.where(pooled[None, :, :, None], at_end + log_share, log_alpha)
+
+
 def dka_update(log_alpha, log_Sigma, E, V, V_rot, cos, sin, log_prior_precision):
     """
     The proximal update (Eq. layer_update):

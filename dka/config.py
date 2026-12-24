@@ -760,9 +760,18 @@ class DKAConfig(DKACConfig):
     anchor: Literal["proximal", "observation"] = "proximal"
     # The stick-breaking ladder's last step: the query's own key is not scored (K_ii = 0, keys j < i only)
     exclude_current: bool = False
+    # Tiled DKA (Appendix "Tiled Filtering", 2026-12-24): keys in tiles of this width on the absolute key grid; each
+    # row runs the exact recursion over its own tile and the one before and pools every earlier tile into one Kalman
+    # update (Eq. block_update). None: per-token DKA. Tile 1, or a tile >= N, is per-token DKA exactly
+    tile: Optional[int] = None
 
     def __post_init__(self):
         super().__post_init__()
+        if self.tile is not None and (self.tile < 1 or self.kernel != "explicit" or self.anchor != "proximal"
+                                      or self.variance not in ("chunked", "loop", "adjoint")
+                                      or self.output == "filter_mean" or self.exclude_current):
+            raise ValueError("tile needs tile >= 1, kernel='explicit' (no fused tiled kernel yet), anchor='proximal', "
+                             "an exact variance ('chunked', 'loop', 'adjoint') and the proximal output")
         defaults = {f.name: f.default for f in fields(DKACConfig)}
         changed = [n for n in _DKA_UNSUPPORTED if getattr(self, n) != defaults[n]]
         if changed:
@@ -805,10 +814,11 @@ class DKAConfig(DKACConfig):
     @classmethod
     def from_args(cls, args, d_model, n_heads, head_dim):
         """DKACConfig.from_args (the dynamics, noise, prior, temperature and step-gain flags are shared), plus
-        dka_variance, dka_chunk and dka_anchor."""
+        dka_variance, dka_chunk, dka_anchor, dka_exclude_current and dka_tile."""
         return super().from_args(args, d_model, n_heads, head_dim, variance=getattr(args, "dka_variance", "chunked"),
                                  chunk=getattr(args, "dka_chunk", 16), anchor=getattr(args, "dka_anchor", "proximal"),
-                                 exclude_current=getattr(args, "dka_exclude_current", False))
+                                 exclude_current=getattr(args, "dka_exclude_current", False),
+                                 tile=getattr(args, "dka_tile", None))
 
 
 # RFA ablation flags (args name -> RFA default) that have no DKA-C counterpart
