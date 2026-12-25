@@ -186,7 +186,7 @@ def _tiled_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA, KAPP
             acc_x, sig_x, u_x = _fwd_tile(acc, sig, u, ck_row + m, q, q_sq, t_q, offs_m, m * BLOCK, K, V, KSQ, T,
                                           k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, vfa, EA, mua,
                                           log_eta, kappa, CS, LB, zr, win, D2, DV, BLOCK, True, IEEE, STORE, 0, False,
-                                          True, False, WINDOW, SB=0, SPLIT=True)
+                                          True, False, WINDOW, SB=0, SPLIT=True, PERSIST=PERSIST)
         else:
             acc_x, sig_x, u_x = acc, sig, u
         acc, sig, u = _pool_fwd(acc, sig, u, row_tile >= m + 2, ck_row, m, q, q_sq, t_q, zr, row_ok, K, V, KSQ, T,
@@ -202,12 +202,12 @@ def _tiled_fwd_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA, KAPP
             acc, sig, u = _fwd_tile(acc, sig, u, ck_row + m, q, q_sq, t_q, offs_m, m * BLOCK, K, V, KSQ, T,
                                     k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, vfa, EA, mua, log_eta,
                                     kappa, CS, LB, zr, win, D2, DV, BLOCK, WINDOW, IEEE, STORE, 0, False, True, False,
-                                    WINDOW, SB=0, SPLIT=True)
+                                    WINDOW, SB=0, SPLIT=True, PERSIST=PERSIST)
         for m in range(tl.maximum(p1 - 2, p0), p1):  # exact, the block's own tiles (causal masks)
             acc, sig, u = _fwd_tile(acc, sig, u, ck_row + m, q, q_sq, t_q, offs_m, m * BLOCK, K, V, KSQ, T,
                                     k_base, v_base, kn_base, t_base, skn, svn, N, mu, v_inf, vfa, EA, mua, log_eta,
                                     kappa, CS, LB, zr, win, D2, DV, BLOCK, True, IEEE, STORE, 0, False, True, False,
-                                    WINDOW, SB=0, SPLIT=True)
+                                    WINDOW, SB=0, SPLIT=True, PERSIST=PERSIST)
     tl.store(ACC + b * sab + h * sah + offs_m[:, None] * san + offs_v[None, :], acc, mask=row_ok[:, None])
     tl.store(LOGSIG + bh * N + offs_m, tl.log(sig), mask=row_ok)
     tl.store(U + bh * N + offs_m, u, mask=row_ok)
@@ -365,7 +365,7 @@ def _tiled_bwd_rows_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA,
             dq, dq_sq, r, suf, lam, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc, du, gtot, dls,
             offs_m, (p1 - 1 - idx) * BLOCK, ck_row, K, V, KSQ, T, DK, DVV, DKSQ, k_base, v_base, kn_base, t_base,
             dk_base, dv_base, skn, svn, sdkn, sdvn, N, mu, v_inf, vfa, EA, mua, log_eta, kappa, CS, LB, DCS, DLB, zr,
-            win, D2, DV, BLOCK, True, IEEE, False, 0, False, True, False, WINDOW, SB=0, SPLIT=True, INFO=True)
+            win, D2, DV, BLOCK, True, IEEE, False, 0, False, True, False, WINDOW, SB=0, SPLIT=True, INFO=True, PERSIST=PERSIST)
     lo_pre = tl.maximum(p1 - 2, 0)
     if not TAIL:
         lo_pre = p0
@@ -374,7 +374,7 @@ def _tiled_bwd_rows_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA,
             dq, dq_sq, r, suf, lam, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc, du, gtot, dls,
             offs_m, (p0 - 1 - idx) * BLOCK, ck_row, K, V, KSQ, T, DK, DVV, DKSQ, k_base, v_base, kn_base, t_base,
             dk_base, dv_base, skn, svn, sdkn, sdvn, N, mu, v_inf, vfa, EA, mua, log_eta, kappa, CS, LB, DCS, DLB, zr,
-            win, D2, DV, BLOCK, WINDOW, IEEE, False, 0, False, True, False, WINDOW, SB=0, SPLIT=True, INFO=True)
+            win, D2, DV, BLOCK, WINDOW, IEEE, False, 0, False, True, False, WINDOW, SB=0, SPLIT=True, INFO=True, PERSIST=PERSIST)
 
     # --- the mixed tiles, last first: exact for rows of tile <= m + 1 (the others enter _bwd_tile as rows beyond N,
     # which mask all their pairs, so their atomic additions are zero), pooled for the rest ---
@@ -388,7 +388,7 @@ def _tiled_bwd_rows_kernel(Q, K, V, T, QSQ, KSQ, MU, VINF, VFA, EA, MUA, LOGETA,
                 dq, dq_sq, r, suf, lam, g_mu, g_vinf, g_vfa, g_ea, g_eta, g_kap, g_z, q, q_sq, t_q, g_acc, du, gtot,
                 dls, tl.where(ex, offs_m, N), m * BLOCK, ck_row, K, V, KSQ, T, DK, DVV, DKSQ, k_base, v_base, kn_base,
                 t_base, dk_base, dv_base, skn, svn, sdkn, sdvn, N, mu, v_inf, vfa, EA, mua, log_eta, kappa, CS, LB, DCS,
-                DLB, zr, win, D2, DV, BLOCK, True, IEEE, False, 0, False, True, False, WINDOW, SB=0, SPLIT=True,
+                DLB, zr, win, D2, DV, BLOCK, True, IEEE, False, 0, False, True, False, WINDOW, SB=0, SPLIT=True, PERSIST=PERSIST,
                 INFO=True)
         lam = tl.where(ex, lam, lam_keep)
         dq, dq_sq, r, suf, lam, g_vinf, g_vfa, g_eta, g_kap, g_z = _pool_bwd(

@@ -57,8 +57,9 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         if not isinstance(config, DKAConfig):
             raise TypeError("MultiheadIsotropicDKA needs a DKAConfig")
         super().__init__(config)
-        if not config.zero_decay and not (self.sde_params()["mu"] > 0).all():
-            raise ValueError("DKA supports decaying heads only (every mu_h > 0), except on the stick-breaking ladder")
+        if not config.zero_decay and not ((self.sde_params()["mu"] > 0) | self.static_mask).all():
+            raise ValueError("DKA supports decaying heads only (every mu_h > 0), except static heads and the "
+                             "stick-breaking ladder")
 
     def forward(self, Z_q, Z_k=None, Z_v=None, t_measure=None, causal=True, return_metadata=False, key_share=None):
         """Same interface and returns as MultiheadIsotropicDKAC.forward (key_share is not used). DKA is causal only."""
@@ -70,8 +71,13 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         B, N, _ = Z_q.shape
         p = self.sde_params()
         mu = p["mu"]
-        v_inf = p["sigma_sq"] / (2 * mu)
+        # static heads (mu = 0, no forcing): the filter's prior variance is arbitrary (it cancels in the update,
+        # J_i = 1 / Sigma_i - 1 / v_inf = sum_j a_ij), here 1
+        v_inf = torch.where(mu > 0, p["sigma_sq"] / (2 * mu).clamp_min(1e-30), torch.ones_like(mu))
         log_prior_precision = p["log_prior_precision"]                         # log gamma^-2
+        if self.prior_mask is not None:     # static heads' null logit + log m_eff,i (tempering), m_eff,i = i + 1
+            n = torch.arange(1, N + 1, device=Z_q.device).to(log_prior_precision.dtype)
+            p["null_shift"] = (torch.log(n)[:, None] * self.prior_mask)[None]   # [1, N, H]
 
         if t_measure is None:
             t = torch.arange(N, device=Z_q.device, dtype=mu.dtype)[None]
@@ -97,6 +103,8 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
                                      "'dot', output 'filter_mean', no key noise or window")
                 from .fused_dka import triton_sb_update
                 dV, S = triton_sb_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, zeta)
+            elif c.weight in ("relevance", "rare_relevance") and self.static_mask.any():
+                dV, S = self._static_split_update(p, t, Q, K, V, V_rot, cos, sin, eta_k, zeta, eta_a_k)
             elif c.weight in ("relevance", "rare_relevance"):                # lag-dependent variance, zeta per row
                 from .fused_dka import triton_dka_rel_update
                 dV, S = triton_dka_rel_update(p, t, Q, K, V, V_rot, cos, sin, c, tau, eta_k=eta_k, zeta=zeta,
@@ -139,6 +147,57 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
                 info.update(self._metadata(p, A_hat, null, S, S, torch.zeros_like(S), denom, dV))
         return out, info
 
+    def _static_split_update(self, p, t, Q, K, V, V_rot, cos, sin, eta_k, zeta, eta_a):
+        """
+        The fused update with static heads: the decaying heads through DKA's kernel, the static heads (mu = 0, no
+        forcing, E = 1) through DKA-C's (dka/fused_rel.py), whose pooling is then DKA's exact recursion (every key
+        measures the same state: a_ij = w_ij / eta_v,j^2, S_i = sum_j a_ij, the same update) and which takes the
+        static heads' sharpened beta per row. Returns (dV [B, N, H, D, 2], S [B, N, H]) as triton_dka_rel_update.
+        """
+        from .flex import null_logit as null_logit_of
+        from .fused_dka import triton_dka_rel_update
+        from .fused_rel import rel_triton_update
+        H = self.static_mask.shape[0]
+        idx_s = self.static_mask.nonzero().squeeze(1)
+        idx_d = (~self.static_mask).nonzero().squeeze(1)
+
+        def heads(x, idx, dim):
+            return None if x is None else x.index_select(dim, idx)
+
+        def params(idx):
+            out = {}
+            for k_, x in p.items():
+                if k_ == "null_shift" and x is not None:
+                    out[k_] = x.index_select(-1, idx)
+                elif torch.is_tensor(x) and x.dim() >= 1 and x.shape[0] == H:
+                    out[k_] = x.index_select(0, idx)
+                else:
+                    out[k_] = x
+            return out
+
+        def per_head(x, idx):                   # [H] or [B|1, N, H]
+            return None if x is None else x.index_select(x.dim() - 1, idx)
+
+        tau = self._tau(p, t, 0, t.shape[1])    # [H], or [B|1, N, H] with the static heads sharpened
+        parts = []
+        for idx, static in ((idx_d, False), (idx_s, True)):
+            if idx.numel() == 0:
+                continue
+            args = (params(idx), t, heads(Q, idx, 2), heads(K, idx, 2), heads(V, idx, 2), heads(V_rot, idx, 2),
+                    heads(cos, idx, 2), heads(sin, idx, 2), self.config)
+            kw = dict(eta_k=heads(eta_k, idx, 2), zeta=per_head(zeta, idx), eta_a=heads(eta_a, idx, 2))
+            if static:
+                dV_s, step = rel_triton_update(*args, per_head(tau, idx), **kw)
+                null = torch.exp(per_head(null_logit_of(p), idx).to(step.dtype))
+                parts.append((dV_s, step * null / (1 - step).clamp_min(1e-12)))   # S = step gamma^-2 / (1 - step)
+            else:
+                tau_d = None if self.log_tau is None else torch.exp(self.log_tau).index_select(0, idx)
+                parts.append(triton_dka_rel_update(*args, tau_d, **kw))
+        order = torch.cat([idx_d, idx_s]).argsort()
+        dV = torch.cat([q[0] for q in parts], dim=2).index_select(2, order)
+        S = torch.cat([q[1] for q in parts], dim=2).index_select(2, order)
+        return dV, S
+
     def _filter_rows(self, p, t, Q, K, V, V_rot, cos, sin, mu_bar, v1, i0, i1, eta_k=None, zeta=None, eta_a=None):
         """
         Rows (queries) i0..i1-1 over the keys 0..i1-1: reliabilities, each row's Kalman filter, its weights and
@@ -151,9 +210,11 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
         """
         c = self.config
         mu, eta_sq, log_prior_precision = p["mu"], p["eta_sq"], p["log_prior_precision"]
+        if p.get("null_shift") is not None:     # the static heads' tempering: + log m_eff,i on the null logit
+            log_prior_precision = log_prior_precision + p["null_shift"][:, i0:i1]
         if eta_k is not None:
             eta_sq = eta_k[:, None, :i1]                                        # [B, 1, i1, H]
-        v_inf = p["sigma_sq"] / (2 * mu)
+        v_inf = torch.where(mu > 0, p["sigma_sq"] / (2 * mu).clamp_min(1e-30), torch.ones_like(mu))   # (as forward)
         n = i1 - i0
         lags = (t[:, i0:i1, None] - t[:, None, :i1]).abs()[..., None]          # [B|1, n, i1, 1]
         E = torch.exp(-mu * lags)
@@ -165,7 +226,9 @@ class MultiheadIsotropicDKA(MultiheadIsotropicDKAC):
             Sigma_n = Sigma_n + E * E * torch.exp(-log_prior_precision)
 
         # --- Reliabilities and measurement variances ---
-        tau = None if self.log_tau is None else torch.exp(self.log_tau)
+        tau = self._tau(p, t, i0, i1)           # [H], or [B|1, n, H] with the static heads sharpened
+        if tau is not None and tau.dim() == 3:
+            tau = tau[:, :, None, :]                                            # [B|1, n, 1, H]
         if c.split_dynamics:            # the address residual ||K~_j - E_a Q~_i||^2, its test and background
             E_a, s_a, s_inf_a = self._address_terms(p, lags, None if eta_a is None else eta_a[:, None, :i1])
             R_sq = dka_residual_norm_sq(Q[:, i0:i1], K[:, :i1], E_a, E_a * E_a)

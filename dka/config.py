@@ -464,8 +464,9 @@ class DKACConfig:
         if type(self) is DKACConfig and (self.weight == "dot" or self.output == "filter_mean"):
             raise ValueError("weight='dot' and output='filter_mean' are DKA's (the stick-breaking ladder), not DKA-C's")
         relevance = self.weight in ("relevance", "rare_relevance")
-        if relevance and (self.inflation is not None or self.zero_decay_frac > 0 or self.static_heads
-                          or (self.zero_decay and not self.split_dynamics)     # (split: the address block's)
+        if relevance and (self.inflation is not None or self.zero_decay_frac > 0
+                          or ((self.static_heads or self.zero_decay) and not self.split_dynamics)   # (split: the
+                          # background is the address block's, which needs no decay in the value block)
                           or self.residual not in ("euclidean", "dot") or self.key_evidence):
             raise ValueError(f"weight={self.weight!r} needs the stationary background (no inflation, mu > 0 in every "
                              "head) and the Euclidean or cross-term residual, without key_evidence")
@@ -502,8 +503,6 @@ class DKACConfig:
             raise ValueError(f"kernel={self.kernel!r} supports the lean variant (flat_precision=True, "
                              "robust_weight=False) and, for 'triton', weight 'relevance' or 'rare_relevance' with "
                              "robust_weight=False and the lag-dependent variance")
-        if rare_fused and self.length_temper is not None:
-            raise ValueError("the relevance kernels take one beta per head (no length tempering)")
         if self.kernel == "triton_window" and (not self.window_horizons > 0 or (self.window_cap is not None
                                                                               and self.window_cap < 1)):
             raise ValueError(f"window_horizons must be positive and window_cap >= 1, got {self.window_horizons}, "
@@ -604,7 +603,9 @@ class DKACConfig:
         if self.split_dynamics and (
                 self.weight not in ("relevance", "rare_relevance", "dot") or (self.weight == "dot" and dkac)
                 or self.key_noise == "magnitude" or self.residual not in ("euclidean", "dot") or self.qk_norm
-                or self.static_heads or self.kernel not in ("explicit", "triton")
+                or (self.static_heads and self.address_decay != "none")   # (static heads: persistent addressing,
+                # whose address block sets the background without any value decay)
+                or self.kernel not in ("explicit", "triton")
                 or (not self.background and (self.weight != "rare_relevance" or self.relevance_prior != "head"))
                 or (self.learn_decay and self.address_decay != "none")
                 or (self.kernel == "triton" and (self.robust_weight or self.residual != "euclidean"
@@ -612,7 +613,7 @@ class DKACConfig:
                                                  or (self.zero_decay and self.weight != "dot")
                                                  or (not self.background and not flat_address)))):
             raise ValueError("split_dynamics needs the relevance (DKA's ladder: the dot weight) with the Euclidean or "
-                             "cross-term residual, no magnitude key noise, static heads or qk_norm, background=False "
+                             "cross-term residual, no magnitude key noise or qk_norm, static heads only with address_decay='none', background=False "
                              "only in the rare limit with zeta per head, learn_decay only with address_decay='none'; on "
                              "kernel 'triton' the Gaussian f, the Euclidean residual, the rare limit (DKA-C: also the "
                              "sigmoid), mu_h > 0 off the ladder and, without the background, a flat address test")
@@ -722,8 +723,7 @@ class DKACConfig:
 
 
 # DKA-C options that the exact estimator does not implement: each must keep its DKACConfig default
-_DKA_UNSUPPORTED = ("inflation", "saturation", "far_evidence", "static_heads", "brownian_static",
-                    "length_prior", "transition_dt", "clock", "residual", "polar_forcing", "polar_magnitude",
+_DKA_UNSUPPORTED = ("inflation", "saturation", "far_evidence", "brownian_static", "transition_dt", "clock", "residual", "polar_forcing", "polar_magnitude",
                     "polar_test", "test_scale", "pure_rotation", "plain_values", "key_evidence",
                     "key_gain_cap", "query_prior", "lean_params", "zero_decay_frac")
 
@@ -788,8 +788,9 @@ class DKAConfig(DKACConfig):
         changed = [n for n in _DKA_UNSUPPORTED if getattr(self, n) != defaults[n]]
         if changed:
             raise ValueError(f"DKA (exact pooling) does not implement the DKA-C options {changed}")
-        if self.length_temper is not None:
-            raise ValueError("length tempering is DKA-C-only (it needs static heads)")
+        if self.length_temper not in (None, "static"):   # (static heads: E = 1 and no forcing, so DKA's recursion
+            # is DKA-C's pooling and they run through DKA-C's kernel, which takes one beta per row)
+            raise ValueError("DKA sharpens its static heads only (length_temper='static')")
         if self.weight == "mixture":
             raise ValueError("DKA's weights are 'robust', 'relevance' or 'rare_relevance' (not the DKA-C 'mixture')")
         if self.weight != "robust" and self.anchor != "proximal":

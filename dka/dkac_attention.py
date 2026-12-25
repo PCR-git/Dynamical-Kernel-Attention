@@ -77,6 +77,7 @@ class MultiheadIsotropicDKAC(nn.Module):
             from .model.baselines.pos_encoding import get_alibi_slopes
             mu = get_alibi_slopes(H).flatten().to(omega.dtype) / 2
         mu = mu * c.decay_scale
+        mu_nat = mu                                  # the coupled decays before the caps: they choose the static heads
         if c.decay_cap is not None:
             mu = mu.clamp(max=c.decay_cap)
         if c.decay_floor is not None:
@@ -86,7 +87,8 @@ class MultiheadIsotropicDKAC(nn.Module):
             mu = torch.zeros_like(mu)
         static = torch.zeros(H, dtype=torch.bool)
         if c.static_heads:                           # the slowest heads become static: mu = 0, omega = 0 (NoPE)
-            static[mu_noise.argsort()[:c.static_heads]] = True       # by the coupled decay (also under zero_decay)
+            static[mu_nat.argsort()[:c.static_heads]] = True     # by the coupled decay before any cap (whose
+            # floor ties the slowest heads), also under zero_decay
             mu = torch.where(static, torch.zeros_like(mu), mu)
             omega = torch.where(static[:, None], torch.zeros_like(omega), omega)
         if c.learn_rotations:
@@ -192,6 +194,7 @@ class MultiheadIsotropicDKAC(nn.Module):
             self.register_buffer("temper_mask", static.float() if c.length_temper == "static" else torch.ones(H))
         else:
             self.temper_slope = None
+        self.register_buffer("static_mask", static, persistent=False)        # (DKA routes these heads to DKA-C)
         # --- Length prior: log m_eff,i added to the static heads' null logit (built from the config, not saved) ---
         self.register_buffer("prior_mask", static.float() if c.length_prior else None, persistent=False)
         # --- Step gain alpha_h on dV (output="innovation" and "estimate" alike) ---

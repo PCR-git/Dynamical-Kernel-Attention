@@ -3,8 +3,8 @@ Projections"). CPU: with a shared address decay and the address block tied to th
 eta_a = eta) the split layer is the isotropic one, for DKA-C and DKA; persistent addressing (the reference, mu_a = 0)
 scores the RoPE distance at a flat variance eta_a^2 against N(0, v_inf,a + eta_a^2) at every lag, so a far key's
 log-odds keep their content; gradients reach every address parameter. GPU: the fused kernels match the explicit layer
-with the blocks untied, for the reference, the direct key model (M23), a shared lag-dependent address test, no
-background (M15) and the flat value variance (M16).
+with the blocks untied, for the reference, the direct key model, a shared lag-dependent address test, no background,
+the flat value variance, and (DKA-C) static heads sharpened, every head sharpened, or static heads tempered.
 
     python tests/test_split_dynamics.py
 """
@@ -151,6 +151,13 @@ def _gpu_check(ref, window=False):
                        dka_key_noise="token")]                                                  # M8
         if not window:
             cases.append(dict(dka_learn_decay=True))                                           # M12
+            cases.append(dict(dka_static_heads=2, dka_length_temper="all"))   # every head sharpened (DKA-C only)
+    if not window:
+        # static heads (the slowest by the coupled decay) sharpened (one beta per row; DKA's run through DKA-C's
+        # kernel, its exact recursion being DKA-C's pooling there), and tempered instead (the length prior)
+        cases += [dict(dka_static_heads=1, dka_length_temper="static"),
+                  dict(dka_static_heads=2, dka_length_temper="static"),
+                  dict(dka_static_heads=2, dka_length_temper=None, dka_length_prior=True)]
     for case in cases:
         bb = build_backbone(make_args(ref, **dict(small, dka_split_dynamics=True, **case)))
         ex = next(m for m in bb.float().cuda().modules() if isinstance(m, MultiheadIsotropicDKAC))
@@ -163,6 +170,8 @@ def _gpu_check(ref, window=False):
             if case.get("dka_background", True) and ex.zeta is not None:
                 ex.zeta.normal_(0, 0.5)
             ex.log_tau.normal_(0, 0.3)
+            if ex.temper_slope is not None:  # sharpening slopes s_h = softplus(raw) of order 1
+                ex.temper_slope.normal_(0, 0.5)
             for prm in ex.parameters():      # move the token maps (gain, noise, prior) off their zero weights
                 if prm.dim() == 2 and prm.abs().max() == 0:
                     prm.normal_(0, 0.05)
