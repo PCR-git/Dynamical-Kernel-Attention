@@ -924,6 +924,13 @@ for _k in ("K3.pa.sm", "K3.pa.sm.s2026"):
 # DKA-C capped at 1 L as DKA (2026-12-24, the user: one horizon rule for both; the 1.5 L cap was chosen on the old
 # reference, before alpha_h and persistent addressing)
 PRESETS.setdefault("D3.pa.sm.h1", dict(PRESETS["D3.pa.sm"], **_CAP_DKA))
+# The content-dependent noise under the sigmoid score (2026-12-25, the user: test the content terms in both weight
+# variants; paper number pending): M1 + M4 for both models, and DKA's M1 as its baseline (DKA's fused kernel has the
+# rare limit only under split_dynamics: the explicit layer)
+for _key in ("D3.pa", "K3.pa"):
+    _expl = _EXPL if _key == "K3.pa" else {}
+    PRESETS.setdefault(f"{_key}.sm.M1", dict(PRESETS[f"{_key}.sm"], **_PA_ABL["M1"], **_expl))
+    PRESETS.setdefault(f"{_key}.sm.M1M4", dict(PRESETS[f"{_key}.sm"], **_PA_ABL["M1"], **_PA_ABL["M4"], **_expl))
 # Seeds of M4 (content-dependent eta_j; 2026-12-25: whether it becomes the reference, decided mainly by DKA)
 for _key in ("D3.pa.sm.M4", "K3.pa.sm.M4"):
     for _seed in (2026, 2027):
