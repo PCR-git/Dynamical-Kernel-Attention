@@ -945,6 +945,15 @@ _B5_SM = dict(PRESETS["B2.rope.sm"], use_rope=False, use_alibi=False, use_sc_lin
 for _n in (1, 2):
     for _name, _base in (("B2.sm", PRESETS["B2.sm"]), ("B2.rope.sm", PRESETS["B2.rope.sm"]), ("B5.sm", _B5_SM)):
         PRESETS.setdefault(f"{_name}.st{_n}", dict(_base, baseline_static_heads=_n, baseline_length_temper=True))
+# The scaled references (2026-12-25, Table "lm"): 124M at 1024 tokens (D3.b1.pp1024.nl's architecture and recipe) with
+# the small references' attention (persistent addressing, the rare relevance, stationary-variance parameters, learned
+# value rotation; RoPE base 1e4, b = 1) and the horizon caps at L = 1024 (1.5 L DKA-C, L DKA)
+_PA_ATTN = dict(dka_flat_precision=False, dka_lean_params=False, dka_learn_value_rotation=True,
+                dka_split_dynamics=True, dka_weight="rare_relevance", use_ss_process_noise=True, rope_base=1e4)
+PRESETS.setdefault("D3.pa.pp1024", dict(PRESETS["D3.b1.pp1024.nl"], **_PA_ATTN, dka_decay_floor=1 / (1.5 * 1024)))
+PRESETS.setdefault("K3.pa.pp1024", dict(PRESETS["D3.b1.pp1024.nl"], **_PA_ATTN, dka_decay_floor=1 / 1024,
+                                        **{k: v for k, v in PRESETS["K3.pa.sm"].items()
+                                           if PRESETS["D3.pa.sm"].get(k) != v and k != "dka_decay_floor"}))
 # Seeds of M4 (content-dependent eta_j; 2026-12-25: whether it becomes the reference, decided mainly by DKA)
 for _key in ("D3.pa.sm.M4", "K3.pa.sm.M4"):
     for _seed in (2026, 2027):
