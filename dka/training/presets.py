@@ -954,6 +954,12 @@ PRESETS.setdefault("D3.pa.pp1024", dict(PRESETS["D3.b1.pp1024.nl"], **_PA_ATTN, 
 PRESETS.setdefault("K3.pa.pp1024", dict(PRESETS["D3.b1.pp1024.nl"], **_PA_ATTN, dka_decay_floor=1 / 1024,
                                         **{k: v for k, v in PRESETS["K3.pa.sm"].items()
                                            if PRESETS["D3.pa.sm"].get(k) != v and k != "dka_decay_floor"}))
+# DKA's efficient variants against per-token DKA (2026-12-25): tiled (tiles of 32 keys, App. "Tiled Filtering"), per-head
+# windows of 5 horizons, and both; at 124M the tiled and windowed DKA
+for _key in ("K3.pa.sm", "K3.pa.pp1024"):
+    PRESETS.setdefault(f"{_key}.tile32.win", dict(PRESETS[_key], dka_tile=32, dka_window=True))
+PRESETS.setdefault("K3.pa.sm.tile32", dict(PRESETS["K3.pa.sm"], dka_tile=32))
+PRESETS.setdefault("K3.pa.sm.win", dict(PRESETS["K3.pa.sm"], dka_window=True))
 # Seeds of M4 (content-dependent eta_j; 2026-12-25: whether it becomes the reference, decided mainly by DKA)
 for _key in ("D3.pa.sm.M4", "K3.pa.sm.M4"):
     for _seed in (2026, 2027):

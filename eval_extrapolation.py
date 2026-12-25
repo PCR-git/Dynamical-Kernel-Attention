@@ -1,12 +1,14 @@
 """
 Length extrapolation: test perplexity of trained language models at context lengths beyond training.
 
-    python eval_extrapolation.py --dataset wikitext103 runs/wikitext103/M2__2026-10-18 ...
-    python eval_extrapolation.py --dataset wikitext103 --lengths 512 1024 2048 4096 8192 <run dirs>
+    python eval_extrapolation.py --lengths 512 1024 2048 4096 8192 <run dirs>
     (DKA-C layers process sequences longer than --query-chunk, default 4096, in blocks of queries)
 
-Protocol of the paper (Test LMs notebook): the test split is cut into non-overlapping blocks of L tokens,
-each block is one sequence (batch size 1), and the perplexity covers every next-token prediction in it.
+Protocol of the paper: PG-19's test books are cut into spans of the longest length evaluated, within books (no span
+crosses a book boundary; a book's tail shorter than a span is dropped), and each span into non-overlapping windows of
+each length L, so every length sees the same tokens; each window is one sequence (batch size 1), and the perplexity
+covers every next-token prediction in it. (Before 2026-12-25, PG-19 was cut into blocks of the stream, across books;
+those results were moved to extrapolation_crossbook.txt.)
 Each model is rebuilt from the args stored in its checkpoint (the latest lm_epoch_N.pt in the run
 directory). Results go to <run dir>/extrapolation.txt and are printed as a table.
 """
@@ -23,6 +25,18 @@ import torch
 
 from dka.training.lm_data import load_tokenizer, pg19_blocks, _raw_datasets, _tokenize, _group_texts
 from dka.training.presets import build_language_model, checkpoint_args
+
+
+def pg19_book_spans(tokenizer, span, root, split="test"):
+    """[n, span] token ids: span-token spans within the books of a PG-19 split (books split at EOS)."""
+    import numpy as np
+    from dka.training.lm_data import pg19_tokens
+    tokens = pg19_tokens(split, tokenizer, root)
+    ends = np.flatnonzero(np.asarray(tokens) == tokenizer.eos_token_id)
+    starts = np.concatenate([[0], ends[:-1] + 1])
+    spans = [np.asarray(tokens[s + k * span:s + (k + 1) * span], dtype=np.int64)
+             for s, e in zip(starts, ends) for k in range((e - s) // span)]
+    return torch.from_numpy(np.stack(spans))
 
 
 def test_blocks(dataset, tokenizer, block_size, root, num_proc, split="test"):
@@ -61,7 +75,7 @@ def perplexity(model, blocks, pad_token_id, device):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("runs", nargs="+", help="run directories written by train_lm.py")
-    p.add_argument("--dataset", choices=("wikitext103", "babylm", "pg19"), required=True)
+    p.add_argument("--dataset", choices=("pg19",), default="pg19")
     p.add_argument("--lengths", type=int, nargs="+", default=[512, 1024, 2048, 4096])
     p.add_argument("--data-dir", default="datasets")
     p.add_argument("--num-proc", type=int, default=4)
@@ -82,8 +96,9 @@ def main():
 
     device = torch.device(f"cuda:{cli.gpu}" if torch.cuda.is_available() else "cpu")
     tokenizer = load_tokenizer()
-    blocks = {L: test_blocks(cli.dataset, tokenizer, L, cli.data_dir, cli.num_proc) for L in cli.lengths}
-    print({L: tuple(b.shape) for L, b in blocks.items()}, "test blocks per length")
+    spans = pg19_book_spans(tokenizer, max(cli.lengths), cli.data_dir)        # the same tokens at every length
+    blocks = {L: spans.reshape(-1, L) for L in cli.lengths}
+    print({L: tuple(b.shape) for L, b in blocks.items()}, "test windows per length (PG-19, within books)")
 
     table = {}
     for run_dir in cli.runs:
@@ -101,7 +116,8 @@ def main():
                 m.query_chunk = cli.query_chunk
         name = os.path.basename(os.path.normpath(run_dir)).split("__")[0] + (f"+{cli.label}" if cli.label else "")
         table[name] = {}
-        lines = [f"# {ckpt_path} (preset {args.preset})", f"{'length':>6} {'test_ppl':>9} {'time_s':>7}"]
+        lines = [f"# {ckpt_path} (preset {args.preset}); PG-19 test spans of {max(cli.lengths)} tokens within books",
+                 f"{'length':>6} {'test_ppl':>9} {'time_s':>7}"]
         for L in cli.lengths:
             t0 = time.time()
             ppl = perplexity(model, blocks[L], tokenizer.pad_token_id, device)
