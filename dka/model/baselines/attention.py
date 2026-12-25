@@ -75,8 +75,11 @@ class MultiHeadAttentionLayer(nn.Module):
             self.rope = None
 
         # Static heads, without rotation or distance bias; length tempering in them. With ALiBi, the heads of smallest
-        # slope (not monotone in the head index unless n_heads is a power of 2: 12 heads end on 2^-3.5); else the last
+        # slope (not monotone in the head index unless n_heads is a power of 2: 12 heads end on 2^-3.5); with SC-RoPE
+        # (and its coupled slopes), the heads of lowest frequencies, the first (as DKA-C's slowest); else the last
         static = torch.arange(c.n_heads) >= c.n_heads - c.static_heads
+        if c.rope == "sc_rope" and not c.alibi:
+            static = torch.arange(c.n_heads) < c.static_heads
         if c.alibi and c.static_heads:
             static = torch.zeros(c.n_heads, dtype=torch.bool)
             static[get_alibi_slopes(c.n_heads).flatten().argsort()[:c.static_heads]] = True
@@ -96,7 +99,8 @@ class MultiHeadAttentionLayer(nn.Module):
 
         if c.bias_damping is not None:
             _, mu = init_spectrally_coupled_rope(c.n_heads, self.head_dim // 2, b=c.bias_damping, base=c.rope_base)
-            self.register_buffer("bias_slopes", (2 * c.bias_slope_scale * mu).view(1, -1, 1, 1))  # log h = -2 mu dt
+            slopes = 2 * c.bias_slope_scale * mu * (~static).to(mu.dtype)                         # (none in static heads)
+            self.register_buffer("bias_slopes", slopes.view(1, -1, 1, 1))  # log h = -2 mu dt
 
         if c.kerple_log:
             self.kerple_p = nn.Parameter(2 * torch.rand(c.n_heads))

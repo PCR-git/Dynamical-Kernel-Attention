@@ -100,11 +100,12 @@ class AttentionConfig:
     kernel: Literal["explicit", "fused"] = "explicit"
 
     def __post_init__(self):
-        if self.static_heads and (not 0 < self.static_heads < self.n_heads or self.rope not in (None, "rope")
-                                  or self.decay_damping is not None or self.bias_damping is not None
+        if self.static_heads and (not 0 < self.static_heads < self.n_heads or self.rope not in (None, "rope", "sc_rope")
+                                  or self.decay_damping is not None
+                                  or (self.bias_damping is not None and self.rope != "sc_rope")
                                   or self.kerple_log or self.yarn_original_length is not None):
-            raise ValueError("static_heads needs 0 < static_heads < n_heads, RoPE or ALiBi (or NoPE), and no decay, "
-                             "coupled bias, KERPLE or YaRN")
+            raise ValueError("static_heads needs 0 < static_heads < n_heads, RoPE, SC-RoPE (with its coupled bias, "
+                             "B5: the lowest-frequency heads static) or ALiBi (or NoPE), and no decay, KERPLE or YaRN")
         if self.alibi_coupled and (not self.alibi or self.rope != "sc_rope"):
             raise ValueError("alibi_coupled needs alibi=True and rope='sc_rope'")
         if self.rope_fraction != 1.0 and (self.rope != "rope" or not 0 < self.rope_fraction < 1):

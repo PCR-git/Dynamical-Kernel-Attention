@@ -927,6 +927,23 @@ for _k in ("K3.pa.sm", "K3.pa.sm.s2026"):
 # DKA-C capped at 1 L as DKA (2026-12-24, the user: one horizon rule for both; the 1.5 L cap was chosen on the old
 # reference, before alpha_h and persistent addressing)
 PRESETS.setdefault("D3.pa.sm.h1", dict(PRESETS["D3.pa.sm"], **_CAP_DKA))
+# Static heads (2026-12-25, paper App. "Static Heads"): the heads whose coupled horizon exceeds L (the 6.2 L head, and
+# the 1.95 L one) become static (mu = sigma^2 = 0, Omega = 0) instead of capped: .st1 / .st2 sharpened (length tempering
+# in the static heads), .st2.sha every head sharpened (DKA-C), .st2.tmp tempered instead (the length prior). DKA's
+# static heads run through DKA-C's kernel (dka_attention._static_split_update)
+for _key in ("D3.pa.sm", "K3.pa.sm"):
+    for _n in (1, 2):
+        PRESETS.setdefault(f"{_key}.st{_n}", dict(PRESETS[_key], dka_static_heads=_n, dka_length_temper="static"))
+    PRESETS.setdefault(f"{_key}.st2.tmp", dict(PRESETS[_key], dka_static_heads=2, dka_length_temper=None,
+                                               dka_length_prior=True))
+PRESETS.setdefault("D3.pa.sm.st2.sha", dict(PRESETS["D3.pa.sm"], dka_static_heads=2, dka_length_temper="all"))
+# ... and the baselines with as many sharpened NoPE heads: ALiBi, RoPE + ALiBi, and coupled RoPE + ALiBi (B5: our
+# spectrum split across heads, b = 1 as DKA-C's, linear-bias slopes 2 mu_h from mu_h = b omega_h,max)
+_B5_SM = dict(PRESETS["B2.rope.sm"], use_rope=False, use_alibi=False, use_sc_linear_bias=True, use_SC_RoPE=True,
+              damping=1.0)
+for _n in (1, 2):
+    for _name, _base in (("B2.sm", PRESETS["B2.sm"]), ("B2.rope.sm", PRESETS["B2.rope.sm"]), ("B5.sm", _B5_SM)):
+        PRESETS.setdefault(f"{_name}.st{_n}", dict(_base, baseline_static_heads=_n, baseline_length_temper=True))
 # Seeds of M4 (content-dependent eta_j; 2026-12-25: whether it becomes the reference, decided mainly by DKA)
 for _key in ("D3.pa.sm.M4", "K3.pa.sm.M4"):
     for _seed in (2026, 2027):
