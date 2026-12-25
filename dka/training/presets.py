@@ -938,9 +938,10 @@ for _key in ("D3.pa.sm", "K3.pa.sm"):
                                                dka_length_prior=True))
 PRESETS.setdefault("D3.pa.sm.st2.sha", dict(PRESETS["D3.pa.sm"], dka_static_heads=2, dka_length_temper="all"))
 # ... and the baselines with as many sharpened NoPE heads: ALiBi, RoPE + ALiBi, and coupled RoPE + ALiBi (B5: our
-# spectrum split across heads, b = 1 as DKA-C's, linear-bias slopes 2 mu_h from mu_h = b omega_h,max)
+# spectrum split across heads, b = 1 as DKA-C's, linear-bias slopes 2 mu_h from mu_h = b omega_h,max, the decays floored
+# at DKA-C's cap 1 / (1.5 L), so that with one static head its 1.95 L head is capped at 1.5 L as DKA-C's)
 _B5_SM = dict(PRESETS["B2.rope.sm"], use_rope=False, use_alibi=False, use_sc_linear_bias=True, use_SC_RoPE=True,
-              damping=1.0)
+              damping=1.0, baseline_decay_floor=_CAP["dka_decay_floor"])
 for _n in (1, 2):
     for _name, _base in (("B2.sm", PRESETS["B2.sm"]), ("B2.rope.sm", PRESETS["B2.rope.sm"]), ("B5.sm", _B5_SM)):
         PRESETS.setdefault(f"{_name}.st{_n}", dict(_base, baseline_static_heads=_n, baseline_length_temper=True))

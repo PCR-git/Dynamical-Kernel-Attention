@@ -12,7 +12,7 @@ judged; the standard error does not include variation across training seeds.
 
 usage: python evals/eval_window.py <out.txt> <name=run_dir> [...] [--length L] [--window W] [--blocks N] [--from P]
        [--ref NAME] [--cpu]
-       e.g. python evals/eval_window.py window.txt B1=runs/wikitext103/B1__<date> D3=runs/wikitext103/D3__<date>
+       e.g. python evals/eval_window.py window.txt B1=runs/pg19/B1__<date> D3=runs/pg19/D3__<date>
 """
 import os as _os, sys as _sys
 _ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
@@ -23,7 +23,7 @@ import sys
 import torch
 
 from eval_eviction import (CUT, MultiHeadAttentionLayer, MultiheadIsotropicDKAC, MultiheadIsotropicRFA, load_tokenizer,
-                           run, test_blocks)
+                           pg19_spans, run)
 from eval_positions import load
 
 
@@ -45,12 +45,12 @@ def main():
     out_path, runs = argv[0], [a.split("=", 1) for a in argv[1:]]
     dev = torch.device("cpu" if cpu else "cuda")
     N, W = opt["--length"], opt["--window"]
-    blocks = test_blocks("wikitext103", load_tokenizer(), N, "datasets", 4)[:opt["--blocks"]]
+    blocks = pg19_spans("test", N)[:opt["--blocks"]]
     start = opt["--from"] if opt["--from"] is not None else N // 2   # first target position scored
     q0 = start - 1                                                   # its NLL index
     per_block = {}
     lines = [f"Sliding window ({W} keys) vs full context at L = {N}, positions {start}-{N}, "
-             f"{len(blocks)} WikiText-103 test blocks"]
+             f"{len(blocks)} PG-19 test spans within books"]
     for name, run_dir in runs:
         model = load(run_dir, dev)
         for m in model.modules():

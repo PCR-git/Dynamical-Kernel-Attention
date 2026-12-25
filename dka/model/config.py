@@ -49,6 +49,8 @@ class AttentionConfig:
         yarn_original_length: training length; if set, RoPE / SC-RoPE apply YaRN zero-shot beyond it (inference)
         rope_base:     base of the RoPE / SC-RoPE spectrum (and of the coupled decays and bias slopes)
         bias_slope_scale: multiplies the coupled bias slopes 2 mu_h (1 = DKA-C's prediction; tests whether it is best)
+        bias_decay_floor: a floor on the coupled decays mu_h behind the slopes (as DKA-C's horizon cap: 1 / (1.5 L)
+                       caps every horizon at 1.5 L), or None
         alibi_coupled: ALiBi's slopes assigned to SC-RoPE's heads by frequency, the smallest slope to the head of lowest
                        frequencies (head 0), as DKA-C couples each head's decay to its spectrum; needs rope='sc_rope'
         rope_fraction: p-RoPE (Barbero et al., 2025): the fraction p of RoPE's frequencies kept, the highest; the
@@ -86,6 +88,7 @@ class AttentionConfig:
     yarn_original_length: Optional[int] = None
     rope_base: float = 10000.0
     bias_slope_scale: float = 1.0
+    bias_decay_floor: Optional[float] = None
     rope_fraction: float = 1.0
     alibi_coupled: bool = False
     output: Literal["estimate", "innovation", "update"] = "estimate"

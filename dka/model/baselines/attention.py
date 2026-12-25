@@ -99,6 +99,8 @@ class MultiHeadAttentionLayer(nn.Module):
 
         if c.bias_damping is not None:
             _, mu = init_spectrally_coupled_rope(c.n_heads, self.head_dim // 2, b=c.bias_damping, base=c.rope_base)
+            if c.bias_decay_floor is not None:          # the horizon cap of DKA-C (mu_h >= 1 / (1.5 L))
+                mu = mu.clamp(min=c.bias_decay_floor)
             slopes = 2 * c.bias_slope_scale * mu * (~static).to(mu.dtype)                         # (none in static heads)
             self.register_buffer("bias_slopes", slopes.view(1, -1, 1, 1))  # log h = -2 mu dt
 

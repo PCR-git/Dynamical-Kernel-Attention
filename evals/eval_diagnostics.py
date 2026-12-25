@@ -1,7 +1,7 @@
 """Per-head diagnostics of trained DKA-C / DKA checkpoints at the training length (E2 of
 notes/dka_handover_notes.md).
 
-For each model and each block, per head (means over positions 64..L-1 of WikiText-103 test blocks):
+For each model and each block, per head (means over positions 64..L-1 of PG-19 test spans within books):
   horizon   1 / mu_h, in tokens
   tau       learned inverse temperature on the content term (1 without one)
   step      S_i / (gamma^-2 + S_i), the share of the update taken by the context
@@ -25,7 +25,7 @@ import sys
 import torch
 
 from eval_eviction import (MultiheadIsotropicDKAC, build_language_model, checkpoint_args, latest, load_tokenizer,
-                           test_blocks)
+                           pg19_spans)
 
 
 def load(run_dir, dev):
@@ -67,7 +67,7 @@ def main():
     out_path, runs = argv[0], [a.split("=", 1) for a in argv[1:]]
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     N, lo = opt["--length"], 64
-    blocks = test_blocks("wikitext103", load_tokenizer(), N, "datasets", 4)[:opt["--blocks"]]
+    blocks = pg19_spans("test", N)[:opt["--blocks"]]
     lines = []
     for name, run_dir in runs:
         model, epoch = load(run_dir, dev)

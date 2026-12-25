@@ -12,7 +12,7 @@ For each model:
     dka_temperature).
 
 usage: python evals/eval_positions.py <out.txt> <name=run_dir> [...] [--length L] [--blocks N] [--cpu]
-       e.g. python evals/eval_positions.py positions.txt D3=runs/wikitext103/D3__<date> M3=runs/wikitext103/M3__<date>
+       e.g. python evals/eval_positions.py positions.txt D3=runs/pg19/D3__<date> M3=runs/pg19/M3__<date>
 """
 import os as _os, sys as _sys
 _ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
@@ -23,7 +23,7 @@ import sys
 import torch
 
 from eval_eviction import (MultiHeadAttentionLayer, MultiheadIsotropicDKAC, MultiheadIsotropicRFA, build_language_model,
-                           checkpoint_args, latest, load_tokenizer, run, slopes, test_blocks)
+                           checkpoint_args, latest, load_tokenizer, pg19_spans, run, slopes)
 
 
 def load(run_dir, dev):
@@ -64,9 +64,9 @@ def main():
     out_path, runs = argv[0], [a.split("=", 1) for a in argv[1:]]
     dev = torch.device("cpu" if cpu else "cuda")
     N = opt["--length"]
-    blocks = test_blocks("wikitext103", load_tokenizer(), N, "datasets", 4)[:opt["--blocks"]]
+    blocks = pg19_spans("test", N)[:opt["--blocks"]]
     B = bins(N)
-    lines = [f"Perplexity by target position at L = {N}, {len(blocks)} WikiText-103 test blocks",
+    lines = [f"Perplexity by target position at L = {N}, {len(blocks)} PG-19 test spans within books",
              f"{'model':<8}" + "".join(f"{f'{a}-{b}':>10}" for a, b in B) + f"{'all':>9}"]
     print("\n".join(lines), flush=True)
     heads = []

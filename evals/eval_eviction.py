@@ -38,7 +38,7 @@ The cache size reported is measured: kept keys per head, averaged over heads, la
 dNLL p99 / p99.9: percentiles of the per-token change in NLL from full context, over tokens at positions >= 512.
 
 usage: python evals/eval_eviction.py <out.txt> <name=run_dir> [...] [--blocks N] [--length L] [--cpu]
-       e.g. python evals/eval_eviction.py eviction.txt D3=runs/wikitext103/D3__<date> B2=runs/wikitext103/B2__<date>
+       e.g. python evals/eval_eviction.py eviction.txt D3=runs/pg19/D3__<date> B2=runs/pg19/B2__<date>
 Window sizes for the uniform, stream and h2o policies: SWEEP_W="32,64,128,256,512" (environment variable).
 SWEEP_BOUND_EPS / SWEEP_BOUNDCAP_EPS override the bound / boundcap eps lists; SWEEP_POLICIES="bound,cal" runs only
 those policies (and full context).
@@ -64,9 +64,15 @@ import dka.model.baselines.attention as bl
 from dka.dkac_attention import MultiheadIsotropicDKAC
 from dka.dka_attention import MultiheadIsotropicDKA
 from dka.model.baselines import MultiHeadAttentionLayer
-from dka.training.lm_data import load_tokenizer
+from dka.training.lm_data import load_tokenizer, pg19_tokens
 from dka.training.presets import build_language_model, checkpoint_args
-from eval_extrapolation import test_blocks
+from eval_long import book_spans
+
+
+def pg19_spans(split, N, root="datasets"):
+    """[n, N] token ids: N-token spans within the books of a PG-19 split (no span crosses a book boundary)."""
+    tok = load_tokenizer()
+    return book_spans(pg19_tokens(split, tok, root), tok.eos_token_id, N)
 
 WINDOWS = tuple(int(x) for x in os.environ.get("SWEEP_W", "32,64,128,256,512").split(","))
 EPS = (0.5, 0.2, 0.05, 1e-2, 1e-3)
@@ -316,11 +322,11 @@ def main():
     out_path, runs = argv[0], [a.split("=", 1) for a in argv[1:]]
     dev = torch.device("cpu" if cpu else "cuda")
     N = opt["--length"]
-    all_blocks = test_blocks("wikitext103", load_tokenizer(), N, "datasets", 4)
+    all_blocks = pg19_spans("test", N)
     blocks = all_blocks[:opt["--blocks"]]
-    cal_blocks = test_blocks("wikitext103", load_tokenizer(), N, "datasets", 4, split="validation")[:8]
+    cal_blocks = pg19_spans("validation", N)[:8]
     hdr = f"{'model':<6} {'policy':<14}{'cache':>8}{f'ppl {N // 2}-{N}':>14}{'ppl all':>9}{'dNLL p99':>10}{'p99.9':>8}"
-    lines = [f"Eviction sweep at L = {N}, {len(blocks)} WikiText-103 test blocks", hdr]
+    lines = [f"Eviction sweep at L = {N}, {len(blocks)} PG-19 test spans within books", hdr]
     print("\n".join(lines), flush=True)
     for name, run_dir in runs:
         ckpt = torch.load(latest(run_dir), map_location="cpu", weights_only=False)

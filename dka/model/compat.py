@@ -54,6 +54,7 @@ def attention_config_from_args(args, d_model, n_heads, width):
                            yarn_original_length=getattr(args, "yarn_original_length", None),
                            rope_base=getattr(args, "rope_base", 10000.0),
                            bias_slope_scale=getattr(args, "bias_slope_scale", 1.0),
+                           bias_decay_floor=getattr(args, "baseline_decay_floor", None),
                            rope_fraction=getattr(args, "baseline_rope_fraction", 1.0),
                            alibi_coupled=getattr(args, "baseline_alibi_coupled", False),
                            output=getattr(args, "baseline_output", "estimate"),
