@@ -960,6 +960,7 @@ for _key in ("K3.pa.sm", "K3.pa.pp1024"):
     PRESETS.setdefault(f"{_key}.tile32.win", dict(PRESETS[_key], dka_tile=32, dka_window=True))
 PRESETS.setdefault("K3.pa.sm.tile32", dict(PRESETS["K3.pa.sm"], dka_tile=32))
 PRESETS.setdefault("K3.pa.sm.win", dict(PRESETS["K3.pa.sm"], dka_window=True))
+PRESETS.setdefault("D3.pa.sm.win", dict(PRESETS["D3.pa.sm"], dka_window=True))   # DKA-C's windows, against D3.pa.sm
 # Seeds of M4 (content-dependent eta_j; 2026-12-25: whether it becomes the reference, decided mainly by DKA)
 for _key in ("D3.pa.sm.M4", "K3.pa.sm.M4"):
     for _seed in (2026, 2027):
