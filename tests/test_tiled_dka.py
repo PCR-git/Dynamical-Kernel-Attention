@@ -171,7 +171,7 @@ def test_gradcheck():
 def test_fused_tiled_matches_explicit_gpu():
     """The fused tiled kernel (dka/fused_tiled_dka.py) against the explicit tiled layer, float32, output and every
     gradient: the reference (persistent addressing), M4 (token noise), M15 (no background), M18 (no null slot), a
-    shared address decay (mu_a > 0); tiles 16, 32 and 64, blocks of 1, 2 and 4 tiles of query rows (up to 128 rows),
+    shared address decay (mu_a > 0), per-head windows (pooled tiles skipped before them, masked across them); tiles 16, 32 and 64, blocks of 1, 2 and 4 tiles of query rows (up to 128 rows),
     regular and irregular times, a partial last tile."""
     if not torch.cuda.is_available():
         print("        (skipped: no GPU)")
@@ -183,7 +183,9 @@ def test_fused_tiled_matches_explicit_gpu():
     small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4, dka_variance="adjoint")
     for tile in (16, 32, 64):
         for case in (dict(), dict(dka_key_noise="token"), dict(dka_background=False), dict(dka_prior="none"),
-                     dict(dka_address_decay="shared")):        # (mu_a > 0: the general, non-persistent path)
+                     dict(dka_address_decay="shared"),         # (mu_a > 0: the general, non-persistent path)
+                     dict(dka_window=True),                    # per-head windows (5 horizons)
+                     dict(dka_window=True, dka_window_horizons=1.0, dka_window_cap=45)):   # windows of a few tiles
             torch.manual_seed(0)
             bb = build_backbone(make_args("K3.pa", **small, dka_tile=tile, **case))
             ex = next(m for m in bb.float().cuda().modules() if isinstance(m, MultiheadIsotropicDKA))

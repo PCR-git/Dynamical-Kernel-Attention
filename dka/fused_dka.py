@@ -1045,7 +1045,7 @@ def triton_dka_rel_update(p, t, Q, K, V, V_rot, cos, sin, config, tau, eta_k=Non
         from .fused_tiled_dka import fused_tiled_dka_call
         acc, log_sig, u = fused_tiled_dka_call(q, k, v, t.to(torch.float32), mu, v_inf, beta, beta / config.head_dim,
                                                eta.transpose(1, 2), lb.transpose(1, 2), zr.transpose(1, 2),
-                                               split["vfa"], split["ea"], split["mua"], config.tile)
+                                               split["vfa"], split["ea"], split["mua"], config.tile, win)
     else:
         acc, log_sig, u = _fused_dka_rel_call(q, k, v, t.to(torch.float32), mu, v_inf, beta, beta / config.head_dim,
                                               eta.transpose(1, 2), lb.transpose(1, 2), zr.transpose(1, 2), sigmoid,
