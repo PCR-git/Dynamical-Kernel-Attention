@@ -144,7 +144,7 @@ def _gpu_check(ref, window=False):
     cases = [dict(), dict(dka_address_decay="shared", dka_address_lag_variance=False),       # reference, M13
              dict(dka_address_decay="shared"), dict(dka_background=False),                      # lag test, M15
              dict(dka_key_noise="token"), dict(dka_obs_gain="free"), dict(dka_obs_gain="tied"),   # M4, M5, M7
-             dict(dka_prior="none")]                                                            # M18
+             dict(dka_prior="none")]                                                            # M17
     if ref.startswith("D3"):
         cases += [dict(dka_flat_precision=True), dict(dka_weight="relevance"),                  # M16, M1
                   dict(dka_weight="relevance", dka_relevance_prior="query", dka_obs_gain="free",
@@ -260,7 +260,7 @@ def test_fused_dka_matches_explicit_gpu():
 
 
 def test_fused_dka_low_information_gpu():
-    """No null slot (M18) with keys of almost no weight (zeta = -15, J ~ e^-15 against 1 / v_inf ~ 1): the fused
+    """No null slot (M17) with keys of almost no weight (zeta = -15, J ~ e^-15 against 1 / v_inf ~ 1): the fused
     kernel's J = u / Sigma (the explicit S = sum A_hat E) stays positive, where 1 / Sigma - 1 / v_inf cancelled to 0
     in float32 and the step 0 / 0 gave NaN (K3.pa.sm.M17, then M18; 2026-12-24); output and gradients match the explicit layer."""
     if not torch.cuda.is_available():
