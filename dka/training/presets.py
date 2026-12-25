@@ -910,6 +910,8 @@ for _key, _ref, _cap in (("D3.pa", "D3.ref", _CAP), ("K3.pa", "K3.ref", _CAP_DKA
         PRESETS.setdefault(f"{_key}.sm.s{_seed}", dict(PRESETS[f"{_key}.sm"], train_seed=_seed))
 # K3.pa.sm.M18 (no null slot) went non-finite at step ~6860 of epoch 1 (2026-12-24): replay it with the diagnosis on
 PRESETS.setdefault("K3.pa.sm.M18.diag", dict(PRESETS["K3.pa.sm.M18"], train_diagnose=True, train_stop_after=8000))
+# D3.pa.sm.M5 (learned gain) went non-finite at step 10645 of epoch 1 (2026-12-25): replay it with the diagnosis on
+PRESETS.setdefault("D3.pa.sm.M5.diag", dict(PRESETS["D3.pa.sm.M5"], train_diagnose=True, train_stop_after=11500))
 # K3.pa.sm (seed 2025) and .s2026 had a transient loss excursion in epochs 10-11 that s2027 did not (2026-12-24), all
 # on the fused kernel before 8842194: rerun both seeds on the fixed kernel, logging every step's gradient norm and
 # keeping resumable checkpoints of epochs 9-11 to replay the excursion if it recurs
