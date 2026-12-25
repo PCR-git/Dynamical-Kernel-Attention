@@ -262,7 +262,7 @@ def test_fused_dka_matches_explicit_gpu():
 def test_fused_dka_low_information_gpu():
     """No null slot (M18) with keys of almost no weight (zeta = -15, J ~ e^-15 against 1 / v_inf ~ 1): the fused
     kernel's J = u / Sigma (the explicit S = sum A_hat E) stays positive, where 1 / Sigma - 1 / v_inf cancelled to 0
-    in float32 and the step 0 / 0 gave NaN (K3.pa.sm.M18, 2026-12-24); output and gradients match the explicit layer."""
+    in float32 and the step 0 / 0 gave NaN (K3.pa.sm.M17, then M18; 2026-12-24); output and gradients match the explicit layer."""
     if not torch.cuda.is_available():
         print("        (skipped: no GPU)")
         return
@@ -270,7 +270,7 @@ def test_fused_dka_low_information_gpu():
     from dka.dka_attention import MultiheadIsotropicDKA
     small = dict(SMALL, device="cuda", d_e=64, d_k_total=64, d_v_total=64, n_heads=4)
     torch.manual_seed(0)
-    bb = build_backbone(make_args("K3.pa.sm.M18", **small))
+    bb = build_backbone(make_args("K3.pa.sm.M17", **small))
     ex = next(m for m in bb.float().cuda().modules() if isinstance(m, MultiheadIsotropicDKA))
     with torch.no_grad():
         ex.zeta.fill_(-15.0)
