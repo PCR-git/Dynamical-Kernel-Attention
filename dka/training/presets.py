@@ -918,6 +918,8 @@ for _k in ("K3.pa.sm", "K3.pa.sm.s2026"):
 # DKA-C capped at 1 L as DKA (2026-12-24, the user: one horizon rule for both; the 1.5 L cap was chosen on the old
 # reference, before alpha_h and persistent addressing)
 PRESETS.setdefault("D3.pa.sm.h1", dict(PRESETS["D3.pa.sm"], **_CAP_DKA))
+# DKA capped at 1.5 L as DKA-C (2026-12-25: D3.pa.sm.h1 lost to 1.5 L; the L cap for DKA was chosen on the old reference)
+PRESETS.setdefault("K3.pa.sm.h15", dict(PRESETS["K3.pa.sm"], **_CAP))
 # The stick-breaking ladder from the new reference DKA (K3.pa.sbl<k>, as K3.ref.sbl<k>; the dot logit takes the address
 # block, zeta_h + beta_h 2 Re<Q~_i, K~_j> / (d eta_a^2) under persistent addressing)
 _step = dict(PRESETS["K3.pa"], dka_kernel="explicit")
